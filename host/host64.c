@@ -1637,6 +1637,16 @@ static void reg_env_overrides(void)
 }
 #endif
 
+static void on_window_destroy(void *sdl_window)
+{
+#if defined(XI_GFX_VULKAN)
+	gfx_vk_detach_window(sdl_window);
+#else
+	(void)sdl_window;
+	gfx_finish();
+#endif
+}
+
 #if defined(FFXI_SAVE_USER_DATA) && defined(FFXI_MOBILE)
 /*
  * Called when the app goes to the background (home button, app switcher).
@@ -2846,6 +2856,7 @@ int main(int argc, char **argv)
 	k32_misc_init();
 	ole_init();
 	user32_init();
+	user32_destroy_hook = on_window_destroy;
 	d3d8_init();
 	dsound_init();
 	dinput_init();

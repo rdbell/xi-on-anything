@@ -193,6 +193,11 @@ void gfx_fx_set(const char *key, float v)
 {
 	(void)key, (void)v;
 }
+void gfx_fx_default(const char *key, float v)
+{
+	(void)key;
+	(void)v;
+}
 void gfx_set_focus(const float *pos)
 {
 	(void)pos;

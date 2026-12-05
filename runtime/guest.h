@@ -191,7 +191,7 @@ RT_INLINE void rt_rep_movs(unsigned char *gb, uint32_t edi, uint32_t esi,
 			return;
 		}
 	}
-	uint32_t step = df ? (uint32_t)-stride : stride;
+	uint32_t step = df ? 0u - stride : stride;
 
 	if (stride == 1u) {
 		while (n--) {
@@ -221,7 +221,7 @@ RT_INLINE void rt_rep_stos8(unsigned char *gb, uint32_t edi, uint8_t v,
 		memset(GUEST_PTR_B(gb, edi), v, n);
 		return;
 	}
-	uint32_t step = df ? (uint32_t)-1 : 1u;
+	uint32_t step = df ? 0u - 1u : 1u;
 
 	while (n--) {
 		wr8_b(gb, edi, v);
@@ -245,7 +245,7 @@ RT_INLINE void rt_rep_stos16(unsigned char *gb, uint32_t edi, uint16_t v,
 			wr16_b(gb, edi + i * 2u, v);
 		return;
 	}
-	uint32_t step = df ? (uint32_t)-2 : 2u;
+	uint32_t step = df ? 0u - 2u : 2u;
 
 	while (n--) {
 		wr16_b(gb, edi, v);
@@ -269,7 +269,7 @@ RT_INLINE void rt_rep_stos32(unsigned char *gb, uint32_t edi, uint32_t v,
 			wr32_b(gb, edi + i * 4u, v);
 		return;
 	}
-	uint32_t step = df ? (uint32_t)-4 : 4u;
+	uint32_t step = df ? 0u - 4u : 4u;
 
 	while (n--) {
 		wr32_b(gb, edi, v);

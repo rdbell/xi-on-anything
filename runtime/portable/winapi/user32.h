@@ -70,6 +70,8 @@ extern int (*user32_key_filter)(int scancode, int down);
 /* Set by the addon host: runs once when the player quits (the window closing), before the process
  * ends. */
 extern void (*user32_quit_hook)(void);
+/* Runs right before SDL_DestroyWindow tears down a native window. */
+extern void (*user32_destroy_hook)(void *sdl_window);
 /* Set by Config > Modern: hwnd's window (a window, not full screen; desktop Linux) has a size other
  * than the game gave it - the compositor refused it, or resized or tiled the window since - and the
  * game should draw at it. The game has been sent WM_SIZE; the window already has the size. Runs on

@@ -471,8 +471,11 @@ typedef struct Prof {
 
 static Prof g_prof;
 static _Atomic uint64_t g_prof_front_ns;
+static _Atomic uint64_t g_prof_shim_ns;
 static _Atomic uint64_t g_prof_skips[GFX_NSKIPS];
-static pthread_t g_present_thread;
+static pthread_t g_game_thread;
+static _Atomic int g_game_thread_set;
+static _Atomic int g_win_pw, g_win_ph;
 
 uint64_t gfx_now_ns(void)
 {
@@ -494,8 +497,10 @@ void gfx_prof_skip(int reason)
 
 void gfx_prof_shim(uint64_t ns)
 {
-	if (pthread_equal(pthread_self(), g_present_thread))
-		g_prof.shim_ns += ns;
+	if (atomic_load_explicit(&g_game_thread_set, memory_order_acquire) &&
+	    pthread_equal(pthread_self(), g_game_thread))
+		atomic_fetch_add_explicit(&g_prof_shim_ns, ns,
+					  memory_order_relaxed);
 }
 
 /* Every two seconds at Present: the average frame and where it went */
@@ -512,17 +517,30 @@ static void prof_frame(uint64_t present_start)
 	double frame = (double)(now - g_prof.since_ns) * ms;
 	uint64_t front_ns = atomic_exchange_explicit(&g_prof_front_ns, 0,
 						     memory_order_relaxed);
+	g_prof.shim_ns += atomic_exchange_explicit(&g_prof_shim_ns, 0,
+						   memory_order_relaxed);
 	double front = (double)front_ns * ms, enc = (double)g_prof.draw_ns * ms;
 	double sem = (double)g_prof.sem_ns * ms,
 	       acq = (double)g_prof.acquire_ns * ms,
 	       pres = (double)g_prof.present_ns * ms;
-	fprintf(stderr,
-		"[gfx] %.1f fps: frame %.2f ms = game %.2f + d3d %.2f (encode %.2f) + present %.2f (gpu wait %.2f, acquire %.2f) | "
-		"%.0f draws, %.0f KB up, %llu new pipelines\n",
-		f / ((double)(now - g_prof.since_ns) * 1e-9), frame,
-		frame - front - pres, front, enc, pres, sem, acq,
-		(double)g_prof.draws / f, (double)g_prof.bytes / f / 1024.0,
-		(unsigned long long)g_prof.pipelines);
+	double shims = (double)g_prof.shim_ns * ms;
+
+	if (shims > 0.0)
+		fprintf(stderr,
+			"[gfx] %.1f fps: frame %.2f ms = game code %.2f + API calls %.2f (draws %.2f [encode %.2f], present %.2f [gpu wait %.2f, acquire %.2f], other %.2f) | %.0f draws, %.0f KB up, %llu new pipelines\n",
+			f / ((double)(now - g_prof.since_ns) * 1e-9), frame,
+			frame - shims, shims, front, enc, pres, sem, acq,
+			shims - front - pres, (double)g_prof.draws / f,
+			(double)g_prof.bytes / f / 1024.0,
+			(unsigned long long)g_prof.pipelines);
+	else
+		fprintf(stderr,
+			"[gfx] %.1f fps: frame %.2f ms = game %.2f + d3d %.2f (encode %.2f) + present %.2f (gpu wait %.2f, acquire %.2f) | %.0f draws, %.0f KB up, %llu new pipelines\n",
+			f / ((double)(now - g_prof.since_ns) * 1e-9), frame,
+			frame - front - pres, front, enc, pres, sem, acq,
+			(double)g_prof.draws / f,
+			(double)g_prof.bytes / f / 1024.0,
+			(unsigned long long)g_prof.pipelines);
 	static const char *const WHY[GFX_NSKIPS] = {
 		"no shader",	      "stream>=4",	   "no position",
 		"no buffer data",     "range past buffer", "no indices",
@@ -5273,7 +5291,7 @@ static struct {
 	uint64_t w_serial;
 	VkBuffer ub; /* uniforms of the passes being recorded */
 	VkDeviceSize uoff;
-	/* Deferred color grade fused into FXAA or present without FX_COMP */
+	/* Deferred color grade fused into HDR tonemap or FXAA */
 	int grade_on;
 	uint64_t grade_serial;
 	float grade_k[3];
@@ -15148,6 +15166,9 @@ static VkPipeline glow_depth_pipeline(VkFormat df, int stencil)
 	if (fs)
 		vkDestroyShaderModule(g_dev, fs, NULL);
 	if (p) {
+		if (g_post.depth_half)
+			trash(4, (uint64_t)(uintptr_t)g_post.depth_half,
+			      VK_NULL_HANDLE);
 		g_post.depth_half = p;
 		g_post.depth_half_fmt = df;
 		g_post.depth_half_stencil = stencil;
@@ -15283,6 +15304,8 @@ static int post_glow(GfxTex *color)
 			use_depth = attachment_view(use_dtex, 0, 0);
 		}
 	}
+	if (dtex && !use_depth)
+		return 0;
 	tex_transition(cb, g_post.glow,
 		       VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL,
 		       VK_PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT,
@@ -16031,6 +16054,7 @@ void gfx_scene_done(GfxTex *color, const GfxScene *s)
 
 		if (aa_on)
 			scene_aa(color, s, aa_in);
+		g_fx.grade_on = 0;
 	}
 }
 
@@ -16400,11 +16424,14 @@ static void scene_fx(GfxTex *color, const GfxScene *s)
 		int need_rays = u.rays[0] > 0.0f;
 		int need_fog = u.fogc[3] > 0.0f;
 		int need_dbg = (int)u.grade[3] != 0;
+		int can_defer_grade =
+			g_hdr.t == ct ||
+			(g_fxs.aa >= 0.5f &&
+			 fmt_pipe(ct->vf, FP_FX_AA) != VK_NULL_HANDLE);
 		int need_comp_fx = need_ao || gi || need_bloom || need_rays ||
 				   need_fog || need_dbg ||
 				   (rt && (int)g_fxs.debug == 8) ||
-				   (!g_surface && u.grade[0] > 0.0f &&
-				    g_fxs.aa < 0.5f && g_hdr.t != ct);
+				   (u.grade[0] > 0.0f && !can_defer_grade);
 		int whole;
 
 		if (!need_comp_fx) {
@@ -16776,10 +16803,7 @@ static const char UTIL_GLSL[] =
 	"  }\n"
 	"}\n"
 	"#elif defined(CAS)\n"
-	/*
-	 * Contrast-adaptive sharpening by k (0..1), as gfx_metal.m's
-	 * present_cas_fs, with optional deferred color grade in pc.rect.yzw.
-	 */
+	/* Contrast-adaptive sharpening by k (0..1), like gfx_metal.m's CAS */
 	"void main() {\n"
 	"  float k = pc.rect.x;\n"
 	"  vec2 tx = 1.0 / vec2(textureSize(t, 0));\n"
@@ -16790,23 +16814,10 @@ static const char UTIL_GLSL[] =
 	"  vec3 amp = sqrt(clamp(min(mn, 2.0 - mx) / max(mx, 1e-4), 0.0, 1.0));\n"
 	"  vec3 lobe = -amp * mix(0.125, 0.2, clamp(k, 0.0, 1.0));\n"
 	"  vec3 r = clamp((c + (n + so + w + e) * lobe) / (1.0 + 4.0 * lobe), 0.0, 1.0);\n"
-	"  if (pc.rect.y > 0.0) {\n"
-	"    vec3 gx = clamp(mix(vec3(dot(r, vec3(0.2126, 0.7152, 0.0722))), r, pc.rect.z), 0.0, 1.0);\n"
-	"    gx = mix(gx, gx * gx * (3.0 - 2.0 * gx), pc.rect.w);\n"
-	"    r = mix(r, gx, pc.rect.y);\n"
-	"  }\n"
 	"  oc = vec4(r, 1.0);\n"
 	"}\n"
 	"#else\n"
-	"void main() {\n"
-	"  vec3 r = texture(t, uv).rgb;\n"
-	"  if (pc.rect.y > 0.0) {\n"
-	"    vec3 gx = clamp(mix(vec3(dot(r, vec3(0.2126, 0.7152, 0.0722))), r, pc.rect.z), 0.0, 1.0);\n"
-	"    gx = mix(gx, gx * gx * (3.0 - 2.0 * gx), pc.rect.w);\n"
-	"    r = mix(r, gx, pc.rect.y);\n"
-	"  }\n"
-	"  oc = vec4(r, 1.0);\n"
-	"}\n"
+	"void main() { oc = vec4(texture(t, uv).rgb, 1.0); }\n"
 	"#endif\n"
 	"#endif\n";
 
@@ -16872,9 +16883,8 @@ static int swap_create(void)
 	VkSurfaceCapabilitiesKHR caps;
 	VK_CHECK(vkGetPhysicalDeviceSurfaceCapabilitiesKHR(g_phys, g_surface,
 							   &caps));
-	int pw = 0, ph = 0;
-	if (g_window)
-		SDL_GetWindowSizeInPixels(g_window, &pw, &ph);
+	int pw = atomic_load_explicit(&g_win_pw, memory_order_relaxed);
+	int ph = atomic_load_explicit(&g_win_ph, memory_order_relaxed);
 	VkExtent2D ext = caps.currentExtent;
 	if (ext.width == 0xFFFFFFFFu)
 		ext = (VkExtent2D){ (uint32_t)(pw > 0 ? pw : 1280),
@@ -17174,12 +17184,6 @@ static int present_to_window(GfxTex *bb)
 		UtilPC u;
 		memset(&u, 0, sizeof u);
 		u.rect[0] = sharpen;
-		if (g_fx.grade_on && g_fx.grade_serial == g_serial) {
-			u.rect[1] = g_fx.grade_k[0];
-			u.rect[2] = g_fx.grade_k[1];
-			u.rect[3] = g_fx.grade_k[2];
-			g_fx.grade_on = 0;
-		}
 		vkCmdPushConstants(cb, g_util_layout,
 				   VK_SHADER_STAGE_VERTEX_BIT |
 					   VK_SHADER_STAGE_FRAGMENT_BIT,
@@ -17255,6 +17259,29 @@ static void frame_end(void)
 	atomic_store_explicit(&g_serial_pub, g_serial, memory_order_relaxed);
 }
 
+static void win_pixels_update(void)
+{
+	if (!g_window)
+		return;
+	int pw = 0, ph = 0;
+
+	SDL_GetWindowSizeInPixels(g_window, &pw, &ph);
+	atomic_store_explicit(&g_win_pw, pw, memory_order_relaxed);
+	atomic_store_explicit(&g_win_ph, ph, memory_order_relaxed);
+}
+
+#if defined(GFX_QUEUE)
+static void vk_main_present_sync(void)
+{
+	if (!atomic_load_explicit(&g_game_thread_set, memory_order_relaxed)) {
+		g_game_thread = pthread_self();
+		atomic_store_explicit(&g_game_thread_set, 1,
+				      memory_order_release);
+	}
+	win_pixels_update();
+}
+#endif
+
 void gfx_present(GfxTex *bb)
 {
 	if (!g_dev)
@@ -17262,7 +17289,14 @@ void gfx_present(GfxTex *bb)
 	uint64_t present_start = gfx_profiling || gfx_tracing ? gfx_now_ns() :
 								0;
 	uint64_t acquired = gfx_trace.acquire_ns;
-	g_present_thread = pthread_self();
+#if !defined(GFX_QUEUE)
+	if (!atomic_load_explicit(&g_game_thread_set, memory_order_relaxed)) {
+		g_game_thread = pthread_self();
+		atomic_store_explicit(&g_game_thread_set, 1,
+				      memory_order_release);
+	}
+	win_pixels_update();
+#endif
 	flush_pass();
 	if (g_gt_on > 0)
 		gt_mark(GT_SUN);
@@ -17283,9 +17317,8 @@ void gfx_present(GfxTex *bb)
 				       VK_ACCESS_2_SHADER_SAMPLED_READ_BIT);
 			submit(0);
 		}
-		int pw = 0, ph = 0;
-		if (g_window)
-			SDL_GetWindowSizeInPixels(g_window, &pw, &ph);
+		int pw = atomic_load_explicit(&g_win_pw, memory_order_relaxed);
+		int ph = atomic_load_explicit(&g_win_ph, memory_order_relaxed);
 		if (g_swap && pw > 0 && ph > 0 &&
 		    ((uint32_t)pw != g_swap_extent.width ||
 		     (uint32_t)ph != g_swap_extent.height))
@@ -17506,14 +17539,33 @@ int gfx_init(void *window, int vsync)
 {
 	if (g_dev) {
 		/*
-		 * Already up (host64's sign-in screen, on this same window):
-		 * apply the game's present interval.
+		 * Already up (host64's sign-in screen, or re-attached after a
+		 * window close): apply the present interval and rebind the
+		 * surface if the previous window was detached.
 		 */
+		if (window && !g_window) {
+			g_window = (SDL_Window *)window;
+			win_pixels_update();
+			if (SDL_Vulkan_CreateSurface(g_window, g_inst, NULL,
+						     &g_surface)) {
+				g_swap_stale = 1;
+				swap_create();
+			} else {
+				fprintf(stderr,
+					"[recomp] gfx: no Vulkan surface for the window: %s\n",
+					SDL_GetError());
+				g_surface = VK_NULL_HANDLE;
+			}
+#if defined(GFX_QUEUE)
+			gfxq_present_main_hook = vk_main_present_sync;
+#endif
+		}
 		if (g_vsync != vsync)
 			g_vsync = vsync, g_swap_stale = 1;
 		return 1;
 	}
 	g_window = (SDL_Window *)window;
+	win_pixels_update();
 	g_vsync = vsync;
 	if (!SDL_Vulkan_GetVkGetInstanceProcAddr())
 		vk_pick_loader();
@@ -17999,12 +18051,46 @@ int gfx_init(void *window, int vsync)
 	}
 	if (g_surface)
 		swap_create();
+#if defined(GFX_QUEUE)
+	gfxq_present_main_hook = vk_main_present_sync;
+#endif
 	fprintf(stderr, "[recomp] gfx: Vulkan %u.%u on %s%s%s\n",
 		VK_API_VERSION_MAJOR(g_props.apiVersion),
 		VK_API_VERSION_MINOR(g_props.apiVersion), g_props.deviceName,
 		g_has_bc ? "" : " (no BC textures)",
 		g_has_rt ? " (ray queries)" : "");
 	return 1;
+}
+
+static void vk_detach_window_cb(void *win)
+{
+	if (!g_dev || (win && win != (void *)g_window))
+		return;
+	submit(1);
+	vkDeviceWaitIdle(g_dev);
+	swap_destroy();
+	if (g_swap) {
+		vkDestroySwapchainKHR(g_dev, g_swap, NULL);
+		g_swap = VK_NULL_HANDLE;
+	}
+	if (g_surface) {
+		vkDestroySurfaceKHR(g_inst, g_surface, NULL);
+		g_surface = VK_NULL_HANDLE;
+	}
+	g_window = NULL;
+	atomic_store_explicit(&g_win_pw, 0, memory_order_relaxed);
+	atomic_store_explicit(&g_win_ph, 0, memory_order_relaxed);
+}
+
+void gfx_vk_detach_window(void *win)
+{
+#if defined(GFX_QUEUE)
+	if (!win || win == (void *)g_window)
+		gfxq_present_main_hook = NULL;
+	gfxq_drain_call(vk_detach_window_cb, win);
+#else
+	vk_detach_window_cb(win);
+#endif
 }
 
 #if defined(GFX_QUEUE)

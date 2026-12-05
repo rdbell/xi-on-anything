@@ -831,6 +831,7 @@ void (*user32_background_hook)(void);
 void (*user32_pump_hook)(void);
 int (*user32_overlay_pointer)(void);
 void (*user32_quit_hook)(void);
+void (*user32_destroy_hook)(void *sdl_window);
 
 static uint32_t mouse_keys(SDL_MouseButtonFlags b)
 {
@@ -1445,8 +1446,11 @@ static void destroy(Wnd *w)
 {
 	call_wndproc(w, WM_DESTROY, 0, 0);
 	call_wndproc(w, WM_NCDESTROY, 0, 0);
-	if (w->sdl)
+	if (w->sdl) {
+		if (user32_destroy_hook)
+			user32_destroy_hook(w->sdl);
 		SDL_DestroyWindow(w->sdl);
+	}
 	if (g_focus == w->hwnd)
 		g_focus = 0;
 	w->used = 0;

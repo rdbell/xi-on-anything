@@ -78,6 +78,12 @@ def _cc_info(cc):
     base = os.path.basename(cmd0)
     if any(k in cmd0 for k in ('emcc', 'eabi', 'none-elf', 'android')):
         return False, False
+    cross_prefixes = (
+        'aarch64', 'arm', 'riscv', 'ppc', 'powerpc', 's390', 'mips',
+        'loongarch', 'i386', 'i686',
+    )
+    if '-' in base and any(base.startswith(p) for p in cross_prefixes):
+        return False, False
     text = ' '.join(cc)
     is_zig = 'zig' in base or base in ('zcc', 'zcxx')
     if os.path.isfile(cmd0) and os.path.getsize(cmd0) < 4096:
@@ -96,15 +102,18 @@ def _cc_info(cc):
         if tok == '-target' and i + 1 < len(tokens):
             if not tokens[i + 1].startswith('x86_64'):
                 return is_zig, False
+        elif tok.startswith('--target='):
+            if not tok[len('--target='):].startswith('x86_64'):
+                return is_zig, False
     return is_zig, True
 
 
 def _march_flags(cc):
-    """x86-64 ISA target flags for native Linux builds (XI_MARCH)."""
+    """Optional x86-64 ISA target flags for native Linux builds (XI_MARCH)."""
     is_zig, is_x64 = _cc_info(cc)
     if not is_x64:
         return []
-    arch = os.environ.get('XI_MARCH', 'x86-64-v3').strip()
+    arch = os.environ.get('XI_MARCH', '').strip()
     if not arch or arch.lower() in ('none', '0', 'off', 'false'):
         return []
     # zig cc treats '-' in -march= as feature removal; clang/gcc expect hyphens.

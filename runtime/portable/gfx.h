@@ -385,6 +385,10 @@ uint64_t gfx_window_flags(void);
 int gfx_init(void *sdl_window, int vsync);
 /* A window of this many pixels: the back buffer's new size after Reset. */
 void gfx_resize(uint32_t w, uint32_t h);
+#if defined(XI_GFX_VULKAN)
+/* Tears down the swapchain and surface before SDL destroys the window. */
+void gfx_vk_detach_window(void *sdl_window);
+#endif
 
 /* A vertex or index buffer the game fills once and draws many times: kept on the GPU, uploaded
  * whole when it changes (into a fresh buffer when the GPU may still read the old contents). */

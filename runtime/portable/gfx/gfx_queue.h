@@ -71,8 +71,10 @@ void gfxq_gi_frame(const GfxGiFrame *f);
 void gfxq_world_time(int pass);
 int gfxq_rt_supported(void);
 void gfxq_fx_set(const char *key, float v);
+void gfxq_fx_default(const char *key, float v);
 void gfxq_present(GfxTex *backbuffer);
 void gfxq_finish(void);
+void gfxq_drain_call(void (*fn)(void *), void *arg);
 void gfxq_set_sync_pipelines(int on);
 uint32_t gfxq_failures(void);
 void gfxq_set_focus(const float *pos);
@@ -84,6 +86,8 @@ void gfxq_set_moghouse(int in);
  * first (d3dw_gfx_hook).
  */
 extern void (*gfxq_record_hook)(void);
+/* Runs on the calling thread at the start of each gfxq_present. */
+extern void (*gfxq_present_main_hook)(void);
 void gfxq_trace_dump(const char *path);
 
 /*
@@ -133,6 +137,7 @@ void gfxq_call_result(GfxqCall *call, int result);
 #define gfx_draw gfxq_draw
 #define gfx_scene_done gfxq_scene_done
 #define gfx_fx_set gfxq_fx_set
+#define gfx_fx_default gfxq_fx_default
 #define gfx_present gfxq_present
 #define gfx_finish gfxq_finish
 #define gfx_set_sync_pipelines gfxq_set_sync_pipelines

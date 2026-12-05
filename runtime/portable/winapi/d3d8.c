@@ -2532,9 +2532,16 @@ static inline void st_tss(State *s, uint32_t stage, uint32_t type, uint32_t v)
 	if (s == &g_dev.cur && s->tss[stage][type] != v) {
 		if (k_tss_gen[type] & GEN_PIPE)
 			g_pipe_gen++;
-		if ((type == 11 && (s->tss[stage][11] >> 16) != (v >> 16)) ||
-		    (type == 1 && (s->tss[stage][11] >> 16)))
+		if (type == 11 && (s->tss[stage][11] >> 16) != (v >> 16)) {
 			g_u_gen++;
+		} else if (type == 1 && (s->tss[stage][1] == 1 || v == 1)) {
+			for (uint32_t j = stage; j < 8; ++j) {
+				if (s->tss[j][11] >> 16) {
+					g_u_gen++;
+					break;
+				}
+			}
+		}
 		g_pb_sgen++;
 #if defined(FFXI_WII) || defined(XI_WII_HOST_TEST)
 		if (tss_is_r(stage, type) && !(g_hoist_mut & 32u))
@@ -3336,12 +3343,10 @@ void d3d8_probe_test(Guest *g, GuestFn orig, int character)
 		Obj *rt = cur_rt();
 		Obj *st = obj(rd32(g->esp + 20));
 		uint32_t rect_ptr = rd32(g->esp + 4);
-		int32_t max_w = (int32_t)(g_dev.cur.vp[2] ?
-						  g_dev.cur.vp[2] :
-						  (rt ? rt->width : 0));
-		int32_t max_h = (int32_t)(g_dev.cur.vp[3] ?
-						  g_dev.cur.vp[3] :
-						  (rt ? rt->height : 0));
+		int32_t max_w = (int32_t)(rt && rt->width ? rt->width :
+							    g_dev.cur.vp[2]);
+		int32_t max_h = (int32_t)(rt && rt->height ? rt->height :
+							     g_dev.cur.vp[3]);
 
 		if (st && st->container_obj)
 			st = st->container_obj;

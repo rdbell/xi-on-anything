@@ -46,16 +46,21 @@ void objc_autoreleasePoolPop(void *pool);
  * What d3d8.c holds as a GfxTex* or GfxBuf*: the back end's object, once the
  * render thread has made it.
  */
+#define QASYNC_PROBES 16u
+
 typedef struct QTex {
 	GfxTex *real;
 	uint32_t fmt, w, h;
 	/*
-	 * Async read answers: three copies the render thread fills in turn. pub
-	 * is the newest + 1.
+	 * Async read answers: one slot per read within a frame so multiple
+	 * probes on the same target keep separate histories. async_lock guards
+	 * the short buffer copy between the game and render threads.
 	 */
-	uint8_t *async[3];
-	uint32_t async_size, async_key;
-	volatile uint32_t async_pub;
+	uint8_t *async_buf[QASYNC_PROBES];
+	uint8_t async_ready[QASYNC_PROBES];
+	uint8_t *async_tmp;
+	uint32_t async_size, async_key, async_frame, async_count;
+	uint32_t async_lock;
 } QTex;
 
 typedef struct QBuf {
@@ -142,7 +147,7 @@ static uint32_t vertex_count(uint32_t prim, uint32_t n)
 	case GFX_TRIANGLESTRIP:
 		return n + 2;
 	case GFX_TRIANGLEFAN:
-		return n * 3;
+		return n + 2;
 	default:
 		return 0;
 	}
@@ -237,6 +242,7 @@ struct GfxqCall {
 	uint32_t u[6];
 	int result;
 	volatile uint32_t done;
+	void (*user_fn)(void *arg);
 };
 
 typedef struct Cmd {
@@ -412,6 +418,7 @@ static void drain(void)
 {
 	if (gfxq_record_hook)
 		gfxq_record_hook();
+	batch_flush();
 #if defined(GFXQ_OWNED)
 	if (g_threaded) {
 		GfxqCall c = { nop_call };
@@ -530,15 +537,30 @@ typedef struct CreateRec {
 	uint32_t fmt, w, h_, levels, size;
 } CreateRec;
 
-static void run_async_read(QTex *t, uint32_t face, uint32_t level,
-			   uint32_t pitch)
+static void qasync_lock(QTex *t)
 {
-	uint32_t pub = t->async_pub,
-		 next = pub % 3; /* pub is 1..3 or 0: write the one after it */
-	if (!t->async[next])
-		t->async[next] = (uint8_t *)malloc(t->async_size);
-	gfx_tex_read_async(t->real, face, level, t->async[next], pitch);
-	plat_atomic_cas32(&t->async_pub, pub, next + 1);
+	while (plat_atomic_cas32(&t->async_lock, 0, 1) != 0)
+		plat_pause();
+}
+
+static void qasync_unlock(QTex *t)
+{
+	plat_atomic_cas32(&t->async_lock, 1, 0);
+}
+
+static void run_async_read(QTex *t, uint32_t slot, uint32_t face,
+			   uint32_t level, uint32_t pitch)
+{
+	if (slot >= QASYNC_PROBES || !t->async_size || !t->async_buf[slot])
+		return;
+	if (!t->async_tmp)
+		t->async_tmp = (uint8_t *)calloc(1, t->async_size);
+	if (!t->async_tmp)
+		return;
+	gfx_tex_read_async(t->real, face, level, t->async_tmp, pitch);
+	qasync_lock(t);
+	memcpy(t->async_buf[slot], t->async_tmp, t->async_size);
+	qasync_unlock(t);
 }
 
 void gfxq_call_result(GfxqCall *c, int result)
@@ -625,8 +647,9 @@ static void run_batch(Batch *b)
 			QTex *q = *(QTex *const *)body;
 			if (q->real)
 				gfx_tex_destroy(q->real);
-			for (int i = 0; i < 3; ++i)
-				free(q->async[i]);
+			for (uint32_t i = 0; i < QASYNC_PROBES; ++i)
+				free(q->async_buf[i]);
+			free(q->async_tmp);
 			free(q);
 			break;
 		}
@@ -648,7 +671,7 @@ static void run_batch(Batch *b)
 		case OP_TEX_READ_ASYNC: {
 			const TexUp *r = (const TexUp *)body;
 			if (r->t->real)
-				run_async_read(r->t, r->face, r->level,
+				run_async_read(r->t, r->x, r->face, r->level,
 					       r->pitch);
 			break;
 		}
@@ -810,11 +833,9 @@ static void consume(uint32_t t)
 		plat_atomic_add32(&g_tail, 1);
 		plat_wake_all32(&g_tail);
 		/*
-		 * Shrink one grown for a large texture upload. Kept at that
-		 * size, the batches held 51 MB after a long session
-		 * (heap_sites.c, on the Switch).
+		 * Shrink one grown for a large texture upload so recycled
+		 * batches do not retain tens of megabytes for the whole run.
 		 */
-#if defined(__SWITCH__)
 		if (b->cap > FLUSH_BYTES * 4) {
 			uint8_t *p = (uint8_t *)malloc(FLUSH_BYTES * 2);
 			if (p) {
@@ -822,7 +843,6 @@ static void consume(uint32_t t)
 				b->p = p, b->cap = FLUSH_BYTES * 2;
 			}
 		}
-#endif
 		if (g_fhead - g_ftail < NSLOTS) {
 			g_free[g_fhead % NSLOTS] = b;
 			plat_atomic_add32(&g_fhead, 1);
@@ -1072,32 +1092,51 @@ void gfxq_tex_read_async(GfxTex *t, uint32_t face, uint32_t level, void *dst,
 	QTex *q = (QTex *)t;
 	if (!q)
 		return;
+	if (!g_threaded) {
+		drain();
+		gfx_tex_read_async(real_tex(t), face, level, dst, pitch);
+		return;
+	}
 	uint32_t key = face << 16 | level, lh = level_dim(q->h, level);
 	uint32_t size = (uint32_t)((size_t)pitch *
 				   (fmt_block(q->fmt) ? (lh + 3) / 4 : lh));
-	uint32_t pub = q->async_pub;
-	if (!g_threaded || !pub || q->async_key != key ||
-	    q->async_size != size) {
-		/*
-		 * First read of this level (or no thread): run in place as the
-		 * back end would, once the render thread is done with any
-		 * queued read of the old one, which fills these buffers.
-		 */
-		drain();
-		for (int i = 0; i < 3; ++i)
-			free(q->async[i]), q->async[i] = NULL;
-		q->async_key = key, q->async_size = size, q->async_pub = 0;
-		gfxq_tex_read(
-			t, face, level, dst,
-			pitch); /* waits: the first answer is a real one */
-		q->async[0] = (uint8_t *)malloc(size);
-		memcpy(q->async[0], dst, size);
-		q->async_pub = 1;
+
+	if (q->async_frame != g_presents_sent) {
+		q->async_frame = g_presents_sent;
+		q->async_count = 0;
+	}
+	uint32_t slot = q->async_count++;
+
+	if (slot >= QASYNC_PROBES) {
+		gfxq_tex_read(t, face, level, dst, pitch);
 		return;
 	}
-	memcpy(dst, q->async[pub - 1], size);
+	if (q->async_key != key || q->async_size != size) {
+		drain();
+		for (uint32_t i = 0; i < QASYNC_PROBES; ++i) {
+			free(q->async_buf[i]);
+			q->async_buf[i] = NULL;
+			q->async_ready[i] = 0;
+		}
+		free(q->async_tmp);
+		q->async_tmp = NULL;
+		q->async_key = key;
+		q->async_size = size;
+	}
+	if (!q->async_ready[slot]) {
+		gfxq_tex_read(t, face, level, dst, pitch);
+		q->async_buf[slot] = (uint8_t *)malloc(size);
+		if (q->async_buf[slot]) {
+			memcpy(q->async_buf[slot], dst, size);
+			q->async_ready[slot] = 1;
+		}
+		return;
+	}
+	qasync_lock(q);
+	memcpy(dst, q->async_buf[slot], size);
+	qasync_unlock(q);
 	TexUp *r = (TexUp *)rec(OP_TEX_READ_ASYNC, sizeof *r);
-	*r = (TexUp){ q, face, level, 0, 0, 0, 0, pitch };
+	*r = (TexUp){ q, face, level, slot, 0, 0, 0, pitch };
 	done();
 }
 
@@ -1955,14 +1994,72 @@ int gfxq_rt_supported(void)
 	return c.result;
 }
 
+static void fx_set_call(GfxqCall *c)
+{
+	float v;
+
+	memcpy(&v, &c->u[0], 4);
+	gfx_fx_set((const char *)c->p[0], v);
+	gfxq_call_done(c);
+}
+
+static void fx_default_call(GfxqCall *c)
+{
+	float v;
+
+	memcpy(&v, &c->u[0], 4);
+	gfx_fx_default((const char *)c->p[0], v);
+	gfxq_call_done(c);
+}
+
+static void drain_user_call(GfxqCall *c)
+{
+	c->user_fn(c->p[0]);
+	gfxq_call_done(c);
+}
+
+void gfxq_drain_call(void (*fn)(void *), void *arg)
+{
+	if (!g_threaded) {
+		drain();
+		fn(arg);
+		return;
+	}
+	GfxqCall c = { .fn = drain_user_call, .user_fn = fn, .p = { arg } };
+
+	call_wait(&c);
+}
+
 void gfxq_fx_set(const char *key, float v)
 {
-	size_t n = strlen(key) + 1;
-	uint8_t *p = (uint8_t *)rec(OP_FX_SET, 4 + n);
-	memcpy(p, &v, 4);
-	memcpy(p + 4, key, n);
-	done();
+	/*
+	 * Keep the per-frame zone-in veil async; every other setting syncs so
+	 * immediate gfx_fx_get / menu save reads back the new value.
+	 */
+	if (g_threaded && strcmp(key, "scene_veil") == 0) {
+		size_t n = strlen(key) + 1;
+		uint8_t *p = (uint8_t *)rec(OP_FX_SET, 4 + n);
+
+		memcpy(p, &v, 4);
+		memcpy(p + 4, key, n);
+		done();
+		return;
+	}
+	GfxqCall c = { .fn = fx_set_call, .p = { (void *)key } };
+
+	memcpy(&c.u[0], &v, 4);
+	call_wait(&c);
 }
+
+void gfxq_fx_default(const char *key, float v)
+{
+	GfxqCall c = { .fn = fx_default_call, .p = { (void *)key } };
+
+	memcpy(&c.u[0], &v, 4);
+	call_wait(&c);
+}
+
+void (*gfxq_present_main_hook)(void);
 
 static void profile_line(void)
 {
@@ -2088,6 +2185,8 @@ static void adapt_interval(uint64_t enter, uint64_t leave)
 
 void gfxq_present(GfxTex *backbuffer)
 {
+	if (gfxq_present_main_hook)
+		gfxq_present_main_hook();
 #if defined(__SWITCH__)
 	uint64_t enter = gfx_now_ns();
 #endif

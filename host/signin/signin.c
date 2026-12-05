@@ -2533,6 +2533,9 @@ int signin_run(const SigninSetup *setup, SigninResult *out)
 		fprintf(stderr,
 			"[signin] the install's UI art did not load (is --game the FINAL FANTASY XI folder?)\n");
 		uidraw_close();
+#if defined(XI_GFX_VULKAN)
+		gfx_vk_detach_window(win);
+#endif
 		SDL_DestroyWindow(win);
 		free(u);
 		return -1;
@@ -2783,6 +2786,9 @@ int signin_run(const SigninSetup *setup, SigninResult *out)
 	uidraw_close();
 	free(u);
 	if (!result) {
+#if defined(XI_GFX_VULKAN)
+		gfx_vk_detach_window(win);
+#endif
 		SDL_DestroyWindow(win);
 		return 0;
 	}

@@ -1,8 +1,6 @@
-/*
- * geometry_guest.c's wrappers on this build's skinning functions
- * (recomp/meta/builds.json "wraps" and "geometry"). On by default on builds
- * with a verified layout; FFXI_NATIVE_GEOMETRY=0 keeps the translation.
- */
+/* geometry_guest.c's wrappers on this build's skinning functions (recomp/meta/builds.json "wraps" and
+ * "geometry"). Off unless FFXI_NATIVE_GEOMETRY=1; builds without a verified layout keep the
+ * translation. Each wrapper falls back to the original body it replaces. */
 #include "build.h"
 #include "geometry_guest.h"
 #include "runtime.h"
@@ -49,8 +47,7 @@ static void weighted(Guest *g)
 void geometry_hooks_init(void)
 {
 	const char *enabled = getenv("FFXI_NATIVE_GEOMETRY");
-
-	if (enabled && strcmp(enabled, "0") == 0)
+	if (!enabled || strcmp(enabled, "1"))
 		return;
 #if FFXI_GEOMETRY_LAYOUT == 1
 	/* all or nothing, and never over another extension's wrapper */
@@ -63,11 +60,10 @@ void geometry_hooks_init(void)
 	rt_wrap_geometry_rigid = rigid;
 	rt_wrap_geometry_weighted = weighted;
 	rt_wrap_geometry_parent = parent;
-	rt_log("[recomp] geometry: native SSE-order adapter installed for %s; guarded fallback active\n",
+	rt_log("[recomp] geometry: opt-in SSE-order adapter installed for %s; guarded fallback active\n",
 	       FFXI_BUILD);
 #else
-	if (enabled && strcmp(enabled, "1") == 0)
-		rt_log("[recomp] geometry: no verified adapter for %s; original translation retained\n",
-		       FFXI_BUILD);
+	rt_log("[recomp] geometry: no verified adapter for %s; original translation retained\n",
+	       FFXI_BUILD);
 #endif
 }
