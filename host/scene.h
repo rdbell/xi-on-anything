@@ -6,6 +6,13 @@
 #pragma once
 #include <stdint.h>
 
+#ifdef XI_GFX_NULL
+#include "guest.h"
+
+extern GuestFn rt_wrap_actor_name_draw, rt_wrap_effect_draw;
+extern const GuestFn rt_orig_actor_name_draw, rt_orig_effect_draw;
+#endif
+
 /*
  * Call once, after the device exists. Checks the setting, the back end's
  * support and the build's addresses.
