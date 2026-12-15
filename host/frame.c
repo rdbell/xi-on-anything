@@ -106,6 +106,12 @@ static const uint32_t WAIT_SITES[] = {
 struct sim_clock frame_sim;
 static struct group_clock g_group;
 
+#if defined(XI_GFX_NULL) && defined(FFXI_WRAP_GROUND_SWEEP) && \
+	defined(FFXI_WRAP_ATTACHMENT_OFFSET)
+#define HAVE_MOVEMENT 1
+#include "movement.inc"
+#endif
+
 static int g_on; /* the host supplies this frame's delta */
 static int
 	g_menus30; /* this frame: out of the world at the player's 60 fps or uncapped, kept to the menus' 30 fps pace */
@@ -1297,6 +1303,12 @@ void frame_setup(void)
 		 !strcmp(s, "orig")  ? MODE_ORIG :
 				       MODE_SPLIT;
 	sim_setup();
+#if HAVE_MOVEMENT
+	if (frame_sim.fps) {
+		rt_wrap_ground_sweep = ground_sweep;
+		rt_wrap_attachment_offset = attachment_offset;
+	}
+#endif
 	s = getenv("FFXI_GROUP_CLOCK_FD");
 	if (s && *s) {
 		group_open(&g_group, s, frame_sim.fps);
