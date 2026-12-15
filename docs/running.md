@@ -270,6 +270,7 @@ and no newline. Numbers are unsigned decimal. Use a fresh positive
 | `FFXI_HEADLESS_CHARACTER=<name>` | [Start a headless test in the world](#start-a-headless-test-in-the-world) on loopback. |
 | `FFXI_TIME_SCALE=<rate>` | [Fixed steps](#speed-up-or-step-through-a-test) in the world. Game seconds per real second. Use 0 to start paused. |
 | `FFXI_HEADLESS_AUDIO=1` | Keep the game's sound setting in fixed-step tests with the null renderer. By default these tests turn off sound for the run only. |
+| `FFXI_HEADLESS_NATIVE_MOVEMENT=0` | Use the game's own ground and bone queries in fixed-step tests with the null renderer. |
 | `FFXI_SIM_FPS=<n>` | Frames per game second with `FFXI_TIME_SCALE`. From 30 to 1000, default 60. |
 | `FFXI_GROUP_CLOCK_FD=<fd>` | [Run several clients on one clock](#run-several-clients-on-one-clock) on Linux. |
 | `FFXI_CONTROL=<port>` | Open the local control port. Use 1 for port 54300. |
