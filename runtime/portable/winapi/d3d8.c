@@ -11072,8 +11072,18 @@ static void lock_rect(Obj *s, uint32_t locked, uint32_t rect,
 			sc->wr_known = 0,
 			sc->edge0 =
 				0; /* written by the CPU: what it holds isn't followed (fade_scissor) */
-	} else if (!(flags & LOCK_READONLY))
+	} else if (!(flags & LOCK_READONLY)) {
 		mark_dirty(s);
+	} else if ((s->usage & USAGE_RENDERTARGET) &&
+		   s->format == FMT_A8R8G8B8 && s->width == 16 &&
+		   s->height == 16 && bits) {
+		/*
+		 * The null renderer has no pixels to read back. An empty
+		 * probe hides the actor and blocks interaction with it.
+		 */
+		g_probe_sky = 0;
+		memset(GUEST_PTR(bits), 0xff, s->size);
+	}
 	if (rect) {
 		uint32_t l = rd32(rect), t = rd32(rect + 4),
 			 blk = fmt_block(s->format);

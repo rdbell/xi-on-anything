@@ -126,7 +126,9 @@ and add `--kit build/kit` to either build command.
 
 For CPU profiling without a GPU, use SDL 3 with its dummy video driver.
 The null renderer skips Vulkan and the render queue. It has no frames to
-capture. Set `FFXI_PROFILE=1` to log frame times.
+capture. It reports actors as visible when the game checks for occlusion.
+The game still checks interaction range. Set `FFXI_PROFILE=1` to log frame
+times.
 
 ```sh
 python3 tools/build_posix.py host64-headless --game "$GAME"

@@ -634,6 +634,21 @@ def host64(game, target='host64'):
 def gfxtest():
     """The back end alone (gfx_test), then the D3D8 front end on it through its COM thunks (d3d8_test)."""
     sdl_cflags, sdl_libs = sdl()
+    d3d = PORTABLE + [
+        'runtime/portable/winapi/user32.c',
+        'runtime/portable/winapi/input.c',
+        'runtime/portable/winapi/d3d8.c',
+        'tests/gfx/d3d8_test.c',
+    ]
+    if sys.platform == 'linux':
+        objs = compile_stale(
+            d3d + ['runtime/portable/gfx/gfx_null.c'],
+            'build/d3d8test-null',
+            sdl_cflags + ['-DXI_GFX_NULL', '-UXI_HEADLESS_VK'])
+        run(CC + ['-o', 'build/d3d8_test_null'] + objs + sdl_libs +
+            ['-lm', '-lpthread'])
+        run(['build/d3d8_test_null'])
+
     # gfx_test and d3d8_test include raw gfx.h and test the back end directly
     # without the render queue.
     gfx = [s for s in GFX_SOURCES if not s.endswith('/gfx_queue.c')]
@@ -641,16 +656,7 @@ def gfxtest():
                          sdl_cflags)
     run(CC + ['-o', 'build/gfx_test'] + objs + sdl_libs + GFX_LIBS)
     run(['build/gfx_test'])
-    objs = compile_stale(
-        PORTABLE + gfx + [
-            'runtime/portable/winapi/user32.c',
-            'runtime/portable/winapi/input.c',
-            'runtime/portable/winapi/d3d8.c',
-            'tests/gfx/d3d8_test.c',
-        ],
-        'build/d3d8test',
-        sdl_cflags,
-    )
+    objs = compile_stale(d3d + gfx, 'build/d3d8test', sdl_cflags)
     run(CC + ['-o', 'build/d3d8_test'] + objs + sdl_libs + GFX_LIBS + ['-lm', '-lpthread'])
     run(['build/d3d8_test'])
 
