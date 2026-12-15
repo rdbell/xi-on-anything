@@ -3,6 +3,8 @@
  * single-precision arithmetic. Keep the order of additions, even where
  * two coordinates of the same point use different orders.
  */
+#include "addons/xi.h"
+
 extern GuestFn rt_wrap_ground_sweep, rt_wrap_attachment_offset;
 extern const GuestFn rt_orig_ground_sweep, rt_orig_attachment_offset;
 
@@ -11,11 +13,17 @@ struct ground_vec {
 };
 
 struct ground_query {
-	uint32_t world, dest;
-	struct ground_vec from, to;
+	uint32_t world, matrix, face;
+	struct ground_vec from, to, point, normal;
 	float low, high, best;
-	int hit;
 };
+
+/* Check the offset before adding it to a 32-bit guest address. */
+static int movement_span(uint32_t base, uint64_t offset, uint32_t size)
+{
+	return base && offset <= UINT32_MAX - base &&
+	       xi_mapped(base + offset, size);
+}
 
 static struct ground_vec ground_read(uint32_t p)
 {
@@ -74,13 +82,24 @@ static void ground_hit(struct ground_query *q, uint32_t m, uint32_t face,
 	struct ground_vec point = ground_point(m, p);
 	struct ground_vec delta = ground_sub(q->from, point);
 	float distance = ground_dot(delta, delta);
-	uint32_t w = q->world, material, flags = 0;
 
 	if (q->best <= distance)
 		return;
 	q->best = distance;
-	q->hit = 1;
-	ground_write(q->dest, point);
+	q->matrix = m;
+	q->face = face;
+	q->point = point;
+	q->normal = n;
+}
+
+/* Leave all guest outputs untouched until the whole sweep succeeds. */
+static void ground_commit(const struct ground_query *q, uint32_t dest)
+{
+	uint32_t m = q->matrix, face = q->face, w = q->world;
+	uint32_t material, flags = 0;
+	struct ground_vec n = q->normal;
+
+	ground_write(dest, q->point);
 	ground_write(w + 0x1a114, n);
 	/* The normal uses a packed 3x3 matrix. */
 	for (unsigned int i = 0; i < 12; i += 4) {
@@ -102,16 +121,26 @@ static void ground_hit(struct ground_query *q, uint32_t m, uint32_t face,
 	wr32(w + 0x1807c, rd32(m + 0xa8));
 }
 
-static void ground_mesh(struct ground_query *q, uint32_t m, uint32_t mesh)
+static int ground_vertex(uint32_t base, uint32_t index, struct ground_vec *v)
+{
+	if (!movement_span(base, 12 * index, 12))
+		return 0;
+	*v = ground_read(base + 12 * index);
+	return 1;
+}
+
+static int ground_mesh(struct ground_query *q, uint32_t m, uint32_t mesh)
 {
 	struct ground_vec start, end, d, unit;
 	uint32_t verts, normals, face;
 	float inv;
 	int count;
 
-	if (!mesh || rdf32(m + 0xb4) > q->high || rdf32(m + 0xb8) < q->low ||
+	if (!xi_mapped(m, 0xc0) || !xi_mapped(mesh, 14))
+		return 0;
+	if (rdf32(m + 0xb4) > q->high || rdf32(m + 0xb8) < q->low ||
 	    rd32(q->world + 4) == rd32(m + 0xbc))
-		return;
+		return 1;
 
 	start = ground_point(m + 0x40, q->from);
 	end.x = ground_axis(m + 0x40, q->to);
@@ -119,7 +148,7 @@ static void ground_mesh(struct ground_query *q, uint32_t m, uint32_t mesh)
 	end.z = ground_end_axis(m + 0x48, q->to);
 	d = ground_sub(end, start);
 	if (d.x == 0 && d.y == 0 && d.z == 0)
-		return;
+		return 1;
 	inv = 1.0f / sqrtf(ground_dot(d, d));
 	unit = (struct ground_vec){ d.x * inv, d.y * inv, d.z * inv };
 
@@ -127,46 +156,59 @@ static void ground_mesh(struct ground_query *q, uint32_t m, uint32_t mesh)
 	normals = rd32(mesh + 4);
 	face = rd32(mesh + 8);
 	count = (int16_t)rd16(mesh + 12);
+	if (count <= 0 || !verts || !normals || !xi_mapped(face, 8 * count))
+		return 0;
 	for (int i = 0; i < count; i++, face += 8) {
 		uint32_t index = rd16(face + 6) & 0x7fff;
-		struct ground_vec v = ground_read(normals + 12 * index);
-		struct ground_vec n = { -v.x, -v.y, -v.z };
-		struct ground_vec a, b, c, p;
+		struct ground_vec a, b, c, p, v, n;
 		float den, t;
 
+		if (!ground_vertex(normals, index, &v))
+			return 0;
+		n = (struct ground_vec){ -v.x, -v.y, -v.z };
 		if (ground_dot(n, unit) <= 0)
 			continue;
 		den = ground_dot(n, d);
 		if (den == 0)
 			continue;
-		a = ground_read(verts + 12 * (rd16(face) & 0x7fff));
+		if (!ground_vertex(verts, rd16(face) & 0x7fff, &a))
+			return 0;
 		t = (ground_dot(n, start) - ground_dot(n, a)) * (-1.0f / den);
 		if (t < 0 || t >= 1)
 			continue;
 		p = (struct ground_vec){ start.x + d.x * t, start.y + d.y * t,
 					 start.z + d.z * t };
-		b = ground_read(verts + 12 * (rd16(face + 2) & 0x3fff));
+		if (!ground_vertex(verts, rd16(face + 2) & 0x3fff, &b))
+			return 0;
 		if (ground_outside(a, b, p, n))
 			continue;
-		c = ground_read(verts + 12 * (rd16(face + 4) & 0x3fff));
+		if (!ground_vertex(verts, rd16(face + 4) & 0x3fff, &c))
+			return 0;
 		if (!ground_outside(b, c, p, n) && !ground_outside(c, a, p, n))
 			ground_hit(q, m, face, p, n);
 	}
+	return 1;
 }
 
-static void ground_cell(struct ground_query *q, uint32_t cell)
+static int ground_cell(struct ground_query *q, uint32_t cell)
 {
-	while (cell) {
-		uint32_t flags = rd32(cell), entry = cell + 4;
+	uint32_t flags, bytes, entry, end;
 
-		if (!flags)
-			break;
-		cell = entry + 8 * (flags & 0x7ff);
-		if (flags & 0x2000)
-			continue;
-		for (; entry != cell; entry += 8)
-			ground_mesh(q, rd32(entry), rd32(entry + 4));
-	}
+	if (!xi_mapped(cell, 4))
+		return 0;
+	flags = rd32(cell);
+	bytes = 8 * (flags & 0x7ff);
+	entry = cell + 4;
+	end = entry + bytes;
+	/* The last word links to another list. Let the game follow it. */
+	if (!xi_mapped(entry, bytes + 4) || rd32(end))
+		return 0;
+	if (flags & 0x2000)
+		return 1;
+	for (; entry != end; entry += 8)
+		if (!ground_mesh(q, rd32(entry), rd32(entry + 4)))
+			return 0;
+	return 1;
 }
 
 /* Coordinates just below zero truncate to cell zero. */
@@ -177,48 +219,70 @@ static int ground_index(float coord)
 	return cell > -1 && cell < 0x1p31f ? (int)cell : -1;
 }
 
+/* A negative result hands the original query back to the game. */
 static int ground_grid(uint32_t w, uint32_t from, uint32_t to, uint32_t dest)
 {
-	struct ground_query q = { .world = w, .dest = dest, .best = 1e6f };
-	uint32_t grid = rd32(w + 0x60);
-	int width, height, x, z, span, first_x, first_z;
+	struct ground_query q = { .world = w, .best = 1e6f };
+	uint32_t grid;
+	int width, height, x, z, span, first_x, first_z, last_x;
 
-	wr32(w + 0x1807c, 0);
-	if (!grid)
-		return 0;
+	if (!xi_mapped(w, 0x64) || !movement_span(w, 0x1807c, 4) ||
+	    !movement_span(w, 0x1a114, 12) || !movement_span(w, 0x3413a, 38) ||
+	    !xi_mapped(from, 12) || !xi_mapped(to, 12) || !xi_mapped(dest, 12))
+		return -1;
+	grid = rd32(w + 0x60);
+	width = (int32_t)rd32(w + 0x48);
+	height = (int32_t)rd32(w + 0x4c);
+	if (!grid || width <= 0 || height <= 0 ||
+	    (uint64_t)width * height > (UINT32_MAX - grid) / 4)
+		return -1;
 	q.from = ground_read(from);
 	q.to = ground_read(to);
 	q.low = fminf(q.from.y, q.to.y);
 	q.high = fmaxf(q.from.y, q.to.y);
-	width = (int32_t)rd32(w + 0x48);
-	height = (int32_t)rd32(w + 0x4c);
 	x = ground_index(rdf32(w + 0x40) + q.from.x);
 	z = ground_index(rdf32(w + 0x44) + q.from.z);
 	if (x < 0 || z < 0 || x >= width || z >= height)
-		return 0;
+		goto miss;
 
 	span = rd8(w + 0x3413a) ? 2 : 1;
 	first_x = x < span ? 0 : x - span;
 	first_z = z < span ? 0 : z - span;
+	last_x = x + span < width ? x + span : width - 1;
 	for (int r = first_z; r < height && r <= z + span; r++) {
 		uint32_t row = grid + 4u * r * width;
 
-		for (int c = first_x; c < width && c <= x + span; c++)
-			ground_cell(&q, rd32(row + 4u * c));
+		if (!xi_mapped(row + 4u * first_x, 4 * (last_x - first_x + 1)))
+			return -1;
+		for (int c = first_x; c <= last_x; c++)
+			if (!ground_cell(&q, rd32(row + 4u * c)))
+				return -1;
 	}
-	return q.hit;
+	if (q.matrix) {
+		ground_commit(&q, dest);
+		return 1;
+	}
+miss:
+	wr32(w + 0x1807c, 0);
+	return 0;
 }
 
 static void ground_sweep(Guest *g)
 {
 	uint32_t from = rt_arg(g, 0), to = rt_arg(g, 1), dest = rt_arg(g, 2);
+	int hit;
 
 	if (!frame_sim.active || gfx_profiling || (g->fcw & 0x300) ||
-	    dest == from || dest == to) {
-		rt_orig_ground_sweep(g);
-		return;
-	}
-	rt_return(g, ground_grid(g->ecx, from, to, dest), 12);
+	    dest == from || dest == to)
+		goto guest;
+	hit = ground_grid(g->ecx, from, to, dest);
+	if (hit < 0)
+		goto guest;
+	rt_return(g, hit, 12);
+	return;
+
+guest:
+	rt_orig_ground_sweep(g);
 }
 
 /*
@@ -231,23 +295,32 @@ static uint32_t attachment_record(uint32_t model, uint32_t id)
 	uint32_t slot = rd32(model + 12);
 	uint32_t body, obj;
 
-	if (!pool || slot < pool + 8 || slot > pool + 0x40004)
+	if (!pool || pool > UINT32_MAX - 0x40004 || slot < pool + 8 ||
+	    slot > pool + 0x40004 || !xi_mapped(slot, 4))
 		return 0;
 	body = rd32(slot);
 	if (!body || (body >= pool + 8 && body <= pool + 0x40004))
 		return 0;
 	obj = body;
 	for (int depth = 0; depth < 20; depth++) {
-		uint32_t link = rd32(obj + 40);
-		uint32_t next = link ? rd32(link) : 0;
+		uint32_t link, next;
 
+		if (!xi_mapped(obj, 0x38))
+			return 0;
+		link = rd32(obj + 40);
+		if (!xi_mapped(link, 4))
+			return 0;
+		next = rd32(link);
 		if (!next)
 			return 0;
 		if (next == obj) {
-			if (rd32(obj + 28))
-				return 0;
 			/* Each bone takes 30 bytes, each attachment 26. */
-			return body + 0x38 + 30 * rd16(body + 0x32) + 26 * id;
+			uint32_t bones = rd16(body + 0x32);
+			uint32_t offset = 0x38 + 30 * bones + 26 * id;
+
+			if (rd32(obj + 28) || !movement_span(body, offset, 26))
+				return 0;
+			return body + offset;
 		}
 		obj = next;
 	}
@@ -256,7 +329,8 @@ static uint32_t attachment_record(uint32_t model, uint32_t id)
 
 static int attachment_methods(uint32_t vt)
 {
-	return rd32(vt + 0x34c) == FFXI_ACTOR_FORM_1_4 + RD &&
+	return xi_mapped(vt, 0x370) &&
+	       rd32(vt + 0x34c) == FFXI_ACTOR_FORM_1_4 + RD &&
 	       rd32(vt + 0x358) == FFXI_ACTOR_FORM_54 + RD &&
 	       rd32(vt + 0x36c) == FFXI_ACTOR_FORM_3D_51 + RD &&
 	       rd32(vt + 0x110) == FFXI_ACTOR_SCALE + RD;
@@ -282,9 +356,12 @@ static void attachment_offset(Guest *g)
 
 	/* Attachment 2 uses a separate transform. */
 	if (!frame_sim.active || gfx_profiling || (g->fcw & 0x300) || id == 2 ||
-	    id >= 128 || !attachment_methods(rd32(actor)))
+	    id >= 128 || !xi_mapped(actor, 0x760) || !xi_mapped(dest, 16) ||
+	    !attachment_methods(rd32(actor)))
 		goto guest;
 	parent = rd32(actor + 0x70);
+	if (parent && !xi_mapped(parent, 0x208))
+		goto guest;
 	type = parent ? rd32(parent + 0x170) : 0;
 	form = rd32(actor + 0xa4);
 	lower_root = ((form < 1 || form > 4) && type == 5) ||
@@ -292,6 +369,8 @@ static void attachment_offset(Guest *g)
 	lower_half = (form < 0x3d || form > 0x51) && type >= 0x3f &&
 		     type <= 0x53;
 	model = rd32(actor + 0x6b8);
+	if (model && !xi_mapped(model, 24))
+		goto guest;
 	has_pose = (rd8(actor + 0x6a4) & 0x10) && model;
 	if (has_pose || lower_root || lower_half) {
 		uint32_t record = model ? attachment_record(model, id) : 0;
@@ -305,7 +384,8 @@ static void attachment_offset(Guest *g)
 			adjust = lower_root ? -1.3f : lower_half ? -0.5f : 0;
 		if (has_pose) {
 			matrix = rd32(model + 20);
-			if (!matrix || index < 0)
+			if (index < 0 ||
+			    !movement_span(matrix, 64u * index, 64))
 				goto guest;
 			attachment_point(p, matrix + 64u * index, record);
 		}

@@ -33,6 +33,27 @@ const GuestFn rt_orig_attachment_offset = fallback;
 
 #include "movement.inc"
 
+int xi_mapped(uint32_t addr, uint32_t bytes)
+{
+	return addr && (uint64_t)addr + bytes <= sizeof(window);
+}
+
+static void expect_fallback(Guest *g, uint32_t addr, uint32_t bad)
+{
+	static unsigned char untouched[sizeof(window)];
+	Guest saved = *g;
+	uint32_t value = rd32(addr);
+	int before = fallbacks;
+
+	wr32(addr, bad);
+	memcpy(untouched, window, sizeof(window));
+	ground_sweep(g);
+	assert(fallbacks == before + 1);
+	assert(!memcmp(&saved, g, sizeof(saved)));
+	assert(!memcmp(untouched, window, sizeof(window)));
+	wr32(addr, value);
+}
+
 static void identity(uint32_t m)
 {
 	for (int i = 0; i < 4; i++)
@@ -93,7 +114,27 @@ static void ground(void)
 	assert(!ground_grid(w, from, to, dest));
 	wrf32(from + 4, 0);
 	wrf32(to + 4, 1);
-	assert(ground_grid(w, from, to, dest));
+	assert(ground_grid(w, from, to, dest) == 1);
+
+	/* The first triangle hits before the second entry fails. */
+	g.esp = 0x300;
+	wrf32(from + 4, -1);
+	wrf32(to + 4, 2);
+	wr32(w + 0x1807c, 42);
+	expect_fallback(&g, cell + 12, 0);
+	expect_fallback(&g, cell + 16, 0);
+	expect_fallback(&g, cell + 12, sizeof(window) - 4);
+	expect_fallback(&g, cell + 20, 0x48000);
+	expect_fallback(&g, grid, 0);
+	expect_fallback(&g, w + 0x60, 0);
+	expect_fallback(&g, w + 0x48, INT32_MAX);
+	expect_fallback(&g, mesh + 4, 0);
+	expect_fallback(&g, mesh + 8, UINT32_MAX - 3);
+	expect_fallback(&g, mesh, UINT32_MAX - 8);
+	wr32(w + 0x48, 2);
+	wr32(grid + 4, cell + 32);
+	expect_fallback(&g, cell + 36, 0x48000);
+	wr32(w + 0x48, 1);
 	wr32(cell, 0x2002);
 	assert(!ground_grid(w, from, to, dest));
 	assert(ground_index(-0.5f) == 0 && ground_index(-4) == -1);
@@ -143,11 +184,19 @@ static void attachment(void)
 	wr32(g.esp + 4, 2);
 	attachment_offset(&g);
 	assert(fallbacks == 2);
+	wr32(g.esp + 4, 0);
+	wr32(model + 20, UINT32_MAX - 12);
+	attachment_offset(&g);
+	assert(fallbacks == 3 && rt_arg(&g, 1) == dest);
+	wr32(body + 40, sizeof(window));
+	attachment_offset(&g);
+	assert(fallbacks == 4 && rt_arg(&g, 1) == dest);
 }
 
 int main(void)
 {
 	ground();
+	fallbacks = 0;
 	attachment();
 	puts("movement_test: ok");
 	return 0;

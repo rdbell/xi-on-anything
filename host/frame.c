@@ -1304,7 +1304,8 @@ void frame_setup(void)
 				       MODE_SPLIT;
 	sim_setup();
 #if HAVE_MOVEMENT
-	if (frame_sim.fps) {
+	s = getenv("FFXI_HEADLESS_NATIVE_MOVEMENT");
+	if (frame_sim.fps && (!s || strcmp(s, "0"))) {
 		rt_wrap_ground_sweep = ground_sweep;
 		rt_wrap_attachment_offset = attachment_offset;
 	}
