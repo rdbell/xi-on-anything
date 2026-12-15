@@ -148,6 +148,33 @@ says: Direct3D 11 and 12, Metal, and Vulkan with `VK_GOOGLE_display_timing`
 (most Android phones, some Linux drivers). macOS does not time frames of a
 window that is hidden.
 
+## Start a headless test in the world
+
+On Linux, `host64-headless` for build 2025-11-12 can select an existing
+character on a local LandSandBoat server. Set `FFXI_HEADLESS_CHARACTER`
+to the exact name and sign in with `--server 127.0.0.1 --user <account>`
+and `FFXI_PASSWORD`. Leave it unset to use the menus.
+
+The client supplies the four initial lobby choices and runs the lobby
+at one 30 Hz game tick per frame. It skips menu fades, ends the final
+hold when the colour settles and checks for queued commands every 4 ms.
+The game handles sign-in, character selection and map entry.
+
+An unexpected prompt or a missing or ambiguous name stops selection.
+The client never tries another character.
+
+With `FFXI_CONTROL` enabled, read `state.direct_login` before sending input.
+The same table is available to addons as `xi.game.direct_login()`.
+
+```json
+{"version":1,"character":"Explorera","state":"lobby"}
+```
+
+The table is absent during ordinary login. In direct mode send no keys.
+Wait for `ready` after `lobby` and `zoning`. Stop on `failed` or timeout.
+This reports the initial login only. Check the live player, zone and
+server identity before running a test.
+
 ## Speed up or step through a test
 
 Use `FFXI_TIME_SCALE` with a replay or a private test server. A build
@@ -239,6 +266,7 @@ and no newline. Numbers are unsigned decimal. Use a fresh positive
 | `FFXI_PROFILE=1` | Every 2 seconds, log a frame breakdown (game code, API calls, draws, GPU time) and the most-called APIs. |
 | `FFXI_FPS=0` | Hide the frame-rate overlay. A saved fps setting from Config > Advanced has the last word. |
 | `FFXI_FPS_LIMIT=<n>` | Hold uncapped frames to n a second, over the setting. |
+| `FFXI_HEADLESS_CHARACTER=<name>` | [Start a headless test in the world](#start-a-headless-test-in-the-world) on loopback. |
 | `FFXI_TIME_SCALE=<rate>` | [Fixed steps](#speed-up-or-step-through-a-test) in the world. Game seconds per real second. Use 0 to start paused. |
 | `FFXI_HEADLESS_AUDIO=1` | Keep the game's sound setting in fixed-step tests with the null renderer. By default these tests turn off sound for the run only. |
 | `FFXI_SIM_FPS=<n>` | Frames per game second with `FFXI_TIME_SCALE`. From 30 to 1000, default 60. |

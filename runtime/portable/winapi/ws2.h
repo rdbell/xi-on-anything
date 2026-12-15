@@ -3,6 +3,9 @@
 
 #include <stdint.h>
 
+/* Optional timeout for an event wait, by the caller's return address. */
+extern uint32_t (*ws2_wait_ms)(uint32_t caller, uint32_t ms);
+
 /* Starts host networking and registers the shims (before the images are mapped). */
 void ws2_init(void);
 /* Where the game's hosts are: gethostbyname answers the game's domain and every name under it with

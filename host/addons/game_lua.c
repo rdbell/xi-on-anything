@@ -64,6 +64,7 @@
 #include "lauxlib.h"
 #include "lua.h"
 
+#include "../frame.h"
 #include "game.h"
 #include "xi.h"
 
@@ -492,6 +493,25 @@ static int l_login_status(lua_State *L)
 {
 	return push_int_or_nil(L, xi_game_login_status());
 }
+static int l_direct_login(lua_State *L)
+{
+	const char *name;
+	const char *state = frame_login_status(&name);
+
+	if (!state) {
+		lua_pushnil(L);
+		return 1;
+	}
+	lua_createtable(L, 0, 3);
+	lua_pushinteger(L, 1);
+	lua_setfield(L, -2, "version");
+	lua_pushstring(L, name);
+	lua_setfield(L, -2, "character");
+	lua_pushstring(L, state);
+	lua_setfield(L, -2, "state");
+	return 1;
+}
+
 static int l_key_item(lua_State *L)
 {
 	return push_bool_or_nil(L, xi_game_key_item(index_arg(L, 1)));
@@ -689,6 +709,7 @@ int xi_game_open(lua_State *L)
 		{ "master_level", l_master_level },
 		{ "master_flags", l_master_flags },
 		{ "login_status", l_login_status },
+		{ "direct_login", l_direct_login },
 		{ "key_item", l_key_item },
 		{ "key_item_seen", l_key_item_seen },
 		{ "spell_known", l_spell_known },

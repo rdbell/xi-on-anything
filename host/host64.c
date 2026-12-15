@@ -2696,6 +2696,15 @@ int main(int argc, char **argv)
 	 * retail's, whatever --server says.
 	 */
 	const int private_pol = have_session && server_name;
+	const char *character = getenv("FFXI_HEADLESS_CHARACTER");
+
+	if (character && *character &&
+	    (have_session || !lsb.user || game_server != DEFAULT_GAME_SERVER ||
+	     !frame_login_start(character))) {
+		fputs("Direct login needs a local headless test account.\n",
+		      stderr);
+		return 2;
+	}
 	if (!addon_harness && !have_session &&
 	    !(lsb.user && (lsb.password || lsb.login_token))) {
 #if defined(XI_GFX_NULL) || defined(XI_HEADLESS_VK)

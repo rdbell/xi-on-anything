@@ -273,7 +273,8 @@ local function position(i)
 end
 
 local function state()
-    local s = { login_status = game.login_status(), menu = menu_name() }
+    local s = { login_status = game.login_status(), menu = menu_name(),
+        direct_login = game.direct_login() }
     local text = xi.chat.input()
     s.chat_input = text and plain(text) or nil
     local pi = game.player_index()

@@ -17,6 +17,10 @@
 /* Game thread only. The control port can change time between frames. */
 extern struct sim_clock frame_sim;
 
+/* A headless test may select one character for the initial sign-in. */
+int frame_login_start(const char *name);
+const char *frame_login_status(const char **name);
+
 /*
  * Installs the hooks and reads FFXI_FPS_LIMIT (a frame cap while uncapped,
  * over the player's) and FFXI_FRAMELOG=1. A build that

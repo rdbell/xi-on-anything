@@ -689,6 +689,9 @@ def pacetest():
                            'tests/host/group_clock_test.c',
                            'host/group_clock.c', '-lm'])
         run(['build/group_clock_test'])
+        run(CC + CFLAGS + ['-I', 'host', '-o', 'build/direct_login_test',
+                           'tests/host/direct_login_test.c'])
+        run(['build/direct_login_test'])
 
 
 def giltest():

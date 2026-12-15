@@ -103,6 +103,49 @@ static const uint32_t WAIT_SITES[] = {
 }; /* the lobby's counted waits */
 #endif
 
+#if HAVE_FRAME && defined(XI_GFX_NULL) && defined(FFXI_LOGIN_NOTICE)
+#include "direct_login.h"
+#include "winapi/ws2.h"
+#define HAVE_LOGIN 1
+static struct direct_login g_login;
+
+static uint32_t frame_login_poll(uint32_t caller, uint32_t ms)
+{
+	return login_poll_ms(&g_login, caller, ms);
+}
+#endif
+
+int frame_login_start(const char *name)
+{
+#if HAVE_LOGIN
+	if (!login_start(&g_login, name))
+		return 0;
+	ws2_wait_ms = frame_login_poll;
+	return 1;
+#else
+	(void)name;
+	return 0;
+#endif
+}
+
+const char *frame_login_status(const char **name)
+{
+#if HAVE_LOGIN
+	*name = g_login.name;
+	if (g_login.step == LOGIN_FAILED)
+		return "failed";
+	if (g_login.step == LOGIN_READY)
+		return "ready";
+	if (g_login.step == LOGIN_ZONING)
+		return "zoning";
+	if (g_login.name)
+		return "lobby";
+#else
+	(void)name;
+#endif
+	return NULL;
+}
+
 struct sim_clock frame_sim;
 static struct group_clock g_group;
 
@@ -325,9 +368,17 @@ static void frame_pace(Guest *g)
 		g_carry = (double)(frame_sim.frames * 60 % frame_sim.fps) /
 			  frame_sim.fps;
 		frametrace_pace(raw, g_dt, g_dt, g_whole, 0);
-	} else {
-		steady_delta(now, raw);
 	}
+#if HAVE_LOGIN
+	else if (login_pending(&g_login)) {
+		login_fade(&g_login, g->esi);
+		/* One full lobby tick per frame until the map takes over. */
+		g_dt = 2.0;
+		g_whole = 2;
+	}
+#endif
+	else
+		steady_delta(now, raw);
 	g_ticks += g_whole;
 	if (!g_ticks)
 		g_ticks = 1; /* as the game's counter: never 0 */
@@ -452,6 +503,24 @@ static void frame_yield(Guest *g)
 	int counted = 0;
 	for (unsigned i = 0; i < FFXI_FRAME_WAIT_SITE_COUNT; ++i)
 		counted |= WAIT_SITES[i] == ret;
+#if HAVE_LOGIN
+	if (login_pending(&g_login)) {
+		uint32_t flag = rt_arg(g, 0);
+
+		/* Fades count frames. Network polls still yield to the game. */
+		if (counted && !flag) {
+			rt_return(g, 0, 0);
+			return;
+		}
+		if (flag && flag != UINT32_MAX &&
+		    !login_choice(&g_login, ret, flag, rd32(g->esp + 16))) {
+			rt_log("[recomp] direct login stopped at %08x\n", ret);
+			g_login.step = LOGIN_FAILED;
+		}
+		rt_orig_frame_yield(g);
+		return;
+	}
+#endif
 	/* a wait on a flag (nonzero argument) ends when the flag is set */
 	if (!g_menus30 || g_mode == MODE_ORIG || rt_arg(g, 0) || !counted ||
 	    thirtieths()) {
@@ -1678,8 +1747,20 @@ void frame_present(int uncapped, int menus30, uint32_t limit, int unpaced,
 {
 	motion_log();
 	g_menus30 = menus30, g_unpaced = unpaced;
-	if ((g_env_limit ? g_env_limit : limit) != g_limit)
-		g_limit = g_env_limit ? g_env_limit : limit, g_next = 0;
+	if (g_env_limit)
+		limit = g_env_limit;
+#if HAVE_LOGIN
+	if (login_pending(&g_login)) {
+		if (world)
+			g_login.step = g_login.step == LOGIN_ZONING ?
+					       LOGIN_READY :
+					       LOGIN_FAILED;
+		else
+			limit = 600;
+	}
+#endif
+	if (limit != g_limit)
+		g_limit = limit, g_next = 0;
 #if HAVE_FRAME
 	if (uncapped != g_on) {
 		g_on = uncapped;
