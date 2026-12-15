@@ -58,8 +58,8 @@ int group_open(struct group_clock *g, const char *fd, unsigned int fps);
 void group_frame(struct group_clock *g, struct sim_clock *s, uint64_t now);
 /* 1 while the next frame must wait for the map. Pacing is separate. */
 int group_held(const struct group_clock *g, const struct sim_clock *s);
-/* Waits up to ms for the map. 0, at once, when there is no channel. */
-int group_sleep(struct group_clock *g, unsigned int ms);
+/* Waits up to ns for the map. 0, at once, when there is no channel. */
+int group_sleep_ns(struct group_clock *g, uint64_t ns);
 /* The session's Earth time in Unix ms, or 0 outside a session. */
 uint64_t group_earth_ms(const struct group_clock *g, const struct sim_clock *s);
 #else
@@ -88,10 +88,10 @@ static inline int group_held(const struct group_clock *g,
 	return 0;
 }
 
-static inline int group_sleep(struct group_clock *g, unsigned int ms)
+static inline int group_sleep_ns(struct group_clock *g, uint64_t ns)
 {
 	(void)g;
-	(void)ms;
+	(void)ns;
 	return 0;
 }
 

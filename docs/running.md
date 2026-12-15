@@ -248,7 +248,8 @@ and no newline. Numbers are unsigned decimal. Use a fresh positive
 - Once all clients are ready, `GRANT E F` lets the client finish through
   frame `F` since the start. Each grant replaces the last and can only
   increase or stay the same. The client sends `ACK E A` with the count
-  of finished frames every three frames and at the limit.
+  of finished frames every three frames and at the limit. At 15× and
+  20× it acknowledges each finished frame before waiting for the next.
 - The server grants only whole frames it has processed. It stays at most
   200 game ms (six frames) ahead of the lowest acknowledged count. A
   stall slows the group down. The client drops time lost to a long stall.

@@ -25,6 +25,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include <sys/socket.h>
+#include <time.h>
 #include <unistd.h>
 
 #define NS 1000000000ull
@@ -251,6 +252,8 @@ static int report_zone(struct group_clock *g, const struct sim_clock *s,
 
 static void report(struct group_clock *g, const struct sim_clock *s)
 {
+	/* At 20x the whole six-frame window lasts only 10 ms. */
+	unsigned int interval = g->rate > 10 ? 1 : GROUP_ACK_FRAMES;
 	uint64_t a = s->frames - g->origin;
 
 	if (a > g->grant) {
@@ -259,7 +262,7 @@ static void report(struct group_clock *g, const struct sim_clock *s)
 	}
 	if (!report_zone(g, s, a) || !s->active)
 		return;
-	if ((a >= g->acked + GROUP_ACK_FRAMES || a == g->grant) && !ack(g, a))
+	if ((a >= g->acked + interval || a == g->grant) && !ack(g, a))
 		return;
 	if (g->draining && a == g->grant &&
 	    say(g, "DONE %" PRIu32 " %" PRIu64, g->session, a)) {
@@ -341,13 +344,14 @@ int group_held(const struct group_clock *g, const struct sim_clock *s)
 	}
 }
 
-int group_sleep(struct group_clock *g, unsigned int ms)
+int group_sleep_ns(struct group_clock *g, uint64_t ns)
 {
 	struct pollfd p = { .fd = g->fd, .events = POLLIN };
+	struct timespec wait = { .tv_sec = ns / NS, .tv_nsec = ns % NS };
 
 	if (g->state < GROUP_IDLE || g->state > GROUP_DRAINED)
 		return 0;
-	poll(&p, 1, (int)ms);
+	ppoll(&p, 1, &wait, NULL);
 	return 1;
 }
 

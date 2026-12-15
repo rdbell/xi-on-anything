@@ -277,7 +277,7 @@ static void breaks(const char *setup, const char *m, const char *what)
 	check(r.s.owned && group_held(&r.g, &r.s), what);
 	r.s.active = 0;
 	check(group_held(&r.g, &r.s), what);
-	check(!group_sleep(&r.g, 1000), what);
+	check(!group_sleep_ns(&r.g, 1000 * MS), what);
 	if (m)
 		map_sees_close(r.map, what);
 	boundary(&r);
@@ -404,14 +404,19 @@ static void fast_rate(const char *arm, unsigned int rate)
 	arm_group(&r, arm, "READY 1");
 	map_say(r.map, "GRANT 1 6");
 	start = r.now;
-	for (int i = 0; i < 6; i++)
+	for (int i = 1; i <= 6; i++) {
+		char reply[32];
+
 		paced_frame(&r);
-	boundary(&r);
+		boundary(&r);
+		snprintf(reply, sizeof(reply), "ACK 1 %d", i);
+		map_hears(r.map, reply);
+		boundary(&r);
+		map_hears_nothing(r.map, "one ACK per completed frame");
+	}
 	check(r.now - start == 200 * MS / rate, "six frames on pace");
 	check(group_held(&r.g, &r.s) && frames(&r) == 6, "held at six");
 	check(group_earth_ms(&r.g, &r.s) == T + 200, "200 game ms");
-	map_hears(r.map, "ACK 1 3");
-	map_hears(r.map, "ACK 1 6");
 	r.now += 1200 * MS;
 	map_say(r.map, "GRANT 1 12");
 	check(!burst(&r), "no burst after a long hold");
@@ -468,6 +473,33 @@ static uint64_t wall_ms(void)
 	return (uint64_t)t.tv_sec * 1000 + (uint64_t)t.tv_nsec / 1000000;
 }
 
+static void grant_during_pacing(void)
+{
+	struct rig r;
+	uint64_t due;
+
+	rig_open(&r);
+	arm_group(&r, "ARM 1 20 1700000000000", "READY 1");
+	map_say(r.map, "GRANT 1 2");
+	boundary(&r);
+	paced_frame(&r);
+	boundary(&r);
+	map_hears(r.map, "ACK 1 1");
+	due = sim_wait_ns(&r.s, r.now);
+	check(due > 0 && due < SIM_POLL_NS, "short frame deadline");
+	map_say(r.map, "GRANT 1 3");
+	check(group_sleep_ns(&r.g, due), "wait for the socket");
+	boundary(&r);
+	check(r.g.grant == 3, "pacing received the grant");
+	check(sim_wait_ns(&r.s, r.now) == due, "grant kept deadline");
+	map_hears_nothing(r.map, "grant alone sends no ACK");
+	map_say(r.map, "FAIL 1");
+	group_sleep_ns(&r.g, due);
+	boundary(&r);
+	check(group_held(&r.g, &r.s), "failure during pacing holds");
+	rig_close(&r);
+}
+
 static void sleep_wakes(void)
 {
 	struct rig r;
@@ -477,12 +509,12 @@ static void sleep_wakes(void)
 	arm_group(&r, "ARM 1 2 1700000000000", "READY 1");
 	map_say(r.map, "GRANT 1 1");
 	t0 = wall_ms();
-	check(group_sleep(&r.g, 2000), "sleep: has a channel");
+	check(group_sleep_ns(&r.g, 2000 * MS), "sleep: has a channel");
 	check(wall_ms() - t0 < 1000, "sleep: wakes for a grant");
 	boundary(&r);
 	check(!group_held(&r.g, &r.s), "sleep: grant opens the gate");
 	t0 = wall_ms();
-	group_sleep(&r.g, 20);
+	group_sleep_ns(&r.g, 20 * MS);
 	check(wall_ms() - t0 >= 15, "sleep: waits when quiet");
 	rig_close(&r);
 }
@@ -496,6 +528,7 @@ int main(void)
 	pacing();
 	fast_rate("ARM 1 15 1700000000000", 15);
 	fast_rate("ARM 1 20 1700000000000", 20);
+	grant_during_pacing();
 	sleep_wakes();
 	printf(failed ? "group_clock_test: FAILED\n" :
 			"group_clock_test: ok\n");

@@ -1690,7 +1690,7 @@ static int sim_quit(uint64_t now)
 
 static void sim_present(int active, uint64_t now)
 {
-	uint64_t wait;
+	uint64_t wait, turn_end;
 	int held;
 
 	if (active != frame_sim.active) {
@@ -1729,17 +1729,20 @@ static void sim_present(int active, uint64_t now)
 	wait = held ? SIM_POLL_NS :
 		      sim_frame_wait_ns(&frame_sim, now,
 					rt_load32_relaxed(&rt_lock_contended));
+	/* A grant must not cut short the loader's turn with the lock. */
+	turn_end = frame_sim.owned && !held ? now + wait : 0;
 	while (wait) {
 		uint64_t woke;
 		int locked = gt_holds();
 
-		if (wait < SIM_POLL_NS) {
+		/* A grant can arrive during the wait for the next frame. */
+		if (wait < SIM_POLL_NS && !frame_sim.owned) {
 			wait_until(now + wait, now, &woke);
 			break;
 		}
 		if (locked)
 			gt_unlock();
-		if (!group_sleep(&g_group, SIM_POLL_MS))
+		if (!group_sleep_ns(&g_group, wait))
 			plat_sleep_ms(SIM_POLL_MS);
 		if (locked)
 			gt_lock();
@@ -1759,6 +1762,8 @@ static void sim_present(int active, uint64_t now)
 		if (!held && !frame_sim.active)
 			break;
 		wait = held ? SIM_POLL_NS : sim_wait_ns(&frame_sim, now);
+		if (now < turn_end && wait < turn_end - now)
+			wait = turn_end - now;
 	}
 }
 #endif
