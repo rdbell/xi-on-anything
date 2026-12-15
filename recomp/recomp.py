@@ -36,9 +36,13 @@ recomp/meta/builds.json.
 import argparse
 import bisect
 import collections
+import contextlib
+import hashlib
+import io
 import json
 import multiprocessing
 import os
+import pathlib
 import sys
 import time
 
@@ -309,16 +313,71 @@ class Program:
         return None
 
 
-def write_if_changed(path, text):
-    """Writes path only if it changed, so incremental builds stay small."""
-    try:
-        with open(path) as f:
-            if f.read() == text:
-                return
-    except OSError:
-        pass
-    with open(path, 'w') as f:
-        f.write(text)
+def translation_key(args):
+    """Identify the code generator and everything it reads for one DLL."""
+    here = pathlib.Path(__file__).resolve().parent
+    files = sorted(here.glob('*.py'))
+    files.append(here.parent / 'tools' / 'unpack.py')
+    for path in (args.image, args.retail, args.meta, args.patches):
+        if path:
+            files.append(pathlib.Path(path))
+    versions = (sys.version, capstone.__version__, capstone.cs_version(),
+                pefile.__version__)
+    # Hosts built with different compilers share the same generated C.
+    compiler = {'XI_CC', 'XI_CXX', 'XI_MARCH', 'XI_CFLAGS', 'XI_GEN_DEBUG'}
+    switches = {k: v for k, v in os.environ.items()
+                if k.startswith('XI_') and k not in compiler}
+    sources = [(p.name, hashlib.sha256(p.read_bytes()).hexdigest())
+               for p in files]
+    inputs = json.dumps((vars(args), versions, switches, sources),
+                        sort_keys=True)
+    return hashlib.sha256(inputs.encode()).hexdigest()
+
+
+class Translation:
+    """Record the bytes emitted by this run, even when a file is unchanged."""
+
+    def __init__(self, folder):
+        self.folder = pathlib.Path(folder)
+        self.stamp = self.folder / '.translation'
+        self.outputs = {}
+
+    def current(self, key):
+        """Reject an incomplete, edited or differently chunked translation."""
+        try:
+            saved = self.stamp.read_bytes()
+            if not saved.startswith(key.encode() + b'\n'):
+                return False
+            paths = [self.folder / 'funcs.h', self.folder / 'table.c']
+            paths.extend(self.folder.glob('funcs_*.c'))
+            outputs = {p.name: hashlib.sha256(p.read_bytes()).hexdigest()
+                       for p in paths}
+            return saved == self._record(key, outputs)
+        except OSError:
+            return False
+
+    @staticmethod
+    def _record(key, outputs):
+        return (key + '\n' + json.dumps(outputs, sort_keys=True)).encode()
+
+    def save(self, key):
+        """Publish the record only after all checks and writes succeeded."""
+        self.stamp.write_bytes(self._record(key, self.outputs))
+
+    def write(self, name, text):
+        """Leave timestamps intact for the compiler's dependency checks."""
+        path = self.folder / name
+        data = text.replace('\n', os.linesep).encode()
+        self.outputs[name] = hashlib.sha256(data).hexdigest()
+        if not path.exists() or path.read_bytes() != data:
+            path.write_bytes(data)
+
+    @contextlib.contextmanager
+    def table(self):
+        """Both the main DLL and secondary modules emit a table."""
+        with io.StringIO() as stream:
+            yield stream
+            self.write('table.c', stream.getvalue())
 
 
 def patch_kinds(prog, entries):
@@ -446,6 +505,21 @@ def main():
                          'CPU, up to 8; 1 = in this process)')
     args = ap.parse_args()
 
+    output = Translation(args.out)
+    key = None
+    if args.all and args.retail and not args.stats and not args.functions:
+        key = translation_key(args)
+        if output.current(key):
+            print(f'Reusing translation in {args.out}', flush=True)
+            return
+    translate(args, output)
+    if key:
+        output.save(key)
+
+
+def translate(args, output):
+    """Translate a full module or a slice and check the requested hooks."""
+
     prog, patched = setup(args)
 
     if args.all:
@@ -509,7 +583,7 @@ def main():
             h.append('void %s%08x_p_%s(Guest* g);\n' % (prog.prefix, e, group))
     for group in sorted(prog.patches):
         h.append('extern volatile int rt_patch_%s;\n' % group)
-    write_if_changed(os.path.join(args.out, 'funcs.h'), ''.join(h))
+    output.write('funcs.h', ''.join(h))
     chunks = set()
     for k in range(0, len(entries), args.chunk):
         name = 'funcs_%03d.c' % (k // args.chunk)
@@ -519,7 +593,7 @@ def main():
                 '#pragma code_seg(".xlat") /* translated code in its own section: the profiler tells it from the runtime */\n'
                 '#endif\n\n')
         text += ''.join('\n'.join(done[e]) + '\n\n' for e in entries[k:k + args.chunk])
-        write_if_changed(os.path.join(args.out, name), text)
+        output.write(name, text)
     for old in os.listdir(args.out):
         if old.startswith('funcs_') and old.endswith('.c') and old not in chunks:
             os.remove(os.path.join(args.out, old))
@@ -529,7 +603,7 @@ def main():
                          % ', '.join('%s=%#x' % (prog.hooks[a], a) for a in missed))
     kinds = patch_kinds(prog, entries)
     img = image_constants(prog, args.retail or retail_dll())
-    with open(os.path.join(args.out, 'table.c'), 'w') as f:
+    with output.table() as f:
         f.write('/* generated by recomp.py - do not edit, do not commit */\n#include "runtime.h"\n#include "funcs.h"\n\n')
         if args.module:
             # A second module gets one descriptor, which the runtime

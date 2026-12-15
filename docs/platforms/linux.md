@@ -62,6 +62,10 @@ python3 tools/build_posix.py host64  --game ~/Games/"FINAL FANTASY XI"   # build
 build/host64 --game ~/Games/"FINAL FANTASY XI" --server <your server>
 ```
 
+Repeat builds reuse each DLL's translation while the inputs and generated
+files match. To force a fresh translation, delete `generated/all/.translation`
+for FFXiMain.dll or `generated/ffxi/.translation` for FFXi.dll.
+
 `python3 tools/build_posix.py desktop --game <folder>` adds `build/host64` to the applications menu
 (`~/.local/share/applications/xi-on-anything.desktop`), so docks and window switchers show its
 icon.
