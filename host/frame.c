@@ -568,6 +568,10 @@ static void sim_zone(const uint8_t *p, size_t n)
 {
 	uint32_t sec, ms;
 
+#if HAVE_LOGIN
+	if (g_login.next_send)
+		login_inventory(&g_login, p, n);
+#endif
 	if (n < 0x3c || (p[0] | (p[1] & 1) << 8) != 0x00a)
 		return;
 	memcpy(&sec, p + 0x38, sizeof(sec));
@@ -617,10 +621,14 @@ static void frame_net(Guest *g)
 	uint64_t now = rt_monotonic_ns();
 
 	if (frame_sim.active && clock) {
-		if (sim_net_tick(clock))
+		if (sim_net_tick(clock)) {
+#if HAVE_LOGIN
+			login_send(&g_login, rt_arg(g, 0), clock);
+#endif
 			rt_orig_frame_net(g);
-		else
+		} else {
 			rt_return(g, (g->eax & ~0xffu) | 1u, 0);
+		}
 		return;
 	}
 	if (g_net_due && now < g_net_due && !thirtieths()) {
@@ -1763,13 +1771,18 @@ void frame_present(int uncapped, int menus30, uint32_t limit, int unpaced,
 	if (g_env_limit)
 		limit = g_env_limit;
 #if HAVE_LOGIN
-	if (login_pending(&g_login)) {
-		if (world)
-			g_login.step = g_login.step == LOGIN_ZONING ?
-					       LOGIN_READY :
-					       LOGIN_FAILED;
-		else
+	if (!world) {
+		g_login.next_send = 0;
+		if (login_pending(&g_login))
 			limit = 600;
+	} else if (login_pending(&g_login)) {
+		const char *s = getenv("FFXI_HEADLESS_FAST_SEND");
+
+		if (g_login.step == LOGIN_ZONING && frame_sim.fps &&
+		    (!s || strcmp(s, "0")))
+			g_login.next_send = 3;
+		g_login.step = g_login.step == LOGIN_ZONING ? LOGIN_READY :
+							      LOGIN_FAILED;
 	}
 #endif
 	if (limit != g_limit)

@@ -24,6 +24,7 @@ enum login_step {
 struct direct_login {
 	const char *name;
 	enum login_step step;
+	uint16_t next_send;
 };
 
 static inline int login_start(struct direct_login *login, const char *name)
@@ -42,6 +43,42 @@ static inline int login_start(struct direct_login *login, const char *name)
 static inline int login_pending(const struct direct_login *login)
 {
 	return login->step >= LOGIN_NOTICE && login->step <= LOGIN_ZONING;
+}
+
+/*
+ * Datagram 3 carries GAMEOK and the status request. The server needs
+ * acknowledgments to send the rest of the initial inventory.
+ * Sending before the previous ACK would repeat unconfirmed requests.
+ * Expire only the send timer. The game still builds and sends each packet.
+ */
+static inline void login_send(struct direct_login *login, uint32_t conn,
+			      uint32_t clock)
+{
+	uint16_t next = login->next_send;
+	uint32_t delay;
+
+	if (!next)
+		return;
+	if (!conn || conn > UINT32_MAX - 0x4180 ||
+	    xi_game_rd8(conn + 12) != 3 || xi_game_rd16(conn + 6) != next) {
+		login->next_send = 0;
+		return;
+	}
+	if (xi_game_rd16(conn + 10) != next - 1)
+		return;
+	delay = xi_game_rd32(conn + 0x417c);
+	/* Bound the burst even if the server never sends a wallet. */
+	if (delay && xi_game_wr(clock + 0x18, &delay, sizeof(delay)))
+		login->next_send = next < 16 ? next + 1 : 0;
+}
+
+/* Equipment can report loaded before the wallet in bag 0, slot 0. */
+static inline void login_inventory(struct direct_login *login, const uint8_t *p,
+				   size_t n)
+{
+	if (n >= 16 && p[0] == 0x20 && !(p[1] & 1) && p[12] == 0xff &&
+	    p[13] == 0xff && !p[14] && !p[15])
+		login->next_send = 0;
 }
 
 /*
