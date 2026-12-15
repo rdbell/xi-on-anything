@@ -167,6 +167,12 @@ static void first_sends(void)
 	uint32_t delay = 1600;
 	uint8_t wallet[44] = { 0x20, 22, [12] = 0xff, [13] = 0xff };
 
+	assert(!login_fast_send(NULL));
+	assert(!login_fast_send(""));
+	assert(!login_fast_send("0"));
+	assert(!login_fast_send("10"));
+	assert(login_fast_send("1"));
+
 	memset(mem, 0, sizeof(mem));
 	mem[conn + 12] = 3;
 	mem[conn + 6] = 3;

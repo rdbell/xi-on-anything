@@ -160,11 +160,11 @@ at one 30 Hz game tick per frame. It skips menu fades, ends the final
 hold when the colour settles and checks for queued commands every 4 ms.
 The game handles sign-in, character selection and map entry.
 
-In fixed steps, direct login sends the next datagram as soon as the
-server confirms the previous one. This starts with the status request
-and stops when the wallet arrives or after datagram 16. Set
-`FFXI_HEADLESS_FAST_SEND=0` to keep the game's send intervals.
-Later zone changes use the game's intervals either way.
+Direct login keeps the game's send intervals by default. In fixed steps,
+set `FFXI_HEADLESS_FAST_SEND=1` to send the next datagram as soon as
+the server confirms the previous one. This starts with the status request
+and stops when the wallet arrives or after datagram 16. Later zone
+changes always use the game's intervals.
 
 An unexpected prompt or a missing or ambiguous name stops selection.
 The client never tries another character.

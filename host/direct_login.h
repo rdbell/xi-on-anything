@@ -45,6 +45,11 @@ static inline int login_pending(const struct direct_login *login)
 	return login->step >= LOGIN_NOTICE && login->step <= LOGIN_ZONING;
 }
 
+static inline int login_fast_send(const char *value)
+{
+	return value && !strcmp(value, "1");
+}
+
 /*
  * Datagram 3 carries GAMEOK and the status request. The server needs
  * acknowledgments to send the rest of the initial inventory.

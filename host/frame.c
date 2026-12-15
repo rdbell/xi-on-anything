@@ -1779,7 +1779,7 @@ void frame_present(int uncapped, int menus30, uint32_t limit, int unpaced,
 		const char *s = getenv("FFXI_HEADLESS_FAST_SEND");
 
 		if (g_login.step == LOGIN_ZONING && frame_sim.fps &&
-		    (!s || strcmp(s, "0")))
+		    login_fast_send(s))
 			g_login.next_send = 3;
 		g_login.step = g_login.step == LOGIN_ZONING ? LOGIN_READY :
 							      LOGIN_FAILED;
