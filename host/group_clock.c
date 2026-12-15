@@ -119,8 +119,8 @@ static const char *arm(struct group_clock *g, struct sim_clock *s,
 		return "ARM during a session";
 	if (v[0] == g->last)
 		return "ARM reused a session";
-	if (v[1] != 2 && v[1] != 5 && v[1] != 10)
-		return "ARM rate is not 2, 5 or 10";
+	if (v[1] != 2 && v[1] != 5 && v[1] != 10 && v[1] != 15 && v[1] != 20)
+		return "unsupported ARM rate";
 	if (!v[2])
 		return "ARM time is zero";
 	if (!s->active)

@@ -363,6 +363,7 @@ static void idle(void)
 	refuses("ARM 1 10 1700000000000", 0, 0, "arm outside the world");
 	refuses("ARM 1 10 1700000000000", 1, 24, "arm during a step");
 	refuses("ARM 1 3 1700000000000", 1, 0, "arm at 3x");
+	refuses("ARM 1 21 1700000000000", 1, 0, "arm at 21x");
 	refuses("ARM 1 10 0", 1, 0, "arm at time zero");
 	refuses("ARM 0 10 1700000000000", 1, 0, "arm session zero");
 	refuses("GRANT 1 5", 1, 0, "grant before arm");
@@ -392,6 +393,29 @@ static void paced_frame(struct rig *r)
 	while (sim_wait_ns(&r->s, r->now))
 		r->now += sim_wait_ns(&r->s, r->now);
 	sim_advance(&r->s);
+}
+
+static void fast_rate(const char *arm, unsigned int rate)
+{
+	struct rig r;
+	uint64_t start;
+
+	rig_open(&r);
+	arm_group(&r, arm, "READY 1");
+	map_say(r.map, "GRANT 1 6");
+	start = r.now;
+	for (int i = 0; i < 6; i++)
+		paced_frame(&r);
+	boundary(&r);
+	check(r.now - start == 200 * MS / rate, "six frames on pace");
+	check(group_held(&r.g, &r.s) && frames(&r) == 6, "held at six");
+	check(group_earth_ms(&r.g, &r.s) == T + 200, "200 game ms");
+	map_hears(r.map, "ACK 1 3");
+	map_hears(r.map, "ACK 1 6");
+	r.now += 1200 * MS;
+	map_say(r.map, "GRANT 1 12");
+	check(!burst(&r), "no burst after a long hold");
+	rig_close(&r);
 }
 
 static void pacing(void)
@@ -470,6 +494,8 @@ int main(void)
 	failures();
 	idle();
 	pacing();
+	fast_rate("ARM 1 15 1700000000000", 15);
+	fast_rate("ARM 1 20 1700000000000", 20);
 	sleep_wakes();
 	printf(failed ? "group_clock_test: FAILED\n" :
 			"group_clock_test: ok\n");

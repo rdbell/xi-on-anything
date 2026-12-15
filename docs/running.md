@@ -233,11 +233,12 @@ Send one ASCII message per packet, up to 1024 bytes, with single spaces
 and no newline. Numbers are unsigned decimal. Use a fresh positive
 32-bit session number `E` each time.
 
-- After login the server sends `ARM E rate T` with a rate of 2, 5 or 10
-  and a start time `T` in Unix milliseconds. At a frame boundary the
-  client sets its count to zero, replies `READY E` and waits. It must
-  be in the world with no step pending. During a session `time` reports
-  `group: true` and only the server controls the clock.
+- After login the server sends `ARM E rate T` with a start time `T` in Unix
+  milliseconds. Rates are 2, 5 and 10. Rates 15 and 20 are experimental.
+  At a frame boundary the client sets its count to zero, replies
+  `READY E` and waits. It must be in the world with no step pending.
+  During a session `time` reports `group: true` and only the server
+  controls the clock.
 - Once all clients are ready, `GRANT E F` lets the client finish through
   frame `F` since the start. Each grant replaces the last and can only
   increase or stay the same. The client sends `ACK E A` with the count
