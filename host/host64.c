@@ -1484,6 +1484,9 @@ static float fx_peek(const char *key, float def)
 
 #endif
 #if !defined(FFXI_WII) && !defined(__SWITCH__)
+static const char game_key[] =
+	"HKEY_LOCAL_MACHINE\\SOFTWARE\\PlayOnlineUS\\SquareEnix\\FinalFantasyXI";
+
 /*
  * The world's size. The game draws its 3D into a background of 0003 x
  * 0004 pixels, then copies it onto the window (0001 x 0002). The settings
@@ -1501,8 +1504,6 @@ static float fx_peek(const char *key, float def)
  */
 static void world_size(void)
 {
-	static const char KEY[] =
-		"HKEY_LOCAL_MACHINE\\SOFTWARE\\PlayOnlineUS\\SquareEnix\\FinalFantasyXI";
 	const char *env = getenv("FFXI_WORLD_SIZE");
 	uint32_t w = 0, h = 0, bw, bh;
 	float scale = 1.0f;
@@ -1513,7 +1514,8 @@ static void world_size(void)
 			"[recomp] world: the settings file's size (FFXI_WORLD_SIZE)\n");
 		return;
 	}
-	if (!reg_get_dword(KEY, "0001", &w) || !reg_get_dword(KEY, "0002", &h))
+	if (!reg_get_dword(game_key, "0001", &w) ||
+	    !reg_get_dword(game_key, "0002", &h))
 		w = h = 0;
 	if (env && *env) {
 		if (sscanf(env, "%ux%u", &bw, &bh) < 2)
@@ -1545,8 +1547,8 @@ static void world_size(void)
 		return;
 	}
 	bw &= ~1u, bh &= ~1u;
-	reg_override_dword(KEY, "0003", bw);
-	reg_override_dword(KEY, "0004", bh);
+	reg_override_dword(game_key, "0003", bw);
+	reg_override_dword(game_key, "0004", bh);
 	fprintf(stderr, "[recomp] world %ux%u for a window of %ux%u (%s)\n", bw,
 		bh, w, h, why);
 }
@@ -3179,6 +3181,15 @@ int main(int argc, char **argv)
 	gxworld_setup();
 #endif
 	frame_setup();
+#ifdef XI_GFX_NULL
+	if (frame_sim.fps) {
+		const char *audio = getenv("FFXI_HEADLESS_AUDIO");
+
+		/* Each playing voice wakes a guest thread every millisecond. */
+		if (!audio || strcmp(audio, "1"))
+			reg_override_dword(game_key, "0007", 0);
+	}
+#endif
 	setup_cull_prime();
 #ifdef FFXI_WII
 	setup_ps2_heap();
