@@ -323,7 +323,10 @@ def translation_key(args):
             files.append(pathlib.Path(path))
     versions = (sys.version, capstone.__version__, capstone.cs_version(),
                 pefile.__version__)
-    switches = {k: v for k, v in os.environ.items() if k.startswith('XI_')}
+    # Hosts built with different compilers share the same generated C.
+    compiler = {'XI_CC', 'XI_CXX', 'XI_MARCH', 'XI_CFLAGS', 'XI_GEN_DEBUG'}
+    switches = {k: v for k, v in os.environ.items()
+                if k.startswith('XI_') and k not in compiler}
     sources = [(p.name, hashlib.sha256(p.read_bytes()).hexdigest())
                for p in files]
     inputs = json.dumps((vars(args), versions, switches, sources),

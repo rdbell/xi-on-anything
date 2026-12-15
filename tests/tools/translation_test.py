@@ -47,6 +47,17 @@ class TranslationTest(unittest.TestCase):
         self.assertFalse(self.generated())
         self.assertEqual(times, {p: p.stat().st_mtime_ns for p in times})
 
+    def test_switch_compilers(self):
+        with mock.patch.dict(os.environ, XI_CC='zig cc', XI_CXX='zig c++',
+                             XI_MARCH='native'):
+            self.assertTrue(self.generated())
+            self.assertFalse(self.generated())
+            os.environ.update(XI_CC='clang', XI_CXX='clang++')
+            del os.environ['XI_MARCH']
+            self.assertFalse(self.generated())
+            os.environ['XI_TRANSLATE_FAST'] = 'changed'
+            self.assertTrue(self.generated())
+
     def test_input_bytes(self):
         self.assertTrue(self.generated())
         for name in ('image', 'meta', 'patches', 'retail'):
