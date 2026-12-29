@@ -18,6 +18,7 @@ import numpy as np
 from PIL import Image
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+from studio import command  # pylint: disable=wrong-import-position
 from studio import compare  # pylint: disable=wrong-import-position
 from studio import suite  # pylint: disable=wrong-import-position
 from studio import survey  # pylint: disable=wrong-import-position
@@ -280,6 +281,7 @@ def run(args):
                   flush=True)
     results['seconds'] = round(time.monotonic() - start, 2)
     _write(args.out, results)
+    command.completed(args.out)
     print(args.out / 'index.html')
     return any(any(v['alerts'].values()) for v in results['views'])
 

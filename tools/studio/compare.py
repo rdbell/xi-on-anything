@@ -92,10 +92,12 @@ def _render(command, overrides, log, benchmark, expected):
     frame = re.search(r'Offscreen (\d+\.\d+) ms/frame over (\d+) frames',
                       message)
     gpu = re.search(r'GPU busy (\d+\.\d+) ms/frame', message)
+    memory = re.search(r'Metal allocated (\d+\.\d+) MB', message)
     if benchmark and (not frame or int(frame[2]) != benchmark):
         raise RuntimeError(f'Incomplete benchmark. See {log}')
     return dict(wall_s=round(wall, 6), frame_ms=float(frame[1]) if frame
-                else None, gpu_ms=float(gpu[1]) if gpu else None, **counts)
+                else None, gpu_ms=float(gpu[1]) if gpu else None,
+                memory_mb=float(memory[1]) if memory else None, **counts)
 
 
 def _exposure(path):
@@ -117,7 +119,7 @@ def _summarize(out, samples):
     for name, runs in samples.items():
         image = out / f'{name}.png'
         row = dict(packs=runs[0]['packs'], geometry=runs[0]['geometry'])
-        for field in ('gpu_ms', 'frame_ms', 'wall_s'):
+        for field in ('gpu_ms', 'frame_ms', 'wall_s', 'memory_mb'):
             values = [sample[field] for sample in runs]
             row[field] = (statistics.median(values) if None not in values
                           else None)
@@ -151,7 +153,8 @@ def run(viewer, scene, profiles, out, frames=32, benchmark=120, repeat=2,
     samples = {name: [] for name in profiles}
     with (out / 'samples.csv').open('x', encoding='utf-8', newline='') as f:
         fields = ['profile', 'run', 'frames', 'benchmark', 'wall_s',
-                  'frame_ms', 'gpu_ms', 'packs', 'geometry', 'repeat_error']
+                  'frame_ms', 'gpu_ms', 'packs', 'geometry', 'repeat_error',
+                  'memory_mb']
         writer = csv.DictWriter(f, fieldnames=fields)
         writer.writeheader()
         for i in range(repeat):

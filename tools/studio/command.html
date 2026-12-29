@@ -1,0 +1,322 @@
+<!doctype html>
+<html lang="en">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; img-src file: data:; style-src 'unsafe-inline'; script-src 'unsafe-inline' 'self' file:">
+<title>Vana’diel · Remaster Command Center</title>
+<style>
+:root{color-scheme:dark;--line:#2c3a40;--dim:#a2b0b5;--gold:#eed29c;--green:#80d4bb;--panel:#152126;--warn:#ffab89}
+*{box-sizing:border-box}
+body{margin:0;background:#0e171c;color:#edf1ef;font:14px/1.55 -apple-system,BlinkMacSystemFont,"Segoe UI",sans-serif;font-variant-numeric:tabular-nums}
+main{max-width:1440px;margin:auto;padding:30px 4% 80px}
+header,.row,.bar,nav{display:flex;align-items:center;gap:12px;flex-wrap:wrap}
+header,.bar{justify-content:space-between}
+header{margin-bottom:22px}
+.mark{width:46px;stroke:var(--gold);stroke-width:1;fill:none}
+h1,h2,h3,p{margin:0}
+h1,h2,.number{font:normal 32px/1.15 Georgia,serif;letter-spacing:-.02em}
+h2{font-size:24px}h3{font-size:15px;font-weight:600}
+small,.dim,p{color:var(--dim)}small{font-size:12px}
+.eyebrow,th{font-size:11px;letter-spacing:.14em;font-weight:600;text-transform:uppercase;color:var(--gold)}
+button,input,select{font:inherit;color:inherit;background:#19272d;border:1px solid #36474e;border-radius:6px;padding:8px 12px;max-width:100%;min-width:0}
+button,select{cursor:pointer}
+button:hover,a:hover,button:focus-visible{color:var(--gold);border-color:var(--gold)}
+a,.link{color:var(--green);text-decoration:none}
+.link,nav button{background:none;border:0;border-radius:0;padding:0;text-align:left}
+nav{gap:22px;border-bottom:1px solid var(--line);margin-bottom:24px}
+nav button{padding:0 0 12px;color:var(--dim);border-bottom:2px solid transparent}
+nav .on{border-color:var(--gold);color:var(--gold)}
+.stats{display:grid;grid-template-columns:repeat(4,1fr);margin:0 0 26px;gap:12px}
+.stats button{padding:16px 18px;text-align:left;background:linear-gradient(125deg,#1a292e,#152127);border-color:var(--line)}
+.number{display:block;color:var(--gold);margin-bottom:5px}
+.stats button:last-child .number,.warn{color:var(--warn)}
+.split{display:grid;grid-template-columns:minmax(0,1.9fr) minmax(300px,1fr);gap:24px}
+.box,.scroll{background:var(--panel);border:1px solid var(--line);border-radius:10px;overflow:hidden}
+.pad{padding:16px 18px}
+.stack>*+*{border-top:1px solid var(--line)}
+.stack .pad{display:block;width:100%;text-align:left;overflow-wrap:anywhere}
+.stack button{border:0;border-top:1px solid var(--line);border-radius:0;background:transparent}
+.stack button:hover,tr:hover{background:#1d2d33}
+.frame{position:relative;aspect-ratio:16/9;background:#091114;--cut:50%;overflow:hidden}
+.frame img{width:100%;height:100%;object-fit:contain;position:absolute;inset:0}
+.frame img+img{clip-path:inset(0 0 0 var(--cut))}
+.frame i{position:absolute;left:var(--cut);height:100%;border-left:2px solid white;filter:drop-shadow(0 0 3px #000)}
+.frame i:after{content:"‹  ›";position:absolute;top:50%;transform:translate(-50%,-50%);white-space:pre;background:#101c20e6;border:1px solid white;padding:4px 8px;border-radius:24px;font-size:16px;font-style:normal}
+.frame input{position:absolute;inset:0;width:100%;height:100%;opacity:0;margin:0;cursor:ew-resize}
+.frame:focus-within{outline:3px solid var(--gold);outline-offset:-3px}
+.frame b{position:absolute;top:12px;left:12px;background:#0b1219cb;color:white;font-size:11px;font-weight:500;padding:4px 10px;border-radius:4px}
+.frame b+b{right:12px;left:auto}
+.bar{margin:22px 0 12px}
+.bar:first-child{margin-top:0}
+.pill{display:inline-block;font-size:12px;color:var(--green);background:#203936;border-radius:5px;padding:2px 7px}
+.pill.warn{background:#3b2b28;color:var(--warn)}
+.scroll{overflow:auto;margin:12px 0}
+table{width:100%;border-collapse:collapse;text-align:left;white-space:nowrap}
+th,td{padding:12px 16px;border-bottom:1px solid var(--line)}
+th{color:var(--dim);background:#1a282f;letter-spacing:.08em}
+tr:last-child td{border:0}
+code{font:12px ui-monospace,monospace;color:var(--gold);overflow-wrap:anywhere;white-space:normal}
+.cards{display:grid;grid-template-columns:repeat(auto-fit,minmax(min(100%,320px),1fr));gap:12px;margin-top:14px}
+.cards .box{display:flex;flex-direction:column;gap:8px;overflow-wrap:anywhere}
+.meter{height:6px;background:#35454b;width:96px;border-radius:6px;margin-top:5px;overflow:hidden}
+.meter i{display:block;background:var(--green);height:100%}
+#hero{min-width:0}
+#strip{display:flex;gap:10px;overflow:auto;padding:12px 0}
+#strip button{padding:0;overflow:hidden;flex:none;height:66px;aspect-ratio:16/9}
+#strip img{width:100%;height:100%;object-fit:cover}
+#strip .on{border:2px solid var(--gold)}
+#list{max-height:640px;overflow:auto}
+#list .on{background:#22373a;border-left:3px solid var(--gold)}
+summary{cursor:pointer;color:var(--gold);margin:14px 0}
+@media(max-width:940px){.split{grid-template-columns:minmax(0,1fr)}nav{gap:12px}nav button{padding-bottom:6px}.number{font-size:27px}.stats button{padding:12px}#list{max-height:290px}}
+@media(max-width:620px){main{padding:18px 12px}.stats{grid-template-columns:1fr 1fr;gap:7px;margin-bottom:18px}h1{font-size:25px}h2{font-size:21px}.mark{width:32px}.pad{padding:12px}nav{gap:8px 16px;margin-bottom:16px}td,th{padding:10px}.split{gap:14px}}
+</style>
+<main>
+<header>
+<div class="row">
+<svg class="mark" viewBox="0 0 48 56" aria-hidden="true"><path d="M24 1 40 23 24 55 8 23Z M24 1 17 23 24 55 31 23Z M3 23H45 M24 1V55 M8 23 24 34 40 23"/><circle cx="24" cy="25" r="21" opacity=".45"/></svg>
+<div><div class="eyebrow">Vana’diel &nbsp; / &nbsp; HD Remaster</div><h1>Command Center</h1></div>
+</div>
+<small id="stamp"></small>
+</header>
+<nav aria-label="Workspace"></nav>
+<div id="page"></div>
+</main>
+<script src="assets.js"></script>
+<script>
+'use strict';
+const data=/*DATA*/;
+const {views,work,issues,recipes,tasks,zones,skipped}=data;
+const $=s=>document.querySelector(s);
+const esc=s=>String(s??'').replace(/[&<>"']/g,c=>'&#'+c.charCodeAt(0)+';');
+const fmt=n=>n.toLocaleString('en-US');
+const date=n=>new Date(n*1000).toLocaleString();
+const label=z=>zones.find(x=>x.zone===z)?.name||'Zone '+z;
+const focus=[235,230,241,104,123];
+const openIssues=issues.filter(i=>!i.resolution);
+const active=new Set(tasks.map(t=>t.owner).filter(Boolean));
+const visible=v=>v.before && v.after;
+const evidence=views.filter(visible);
+const stamp=$('#stamp');
+stamp.textContent='Local snapshot · '+date(data.stamp);
+const tabs=['Overview','World','Gallery','Performance','Recipes','Experiments','Inbox','Queue'];
+const page=$('#page');
+const btn=(s,tab,arg='',cls='link')=>`<button class="${cls}" data-tab="${tab}" data-arg="${esc(arg)}">${esc(s)}</button>`;
+const pill=(s,w=false)=>`<span class="pill ${w?'warn':''}">${esc(s)}</span>`;
+const link=(s,url)=>url?`<a href="${esc(url)}" target="_blank" rel="noopener">${esc(s)} ↗</a>`:'';
+const head=(s,r='')=>`<div class="bar"><h2>${esc(s)}</h2>${r}</div>`;
+const table=(cols,rows)=>`<div class="scroll"><table><thead><tr>${cols.map(c=>'<th>'+esc(c)+'</th>').join('')}</tr></thead><tbody>${rows.map(r=>'<tr>'+r.map(c=>'<td>'+c+'</td>').join('')+'</tr>').join('')}</tbody></table>${rows.length?'':'<p class="pad">No matching records.</p>'}</div>`;
+const select=(id,title,options)=>`<select aria-label="${title}" id="${id}"><option value="">${title}</option>${options.map(([k,s])=>`<option value="${esc(k)}">${esc(s)}</option>`).join('')}</select>`;
+const search=placeholder=>`<input type="search" id="q" aria-label="${placeholder}" placeholder="${placeholder}">`;
+const meter=(v,max)=>`<div class="meter"><i style="width:${max?Math.min(100,100*v/max):0}%"></i></div>`;
+const ms=n=>n==null?'—':n.toFixed(3);
+const delta=v=>v.gpu.includes(null)?null:v.paired??(v.gpu[1]-v.gpu[0]);
+const cost=v=>delta(v)==null?'—':(delta(v)>0?'+':'')+ms(delta(v))+' ms';
+function title(v){
+ if(v.kind==='Client')return v.name;
+ if(v.key==='world')return label(v.zone);
+ const name=v.name.replace(/^[^·]+ · /,'');
+ return label(v.zone)+' · '+name.charAt(0).toUpperCase()+name.slice(1);
+}
+const desc=v=>work[v.key].title+' · '+v.kind+(v.control?' · Control':'')+(v.candidate?' · '+v.candidate:'');
+const pairs=new Set(recipes.map(r=>r.zone+r.mesh+r.texture));
+const unique=arr=>[...new Set(arr)];
+const coverage=zones.map(z=>{
+ const v=evidence.filter(a=>a.zone===z.zone && work[a.key].status!=='rejected');
+ const r=recipes.filter(a=>a.zone===z.zone && a.placements && a.state!=='regenerate');
+ const seen=k=>v.some(a=>k.includes(a.key)&&!a.control);
+ const warning=openIssues.some(i=>views[i.ids[0]].zone===z.zone);
+ const field=k=>v.some(a=>!a.control&&work[a.key].fields?.includes(k));
+ const trees=field('vegetation')||r.some(a=>a.recipe==='trees')||seen(['verdure'])||v.some(a=>a.key==='coast'&&[102,104,123].includes(z.zone));
+ const lamps=field('lighting')||seen(['cloud','haze'])||v.some(a=>a.key==='coast'&&['lanterns','windurst','counter','guild','evening','street'].includes(a.name));
+ return {...z,views:v.length,trees,lamps,warning,shape:field('geometry'),maps:field('textures'),geo:unique(r.map(a=>a.mesh+a.texture)).length};
+});
+function worldTable(rows){
+ return table(['Zone','Pack textures','Geometry','Light / haze','Vegetation','Visual checks'],rows.map(z=>[
+  '<small>'+z.zone+' &nbsp; </small>'+(z.views?btn(z.name,'Gallery','z'+z.zone):esc(z.name))+'<br><small>'+esc(z.expansion)+' · '+(z.status==='ok'?fmt(z.draws)+' draws':esc(z.status))+'</small>',
+  z.textures?(z.maps?'Trial · ':'')+fmt(z.included)+' / '+fmt(z.textures)+meter(z.included,z.textures):'—',
+  z.geo?btn(z.geo+' mapped','Recipes','z'+z.zone):z.shape?'Trial':'—',z.lamps?'Captured':'—',z.trees?'Trial':'—',
+  z.warning?btn('Review','Inbox','','warn link'):z.views?btn(z.views+' pairs','Gallery','z'+z.zone):'—'
+ ]));
+}
+function frame(i){
+ const v=views[i];
+ if(!v || !visible(v))return '<p class="pad">No local image pair available.</p>';
+ const m=v.metrics||{};
+ return `<div class="box"><div class="frame">
+ <img alt="Before" src="${esc(v.before)}"><img alt="After" src="${esc(v.after)}">
+ <b>Before</b><b>After</b><i></i>
+ <input type="range" aria-label="Reveal baseline" min="0" max="100" value="50"></div>
+ <div class="pad"><div class="row">${pill(v.kind)}<h3>${esc(title(v))}</h3></div>
+ <div class="bar" style="margin:8px 0 0"><p>${esc(work[v.key].title)} ${esc(v.candidate)} ${v.control?'· Control':''}</p>
+ <div class="row">${link('Before',v.before)}${link('After',v.after)}</div></div>
+ ${v.alerts.length?'<div class="row">'+v.alerts.map(a=>pill(a,true)).join('')+'<small>Brightness '+ms(m.brightness_delta)+' · Clip '+ms(m.clipped_delta_pp)+' pp</small></div>':''}
+ ${delta(v)!=null?'<small>GPU '+ms(v.gpu[0])+' → '+ms(v.gpu[1])+' ms &nbsp; · &nbsp; '+cost(v)+(v.paired!=null?' paired':'')+'</small>':''}
+ </div></div>`;
+}
+function issueRow(i){
+ const v=views[i.ids[0]];
+ return `<button class="pad" data-tab="Gallery" data-arg="i${i.id}"><h3 class="warn">${esc(i.alert)}</h3>${esc(label(v.zone))} <small>· ${i.ids.length} × ${esc(v.kind)}</small></button>`;
+}
+function overview(){
+ const next=tasks.find(t=>t.state==='ready'&&!t.blocked);
+ const picks=[['geometry','dusk'],['coast','selbina'],['verdure','ferns'],['arches','passage'],['coast','jugner'],['cities','market']].map(([k,n])=>views.findIndex(v=>v.key===k&&v.name===n&&visible(v))).filter(i=>i>=0);
+ if(!picks.length)picks.push(...views.map((v,i)=>visible(v)?i:-1).filter(i=>i>=0).slice(0,6));
+ const stats=[[zones.filter(z=>z.status==='ok').length,'Zones indexed','World'],[assets.length,'Stable asset pairs','Recipes'],[evidence.length,'Comparisons','Gallery'],[openIssues.length,'Open alerts','Inbox']];
+ page.innerHTML=`<div class="stats">${stats.map(([n,s,t])=>`<button data-tab="${t}"><span class="number">${fmt(n)}</span>${s}</button>`).join('')}</div>
+ <div class="split"><section>${head('Visual review',btn('All comparisons →','Gallery'))}<div id="hero"></div>
+ <div id="strip">${picks.map(i=>`<button data-pick="${i}" title="${esc(title(views[i]))}"><img src="${esc(views[i].after)}" alt="${esc(title(views[i]))}"></button>`).join('')}</div></section>
+ <section>${head('Regression inbox',btn('Inspect →','Inbox'))}
+ <div class="box stack">${openIssues.slice(0,3).map(issueRow).join('')||'<p class="pad">No open signals.</p>'}</div>
+ ${head('Next in queue',btn(active.size+' active →','Queue'))}
+ <div class="box pad">${next?`<div class="eyebrow">Priority ${next.priority}</div><h3>${esc(next.title)}</h3><p>${esc(next.criteria)}</p>`:'No unblocked tasks.'}</div></section></div>
+ ${head('Showcase zones',btn('Explore the world →','World'))}
+ ${worldTable(focus.map(id=>coverage.find(z=>z.zone===id)).filter(Boolean))}
+ <p>Counts describe archived work. A capture or generated file alone does not certify a zone.</p>`;
+ function pick(i){
+  $('#hero').innerHTML=frame(i);
+  document.querySelectorAll('[data-pick]').forEach(b=>b.classList.toggle('on',+b.dataset.pick===i));
+ }
+ $('#strip').onclick=e=>{const b=e.target.closest('button');if(b)pick(+b.dataset.pick)};
+ pick(picks[0]);
+}
+function world(){
+ page.innerHTML=head('World coverage',fmt(zones.reduce((s,z)=>s+z.draws,0))+' drawable placements')+
+ '<p>Textures count distinct catalog sheets with world pack decisions. Geometry counts outputs with matching placements. A dash means no recorded evidence. Zone aliases are included.</p><div class="bar">'+search('Zone name or ID')+
+ select('era','All area families',unique(zones.map(z=>z.expansion)).sort().map(s=>[s,s]))+
+ select('qa','All checks',[['none','No comparisons'],['seen','Captured'],['alert','Needs review'],['missing','Missing data']])+'<span id="count"></span></div><div id="rows"></div>';
+ function update(){
+  const rows=coverage.filter(z=>(z.zone+' '+z.name).toLowerCase().includes($('#q').value.toLowerCase())&&
+   (!$('#era').value||$('#era').value===z.expansion)&&({'':true,none:!z.views,seen:z.views,alert:z.warning,missing:z.status!=='ok'})[$('#qa').value]);
+  $('#count').textContent=rows.length+' zones';
+  $('#rows').innerHTML=worldTable(rows);
+ }
+ for(const id of ['#q','#era','#qa'])$(id).oninput=update;
+ update();
+}
+function gallery(arg){
+ const issue=issues.find(i=>'i'+i.id===arg);
+ const zone=zones.find(z=>'z'+z.zone===arg);
+ let set=views.map((v,i)=>i).filter(i=>visible(views[i])&&(!zone||views[i].zone===zone.zone)&&(!issue||issue.ids.includes(i)));
+ if(arg.startsWith('m:'))set=set.filter(i=>views[i].mesh+views[i].texture===arg.slice(2));
+ const initial=arg.startsWith('v:')?Number(arg.slice(2)):null;
+ page.innerHTML=head(issue?issue.alert:zone?zone.name:'Comparison gallery',btn('Reset filters','Gallery'))+
+ '<div class="bar">'+search('Zone, camera or model')+select('study','All experiments',Object.entries(work).map(([k,w])=>[k,w.title]))+
+ select('kind','All captures',unique(views.map(v=>v.kind)).map(k=>[k,k]))+'<small id="count"></small></div><div class="split"><section id="hero"></section><div id="list" class="box stack"></div></div>';
+ if(arg.startsWith('e:'))$('#study').value=arg.slice(2);
+ function pick(i){
+  const v=views[i];
+  $('#hero').innerHTML=frame(i)+(v?'<div class="bar"><small>'+esc([v.mesh,v.texture].filter(Boolean).join(' / '))+'</small>'+link('Source',v.source)+'</div>':'');
+  document.querySelectorAll('[data-view]').forEach(b=>b.classList.toggle('on',+b.dataset.view===i));
+ }
+ function update(){
+  const ids=set.filter(i=>{const v=views[i];return (!$('#study').value||v.key===$('#study').value)&&(!$('#kind').value||v.kind===$('#kind').value)&&
+   (v.zone+' '+title(v)+' '+v.name).toLowerCase().includes($('#q').value.toLowerCase())});
+  $('#count').textContent=ids.length+' pairs';
+  $('#list').innerHTML=ids.map(i=>`<button class="pad" data-view="${i}">${esc(title(views[i]))}<br><small>${esc(desc(views[i]))}</small></button>`).join('');
+  pick(ids.includes(initial)?initial:ids[0]);
+ }
+ $('#list').onclick=e=>{const b=e.target.closest('button');if(b)pick(+b.dataset.view)};
+ for(const id of ['#q','#study','#kind'])$(id).oninput=update;
+ update();
+}
+function perf(){
+ const timed=views.filter(v=>delta(v)!=null);
+ const recorded=timed.filter(v=>v.memory?.every(n=>n!=null));
+ const changes=recorded.map(v=>v.memory[1]-v.memory[0]);
+ page.innerHTML=head('GPU busy time',timed.length+' measured pairs')+
+ '<p>Milliseconds per frame, lower is better. Studio timings exclude gameplay and presentation. Client changes use median paired differences. Memory shows Metal allocation after the benchmark, in MB. Older runs have no reading.</p><div id="perf"></div>';
+ if(recorded.length){
+  $('#perf').innerHTML+=head('Metal allocations',recorded.length+' pairs')+
+    table(['Camera','Before','After','Change'],recorded.map((v,i)=>[
+      btn(title(v),'Gallery','v:'+views.indexOf(v)),ms(v.memory[0])+' MB',ms(v.memory[1])+' MB',
+      (changes[i]>0?'+':'')+ms(changes[i])+' MB']));
+ }
+ for(const kind of unique(timed.map(v=>v.kind)).sort()){
+  const per=timed.filter(v=>v.kind===kind).sort((a,b)=>delta(b)-delta(a));
+  const max=Math.max(...per.map(v=>v.gpu[1]));
+  $('#perf').innerHTML+=head(kind+' · '+per.length+' pairs')+
+   table(['Camera','Experiment','Before','After','Change','Runs'],per.map(v=>[
+    btn(title(v),'Gallery','v:'+views.indexOf(v)),esc(work[v.key].title),ms(v.gpu[0]),ms(v.gpu[1])+meter(v.gpu[1],max),
+    cost(v),esc(v.repeat||'—')]));
+ }
+}
+function registry(arg){
+ const versioned=recipes.filter(r=>r.state==='regenerate');
+ const missing=recipes.filter(r=>!r.placements);
+ const filters=unique(recipes.map(r=>r.recipe)).sort().map(s=>[s,s]);
+ page.innerHTML=head('Recipe registry',pairs.size+' zone bindings')+
+ `<p>${versioned.length} due for regeneration · ${missing.length} without a catalog placement · ${skipped.length} exceptions. Shape and exact matches describe selection, not a confidence score.</p>
+ <div class="bar">${search('Model, material or hash')}${select('zone','All zones',zones.map(z=>[z.zone,z.zone+' · '+z.name]))}${select('recipe','All recipes',filters)}${select('state','All versions',['regenerate','unversioned','current','unmatched'].map(s=>[s,s]))}</div>
+ <div id="bindings"></div><details><summary>Exceptions and skipped assemblies</summary>${table(['Zone','Model','Reason'],skipped.map(r=>[esc(label(r.zone)),esc(r.model),esc(r.reason)]))}</details>
+ ${head('World opportunities')}<p>Stable pairs ranked by distinct placements, including aliases. Counts indicate reuse potential. Camera coverage and artistic importance need visual review.</p>
+ <div id="rank"></div>`;
+ if(arg.startsWith('z'))$('#zone').value=arg.slice(1);
+ let limit=40;
+ function update(){
+  const q=$('#q').value.toLowerCase(),z=$('#zone').value,r=$('#recipe').value,s=$('#state').value;
+  const hits=recipes.filter(a=>(!z||+z===a.zone)&&(!r||a.recipe===r)&&
+   (!s||(s==='unmatched'?!a.placements:a.state===s))&&[a.model,a.texture,a.mesh,a.recipe].join(' ').toLowerCase().includes(q));
+  const keys=unique(hits.map(a=>a.mesh+a.texture));
+  const shown=assets.filter(a=>(!z||a[6].split(',').includes(z))&&
+   (!(r||s)||keys.includes(a[0]+a[1]))&&a.slice(0,5).join(' ').toLowerCase().includes(q));
+  $('#bindings').innerHTML='<p>'+hits.length+' reports · '+keys.length+' distinct mesh and texture pairs</p>'+
+   table(['Zone','Recipe','Model / pair','Placements','Match','Confidence','Version','Source'],hits.map(a=>{
+    const id=a.mesh+a.texture;
+    const has=views.some(v=>v.mesh+v.texture===id&&visible(v));
+    return [esc(label(a.zone)),esc(a.recipe),(has?btn(a.model,'Gallery','m:'+id):esc(a.model||'Unmatched'))+'<br><code>'+esc(a.mesh)+' / '+esc(a.texture)+'</code>',a.placements??'—',esc(a.match),esc(a.confidence??'—'),pill(a.state,a.state==='regenerate')+' '+esc(a.version?.slice(0,9)),link('Report',a.path)];
+   }));
+  $('#rank').innerHTML=`<small>${fmt(shown.length)} pairs · ${fmt(shown.reduce((n,a)=>n+a[5],0))} pair placements worldwide</small>`+
+   table(['Model','Material','Decision','Placements','Zones','Mesh / texture'],shown.slice(0,limit).map(a=>[
+    esc(a[2]),esc(a[3]),esc(a[4]),fmt(a[5]),esc(a[6]),'<code>'+esc(a[0])+' / '+esc(a[1])+'</code>']))+
+   (shown.length>limit?'<button id="more">Show 40 more</button>':'');
+  if($('#more'))$('#more').onclick=()=>{limit+=40;update()};
+ }
+ for(const id of ['#q','#recipe','#zone','#state'])$(id).oninput=()=>{limit=40;update()};
+ update();
+}
+function experiments(){
+ page.innerHTML=head('Experiment history',Object.keys(work).length+' treatments')+
+ '<div class="cards">'+Object.entries(work).reverse().map(([k,w])=>{
+  const count=evidence.filter(v=>v.key===k).length;
+  return `<section class="box pad"><div class="bar"><h3>${esc(w.title)}</h3>${pill(w.status,w.status==='rejected')}</div>
+  <p>${esc(w.hypothesis)}</p><small>${esc(w.method)}</small><div>${esc(w.reason)}</div>
+  <div class="row">${count?btn(count+' comparisons','Gallery','e:'+k):''}${link('Report',w.report)}</div><code>${esc(k)}</code></section>`;
+ }).join('')+'</div>'+head('Decision log')+table(['When','Experiment','Reviewer','Decision','Reason'],data.decisions.map(d=>[
+  d.actor==='Archive'?'Archive':date(d.stamp),esc(work[d.experiment].title),esc(d.actor),esc(d.status),esc(d.reason)]));
+}
+function inbox(){
+ page.innerHTML=head('Regression inbox',openIssues.length+' open')+
+ '<p>Repeated observations of the same zone, target and alert are grouped. Rejected experiments stay in history.</p><div class="cards">'+
+ issues.map(i=>{
+  const v=views[i.ids[0]];
+  return `<section class="box pad"><h3>${esc(label(v.zone))}</h3><div>${pill(i.alert,!i.resolution)}</div>
+   <p>${esc(v.name)}</p><code>${esc(i.id)}</code>
+   ${i.ids.map(j=>btn(desc(views[j]),'Gallery','v:'+j)).join('')}
+   ${i.resolution?esc(i.resolution):btn('Inspect group →','Gallery','i'+i.id)}</section>`;
+ }).join('')+'</div>';
+}
+function queue(){
+ page.innerHTML=head('Work queue',active.size+' active workers')+
+ '<p>Claims and decisions use the local CLI. Refresh this file to load a new snapshot.</p>'+
+ '<div class="cards">'+tasks.map(t=>`<section class="box pad"><div class="bar"><code>${t.priority} · ${esc(t.id)}</code>${pill(t.blocked?'Waiting for '+t.blocked:t.state,!!t.blocked)}</div>
+ <h3>${esc(t.title)}</h3><p>${esc(t.criteria)}</p><small>${esc(t.scope)}</small>
+ ${t.owner?esc(t.owner)+' until '+date(t.expires):t.expired?'Expired · '+esc(t.expired):''}
+ ${t.note?'<p>'+esc(t.note)+'</p>':''}</section>`).join('')+'</div>'+
+ head('Activity')+table(['When','Task','Owner','Action','Evidence'],data.events.map(e=>[date(e.stamp),esc(e.task),esc(e.actor),esc(e.action),esc(e.note)]));
+}
+function go(tab,arg=''){
+ $('nav').innerHTML=tabs.map(t=>btn(t,t,'',t===tab?'on':'')).join('');
+ [overview,world,gallery,perf,registry,experiments,inbox,queue][tabs.indexOf(tab)](arg);
+ window.scrollTo(0,0);
+}
+document.addEventListener('click',e=>{
+ const b=e.target.closest('[data-tab]');
+ if(b)go(b.dataset.tab,b.dataset.arg);
+});
+document.addEventListener('input',e=>{
+ if(e.target.type==='range')e.target.parentElement.style.setProperty('--cut',e.target.value+'%');
+});
+go('Overview');
+</script>
+</html>

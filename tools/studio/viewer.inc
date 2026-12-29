@@ -703,6 +703,8 @@ static int run_studio(int argc, char **argv)
 		printf("Offscreen %.4f ms/frame over %d frames\n",
 		       (CACurrentMediaTime() - t) * 1000 / bench, bench);
 		studio_report_gpu(bench);
+		printf("Metal allocated %.3f MB\n",
+		       (double)g_dev.currentAllocatedSize / 1e6);
 	}
 	fflush(stdout);
 	if (window)

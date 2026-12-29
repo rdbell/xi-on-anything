@@ -1,0 +1,24 @@
+{
+  "work": [
+    ["haze", "Atmospheric depth", "Keep distant stonework visible without losing haze.", "Metal fog and skyline pass", "implemented", "The skyline retains its layers across four zones.", "metal-haze-zones/review/index.html"],
+    ["fixtures", "Replacement lanterns", "Give lamp posts more detail.", "Custom fixture models", "rejected", "They changed familiar silhouettes and required work per fixture. Light the original fixtures instead.", ""],
+    ["world", "World materials", "Extend local material improvements across zones.", "Texture classification and protected masks", "implemented", "The pack is optional. Inventory counts do not measure screen coverage.", "vanadiel/pack/index.html"],
+    ["cloud", "Cloud light and stone", "Keep warm sun while adding cloud contrast.", "Cloud shading and masonry in Bastok", "implemented", "Use shop street to check the sunset palette and green door.", "cloudlight/inline.html"],
+    ["coast", "Lamps, water and meadows", "Ground original fixtures and bring shorelines to life.", "Local Metal profile with original scenery", "implemented", "Native runs confirm a cost in Selbina and Bastok. La Theine timing varies.", "remaster-shift/review/report.md"],
+    ["geometry", "Masonry and trim", "Give steps and walls depth without changing collision.", "Bevels, displacement and trim", "review", "Check silhouettes and highlights in motion.", "geometry-study/index.html"],
+    ["arches", "Bastok silhouettes", "Round arches, columns and barrels.", "Procedural profiles on selected meshes", "review", "The raised roof camera omits some distant scenery.", "silhouettes/index.html"],
+    ["cities", "City details", "Reuse shape fitting across towns.", "Casks, pottery, planters and local finishes", "review", "Representative views cover a subset of the placed objects.", "city-detail/index.html"],
+    ["verdure", "City trees and lawns", "Round trunks and soften flat grass edges.", "Trunk fitting, foliage maps and grass masks", "review", "Bark is bright in shade. Check shared lawn textures in other zones.", "verdure/index.html"],
+    ["trees", "Tree expansion", "Reuse trunk profiles in other zones.", "Stable mesh and texture matching", "review", "Check the darker trunk in Dynamis under other lighting.", "atlas/final/index.html"],
+    ["props", "Barrels and vessels", "Reuse whole assemblies while retaining local colors.", "Shape checks and texture reprojection", "review", "Two previews show extra clipping on pale pottery.", "throughput/final/review/index.html"],
+    ["normals", "Alternate pottery normals", "Reduce clipping on ceramic shoulders.", "Radial and derivative normals", "rejected", "Neither treatment reliably reduced clipping.", "throughput/lighting/index.html"],
+    ["combined", "Trees over props", "Keep existing replacements when layering trials.", "Merge zone packs and repeat tree controls", "review", "The tree brightness alert repeats. Payloads matched the source packs.", "throughput/combined/review/index.html"]
+  ],
+  "tasks": [
+    ["forest", "Improve forest depth at full frame", 95, "runtime/portable/gfx/gfx_canopy_metal.inc,tools/pbr/leaf_detail.py", "Compare Jugner and Yuhtunga in motion and at noon. Preserve canopy shapes and report paired GPU cost."],
+    ["light", "Balance shaded storefronts", 90, "runtime/portable/gfx/gfx_pbr_msl.h", "Compare shop street at sunset and night. Keep the warm palette and check the green door against its frame."],
+    ["pottery", "Check pale pottery highlights", 85, "tools/studio/props.py", "Retest zones 187 and 296 in captured lighting. Inspect painted bands and report clipped pixels."],
+    ["trunk", "Verify the darker tree in Dynamis", 84, "tools/pbr/geometry_trees.py", "Repeat the zone 187 close-up in a client scene with ground and two sun angles."],
+    ["motion", "Review the five showcase routes", 75, "captures/showcase", "Pair timings and camera paths. Check shimmer, popping and control views.", "forest"]
+  ]
+}

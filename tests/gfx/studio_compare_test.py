@@ -49,6 +49,7 @@ class CompareTest(unittest.TestCase):
                          b'Metal zone 238, 2 geometry meshes\n')
         if '--benchmark=120' in command:
             stdout.write(f'Offscreen {i}.0 ms/frame over 120 frames\n'.encode())
+            stdout.write(f'Metal allocated {i}.1 MB\n'.encode())
             if not self.missing_gpu or i != 4:
                 stdout.write(f'GPU busy {i}.1 ms/frame over 120 buffers\n'
                              .encode())
@@ -87,6 +88,7 @@ class CompareTest(unittest.TestCase):
         rows = self._run(expected={'bare': dict(packs=0, geometry=0),
                                    'hd': dict(packs=1, geometry=2)})
         json.dumps(rows, allow_nan=False)
+        self.assertAlmostEqual(rows['hd']['memory_mb'], 2.6)
         self.assertEqual(rows['bare']['mean_error'], 0)
         self.assertEqual(rows['bare']['repeat_error'], 3)
         self.assertEqual(rows['bare']['frame_ms'], 2.5)

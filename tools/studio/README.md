@@ -12,6 +12,8 @@ Keep `.xiscene` files local under `build/`. They contain game data and
 native structures. Open only your own caches and rebuild them when the
 renderer layout changes.
 
+See the [Command Center](#command-center) for coverage, reviews and tasks.
+
 ## Explore a zone
 
 ```sh
@@ -333,3 +335,118 @@ separately with one worker so overlapping renders cannot distort timings.
 python3 tools/studio/study.py --profiles "$trial/profiles.json" \
     --views captures.json --benchmark 384 --repeat 4 --out build/prop-timing
 ```
+
+## Command Center
+
+Read [the art direction](../../REMASTER.md) before making visual changes.
+The Command Center uses Python's standard library. Open the local HTML
+file in a browser. No server, login or running game is required.
+
+Build a [Studio catalog](#find-reusable-geometry) first. Include a world
+inventory for texture decisions. From the repository root, run
+
+```sh
+cc_tool=tools/studio/command.py
+python3 "$cc_tool" sync --catalog build/atlas/catalog.db
+open .remaster/index.html
+```
+
+Optionally pass `--names /path/to/zones.lua` to sync for English Windower
+zone labels. It reads text without executing Lua. Missing labels use IDs.
+Area families are editorial groups. Some special areas fall under Other.
+
+Sync reads the catalog and available local studies, including the
+curated history in [history.json](history.json). It preserves assignments
+and decisions. Run it again after replacing the catalog. Use
+`python3 "$cc_tool" status` to refresh the page and check expired leases.
+Refresh the browser after a command or study finishes.
+
+- **World** counts distinct texture hashes per zone classified as automatic
+  or reviewed. Missing inventory leaves coverage unknown. Catalog counts
+  include aliases. No metric estimates a percentage of finished art.
+- **Recipes** shows generated bindings and their matching placements.
+  Filter by recipe for the worldwide reach of those exact pairs. A single
+  object can contribute several pairs. Model names are representative.
+  Shape checks, confidence and visual acceptance are separate. Older
+  reports have no source version or numeric confidence.
+- **Gallery** pairs candidates with the baseline. Reference-only profiles
+  are excluded. The comparison count includes repeated studies and rejected
+  treatments. World checks exclude rejected work.
+- **Performance** separates simplified DAT views, captured Studio scenes
+  and full client runs. Rebuild Studio for Metal memory readings. This
+  measures allocation after timing, in decimal MB. It excludes CPU memory
+  and does not measure peak usage.
+- **Inbox** groups repeated Studio alerts by zone, target and symptom.
+  Rejected work stays in history. A new observation reopens a closed group.
+
+### Coordinate work
+
+Use one local database per team. In other checkouts set
+`XIOA_REMASTER_HOME` to the same absolute directory on this machine.
+Keep directory and file scopes relative to the repository root.
+Separate multiple scopes with commas. Use a shared name for an exclusive
+resource such as the benchmark GPU. Claims protect declared scopes in the
+queue. They cannot prevent unrelated shell commands from writing files.
+
+```sh
+python3 "$cc_tool" add fog "Check bright horizons" --priority 70 \
+    --scope runtime/portable/gfx/gfx_msl.c \
+    --criteria "Compare noon and dusk with an unchanged night control"
+python3 "$cc_tool" claim artist fog --minutes 30
+python3 "$cc_tool" renew artist fog
+python3 "$cc_tool" submit artist fog "See build/fog-check/index.html"
+python3 "$cc_tool" claim reviewer fog --review
+python3 "$cc_tool" approve reviewer fog "Night matched and the arch stayed clear"
+```
+
+Omit the key on claim for the highest priority eligible task. Add
+`--needs KEY` to wait on an existing task. Use distinct worker names.
+A claim lasts 30 minutes by default. Use `release OWNER KEY` to give it
+back or `return REVIEWER KEY "reason"` to request changes. Submitted work
+reserves its scope until reviewed. Its author cannot claim the review.
+Check expired owners before resuming interrupted work.
+
+### Register evidence
+
+After initialization, [study.py](study.py) and [cook.py](cook.py) add
+finished studies under this checkout's build directory, including runs
+with alerts. Use a new directory for each run. Without an experiment key
+the output directory identifies the study. To group several runs, first
+record the experiment and set its key for those commands.
+
+```sh
+python3 "$cc_tool" record morning "Morning haze" --field lighting \
+    --hypothesis "The far arch stays visible" --method "Adjust fog falloff"
+export XIOA_REMASTER_EXPERIMENT=morning
+# Run the study commands here.
+unset XIOA_REMASTER_EXPERIMENT
+python3 "$cc_tool" decide reviewer morning review "Check the night control"
+```
+
+Other fields are textures, vegetation and geometry. Repeat `--field` for
+multiple disciplines. Decisions can be review, accepted, implemented or
+rejected. Use `resolve REVIEWER ID "reason"` for an inbox item. These
+commands record decisions only. They never install a pack.
+
+Use `import FOLDER [--experiment KEY]` for a completed Studio study outside
+the automatic workflow. Use `recipes PATH` for a standalone geometry
+report. A cook imports its adjacent trial report automatically. New
+expansion reports fingerprint the generator and shared geometry sources.
+Changes mark related reports for regeneration on the next refresh.
+Shared source edits can flag several recipes. Rebuild the catalog for
+changed zone data. Legacy reports need a new bake to establish a version.
+
+### Keep local history
+
+The ignored directory `.remaster/` holds progress.db and the generated
+page and asset index. The database survives build cleanup. Images and
+reports are linked by local path. Keep a separate copy of those folders
+if you need the evidence after cleanup.
+
+```sh
+python3 "$cc_tool" backup .remaster/checkpoint.db
+```
+
+Choose a new name each time. To restore, copy a backup as progress.db in
+a fresh directory and run `python3 "$cc_tool" --home DIRECTORY status`.
+This recreates the dashboard from the saved database.

@@ -3,6 +3,8 @@
 Code standards are in [docs/style.md](docs/style.md). Read it before
 writing code. The rules below are the ones agents most often break.
 
+For HD remaster work, read [REMASTER.md](REMASTER.md) first.
+
 ## Writing
 
 Applies to all text: comments, docs, commits, PRs, log and UI messages.

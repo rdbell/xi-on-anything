@@ -18,6 +18,7 @@ from pbr import geometry  # pylint: disable=wrong-import-position
 from pbr import geometry_trees  # pylint: disable=wrong-import-position
 from pbr import pbr_zone_export as dat  # pylint: disable=wrong-import-position
 from pbr import world_index  # pylint: disable=wrong-import-position
+from studio import ledger  # pylint: disable=wrong-import-position
 from studio import props  # pylint: disable=wrong-import-position
 
 _PAIRS = {key for keys in geometry_trees.PAIRS.values() for key in keys}
@@ -137,6 +138,7 @@ def build(game, db, zones, out, recipe='trees', jobs=1):
                     reports = list(pool.map(_tree, tasks))
             report = dict(recipe='trees', zones=reports,
                           placements=sum(r['placements'] for r in reports))
+        report['version'] = ledger.version(recipe)
         (folder / 'report.json').write_text(json.dumps(report, indent=2),
                                             encoding='utf-8')
         folder.rename(out)
