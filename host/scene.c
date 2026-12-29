@@ -82,6 +82,12 @@
 #endif
 #endif
 
+#if defined(HAVE_CHARS) && defined(FFXI_SCENE_ENV) && defined(XI_GFX_METAL)
+#include "../runtime/portable/gfx/gfx_pbr_pack.h"
+#include "actor_area.inc"
+#define HAVE_ACTOR_AREA 1
+#endif
+
 /* CTsZoneMap (mgr) and its instances, models and submeshes (2026-09-03) */
 enum {
 	MGR_VIEW = 0x38d9c, /* D3DMATRIX view, projection after it */
@@ -1304,6 +1310,9 @@ static void env_light(EnvLight *e, uint32_t env, uint32_t mgr)
 		gfx_fx_get("fog_modern") > 0.0f ?
 			0.0f :
 			1.0f; /* modern fog instead (gfx_metal.m scene_fog) */
+	uint32_t rec = env ? rd32(env + 0x18) : 0;
+
+	e->fog[3] = rec && (rd8(rec) & 1);
 }
 
 /* Adds a pool light (its D3DLIGHT8 at entry + 8) to the frame's list once. */
@@ -2918,7 +2927,9 @@ static uint32_t tfactor(uint32_t c, uint32_t t)
 	return g | r | b | 0x80000000u;
 }
 
-static void state_light(GfxCharLight *o, uint32_t l, float scale, float day)
+/* fixed: the light is an area's own and does not follow the sun or moon. */
+static void state_light(GfxCharLight *o, uint32_t l, float scale, float day,
+			int fixed)
 {
 	memset(o, 0, sizeof *o);
 	uint32_t type = rd32(l);
@@ -2940,7 +2951,11 @@ static void state_light(GfxCharLight *o, uint32_t l, float scale, float day)
 		if (n > 0.0f)
 			o->dir[0] = -x / n, o->dir[1] = -y / n,
 			o->dir[2] = -z / n, o->dir[3] = 1.0f;
-		sky_turn(o->dir);
+		/* The sky's clock must run even when only fixed actors draw. */
+		if (fixed)
+			sky_frame();
+		else
+			sky_turn(o->dir);
 	} else if (type == 1 && rdf32(l + 0x4c) > 0.0f &&
 		   rdf32(l + 0x5c) > 0.0f) {
 		o->pos[0] = rdf32(l + 0x34), o->pos[1] = rdf32(l + 0x38),
@@ -2964,14 +2979,23 @@ static float g_mat_f = 1.0f;
 /*
  * The per-draw state for the current material: the actor's lights and ambient
  * at the material's scale, the device's material, the texture factor from the
- * material colour and the actor's tint, and the fog.
+ * material colour and the actor's tint, and the fog. fog[3] marks an actor
+ * whose light is fixed.
  */
-static uint32_t char_state(const float *W, const float *WVP, uint32_t amb,
-			   uint32_t mat, uint32_t tint, uint32_t fog_on,
-			   uint32_t fog_col, uint32_t fs, uint32_t fe)
+static uint32_t char_state(uint32_t actor, const float *W, const float *WVP,
+			   uint32_t amb, uint32_t mat, uint32_t tint,
+			   uint32_t fog_on, uint32_t fog_col, uint32_t fs,
+			   uint32_t fe)
 {
 	float f = g_mat_f;
 	float day = scene_day();
+#ifdef HAVE_ACTOR_AREA
+	int fixed = actor_fixed(actor, g_frame_no);
+#else
+	int fixed = 0;
+
+	(void)actor;
+#endif
 
 	if (g_ncstates == g_capcstates) {
 		g_capcstates = g_capcstates ? g_capcstates * 2 : 256;
@@ -2984,7 +3008,7 @@ static uint32_t char_state(const float *W, const float *WVP, uint32_t amb,
 	memcpy(s->world, W, sizeof(s->world));
 	for (int k = 0; k < 4; ++k)
 		state_light(&s->light[k], FFXI_SCENE_ACTOR_LIGHTS + 0x68u * k,
-			    f, day);
+			    f, day, fixed);
 	/* ambient bytes times material scale, truncated, max 255 */
 	for (int c = 0; c < 3; ++c) {
 		float v = (float)((amb >> (8 * (2 - c))) & 255) * f;
@@ -3014,6 +3038,7 @@ static uint32_t char_state(const float *W, const float *WVP, uint32_t amb,
 		modern_at = g_frame_no, modern = gfx_fx_get("fog_modern");
 	s->fog[0] = fsf, s->fog[1] = fef > fsf ? fef : fsf + 1.0f,
 	s->fog[2] = fog_on && modern <= 0.0f ? 1.0f : 0.0f;
+	s->fog[3] = fixed;
 	s->fog_col[0] = (float)((fog_col >> 16) & 255) / 255.0f,
 	s->fog_col[1] = (float)((fog_col >> 8) & 255) / 255.0f;
 	s->fog_col[2] = (float)(fog_col & 255) / 255.0f;
@@ -3485,8 +3510,9 @@ static int chars_take(Guest *g, uint32_t res, uint32_t model)
 				front_samp_ok = 1;
 			}
 			if (cur_state == ~0u) {
-				cur_state = char_state(W, WVP, amb, mat, tint,
-						       fog_on, fog_col, fs, fe);
+				cur_state = char_state(rt_arg(g, 0), W, WVP,
+						       amb, mat, tint, fog_on,
+						       fog_col, fs, fe);
 				if (cur_env) {
 					/*
 					 * The factor 1002da20 sets for it: the

@@ -46,6 +46,12 @@
 	"  if (!near) cell -= inner;\n"                                       \
 	"  uint count = near ? u.near_side : u.far_side;\n"                   \
 	"  float pitch = near ? .135 : .42;\n"                                \
+	"#ifdef MID_SIDE\n"                                                   \
+	"  bool mid = !near && cell < MID_SIDE*MID_SIDE;\n"                   \
+	"  if (!near && !mid) cell -= MID_SIDE*MID_SIDE;\n"                   \
+	"  if (mid) count = MID_SIDE;\n"                                      \
+	"  pitch = near ? .16 : mid ? .275 : .46;\n"                          \
+	"#endif\n"                                                            \
 	"  if (u.lawn > 0.) pitch *= .72;\n"                                  \
 	"  float2 grid = float2(cell%count,cell/count) - float(count)*.5;\n"  \
 	"  grid += floor(u.eye.xz / pitch);\n"                                \
@@ -54,6 +60,16 @@
 	"  float2 delta = x-u.eye.xz;\n"                                      \
 	"  float dist = length(delta);\n"                                     \
 	"  float lod;\n"                                                      \
+	"#ifdef MID_SIDE\n"                                                   \
+	"  /* Fade each layer before its grid edge comes into view. */\n"     \
+	"  float end = near ? 11.3 : mid ? 18.9 : 33.;\n"                     \
+	"  float start = near ? 6.2 : mid ? 11.5 : 18.;\n"                    \
+	"  start += (end-start)*.42*mud_hash(grid-11.);\n"                    \
+	"  float fade = smoothstep(start,end,dist);\n"                        \
+	"  /* Fading height and width together thins distant tufts. */\n"     \
+	"  if (!near) fade *= fade;\n"                                        \
+	"  lod = (1.-fade)*smoothstep(.28,.7,dist);\n"                        \
+	"#else\n"                                                             \
 	"  if (u.lawn > 0.) {\n"                                              \
 	"    lod = near ? 1.-smoothstep(4.3,6.1,dist)\n"                      \
 	"      : smoothstep(3.8,5.6,dist)*(1.-smoothstep(9.,14.,dist));\n"    \
@@ -61,11 +77,15 @@
 	"    lod = near ? 1.-smoothstep(9.,12.8,dist)\n"                      \
 	"      : smoothstep(7.,11.,dist)*(1.-smoothstep(22.,33.,dist));\n"    \
 	"  }\n"                                                               \
+	"#endif\n"                                                            \
 	"  if (lod <= 0. || dist < .28) return false;\n"                      \
 	"  float2 dims(mask.get_width(),mask.get_height());\n"                \
 	"  float4 m = mask.sample(s,.5+2.*x/dims,level(0.));\n"               \
 	"  float rise = bank_rise(m);\n"                                      \
 	"  if (rise < .13 || m.a < (u.lawn > 0. ? .16:.55)) return false;\n"  \
+	"#ifdef MID_SIDE\n"                                                   \
+	"  lod *= smoothstep(.55,.62,m.a);\n"                                 \
+	"#endif\n"                                                            \
 	"  float3 root = float3(delta.x,u.bed-rise-u.eye.y,delta.y);\n"       \
 	"  float4 h = u.vp * float4(root,1);\n"                               \
 	"  if (h.w <= 0. || any(abs(h.xy)>h.w*1.3+.5)) return false;\n"       \
@@ -81,7 +101,14 @@
 	"  b.seed = seed;\n"                                                  \
 	"  b.near = near;\n"                                                  \
 	"  b.size = (.155+.251*patch)*lod*smoothstep(.1,.32,rise)*m.a;\n"     \
+	"#ifdef MID_SIDE\n"                                                   \
+	"  b.size *= 1.+.15*smoothstep(6.,20.,dist);\n"                       \
+	"  b.size *= 1.+.12*smoothstep(12.,24.,dist);\n"                      \
+	"  /* All three layers use the small contact shadow. */\n"            \
+	"  b.near = true;\n"                                                  \
+	"#else\n"                                                             \
 	"  b.size *= near ? 1. : 1.3;\n"                                      \
+	"#endif\n"                                                            \
 	"  if (u.lawn > 0.) {\n"                                              \
 	"    float edge = smoothstep(.16,.72,m.a);\n"                         \
 	"    b.lod *= edge;\n"                                                \
@@ -124,7 +151,12 @@
 	"  float t = float(id/2)/3.;\n"                                       \
 	"  float2 right = normalize(float2(root.z,-root.x));\n"               \
 	"  float side = id%2 ? 1. : -1.;\n"                                   \
+	"#ifdef MID_SIDE\n"                                                   \
+	"  float far = smoothstep(6.,20.,length(root.xz));\n"                 \
+	"  float width = mix(.0105,.019,far)*(.82+.6*curl);\n"                \
+	"#else\n"                                                             \
 	"  float width = (b.near ? .0105 : .025)*(.82+.6*curl);\n"            \
+	"#endif\n"                                                            \
 	"  if (u.lawn > 0.) width *= b.near ? .59 : .35;\n"                   \
 	"  float2 lean = float2(cos(a),sin(a));\n"                            \
 	"  float2 drift = lean*(.09+(.16+.65*curl)*t*t);\n"                   \

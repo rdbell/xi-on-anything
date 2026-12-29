@@ -63,5 +63,28 @@
 	"  if (ws <= 1e-5) return float4(0.0, 0.0, 0.0, 1.0);\n"                                                                                                                                           \
 	"  float3 r = g - float3(G.base.xyz), e3 = min(r, float3(G.dims.xyz - 1) - r);\n"                                                                                                                  \
 	"  float fade = saturate(min(e3.x, min(e3.y, e3.z)) * 0.5);\n" /* the grid's last two cells fade out */                                                                                            \
-	"  return float4(sum / ws * fade, mix(1.0, mix(1.0, sky / ws, G.k.y), fade));\n"                                                                                                                   \
-	"}\n"
+		GI_RESULT_MSL "}\n"
+
+/*
+ * A shaded wall can see little sky but face sunlit ground. Let the
+ * reflected light fill that gap without feeding it back into the probes.
+ * Keep the existing sky weight and fade at the edge of the grid.
+ */
+#ifdef XI_GI_SKY_FILL
+#define GI_RESULT_MSL                                                     \
+	"  float3 bounce = sum / ws;\n"                                   \
+	"  float3 Y = float3(.299, .587, .114);\n"                        \
+	"  float day = smoothstep(.20, .36, dot(G.amb.rgb, Y));\n"        \
+	"  float visible = saturate(sky / ws);\n"                         \
+	"  float skyFill = smoothstep(.08, .58, visible);\n"              \
+	"  float reflected = smoothstep(.015, .16, dot(bounce, Y));\n"    \
+	"  float gain = mix(-.24 + .40 * reflected, .48, skyFill);\n"     \
+	"  float direct = smoothstep(.22, .80, dot(N, G.sun_dir.xyz));\n" \
+	"  gain -= direct * max(gain, 0.);\n"                             \
+	"  gain *= day * saturate(G.k.x) * G.sun_dir.w;\n"                \
+	"  float ambient = mix(1. + gain, visible, G.k.y);\n"             \
+	"  return float4(bounce * fade, mix(1., ambient, fade));\n"
+#else
+#define GI_RESULT_MSL \
+	"  return float4(sum / ws * fade, mix(1.0, mix(1.0, sky / ws, G.k.y), fade));\n"
+#endif

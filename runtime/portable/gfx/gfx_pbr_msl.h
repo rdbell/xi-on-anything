@@ -26,6 +26,7 @@
 	"  float water, has_water, time;\n"                                   \
 	"  float4 canopy, bark;\n"                                            \
 	"  float mip_scale;\n"                                                \
+	"  uint door_shade, lamp_fade, limbs;\n"                              \
 	"};\n"                                                                \
 	"struct Surface {\n"                                                  \
 	"  float3 n, v, base, f0;\n"                                          \
@@ -297,8 +298,9 @@
 	"}\n"                                                                 \
 	"struct Sky { float4 top, side, horizon, zenith; };\n"                \
 	"static float3 pbr_indirect(Surface r, float3 amb, float3 fog,\n"     \
-	"                           float4 gi, float ao, float3 lamps,\n"     \
-	"                           float4 env, bool actor, Sky dome) {\n"    \
+	"                           float4 gi, float ao, float fill_scale,\n" \
+	"                           float3 lamps, float4 env, bool actor,\n"  \
+	"                           Sky dome, float calm = 0.) {\n"           \
 	"  float day = pbr_day(amb);\n"                                       \
 	"  amb = pbr_linear(amb);\n"                                          \
 	"  fog = pbr_linear(fog);\n"                                          \
@@ -320,11 +322,22 @@
 	"    float3 tint = clamp(fill / energy, .48, 1.65);\n"                \
 	"    float3 target = dot(sky, Y) * tint;\n"                           \
 	"    sky = mix(sky, target, .54);\n"                                  \
+	"    /* Two tints turn grey paving violet. Keep the game's hue. */\n" \
+	"    if (calm > 0.) {\n"                                              \
+	"      float3 raw = mix(amb, max(amb, fog * .55), .35 * day);\n"      \
+	"      raw *= dot(sky, Y) / max(dot(raw, Y), 1e-5);\n"                \
+	"#ifdef TOWN_SHADE\n"                                                 \
+	"      sky = mix(sky, raw, calm);\n"                                  \
+	"#else\n"                                                             \
+	"      sky = mix(sky, raw, calm * smoothstep(.7, .9, -r.n.y));\n"     \
+	"#endif\n"                                                            \
+	"    }\n"                                                             \
 	"  }\n"                                                               \
 	"  float3 diffuse =\n"                                                \
 	"      mix(ground, sky, saturate(0.5 - r.n.y * 0.5)) * gi.a +\n"      \
 	"      bounce;\n"                                                     \
 	"  diffuse += sky * (gi.a * r.leaf * (0.48 + 0.32 * r.n.y));\n"       \
+	"  diffuse *= fill_scale;\n"                                          \
 	"  float3 R = reflect(-r.v, r.n);\n"                                  \
 	"  float3 high = mix(float3(0.008, 0.014, 0.036),\n"                  \
 	"                    float3(0.07, 0.22, 0.62), day * day);\n"         \
@@ -352,6 +365,31 @@
 	"  return (diffuse * r.base * (1.0 - r.metal) + env_light) *\n"       \
 	"             (r.ao * ao) +\n"                                        \
 	"         r.base * (1.0 - r.metal) * lamps;\n"                        \
+	"}\n"
+
+/*
+ * Warm light for shaded walls while the sun is low. The sky glows around
+ * the sun, so walls facing it pick up the horizon color. Use no bounce
+ * probes here. Their grid follows the camera and its edge would show.
+ */
+#define PBR_SUN_WALL_MSL                                                   \
+	"static float3 pbr_sun_wall(Surface r, float3 geom, float3 sun,\n" \
+	"                           float3 amb, float lit, float ao,\n"    \
+	"                           Sky dome) {\n"                         \
+	"  float high = -sun.y;\n"                                         \
+	"  float on = smoothstep(.46, .72, pbr_day(amb));\n"               \
+	"  on *= smoothstep(.02, .10, high);\n"                            \
+	"  on *= 1. - smoothstep(.36, .60, high);\n"                       \
+	"  /* Some awnings have no normals. */\n"                          \
+	"  if (on <= 0. || dot(geom, geom) < 1e-8) return 0.;\n"           \
+	"  on *= max(dot(r.n.xz, normalize(sun.xz)), 0.);\n"               \
+	"  on *= 1. - smoothstep(.55, .85, abs(geom.y));\n"                \
+	"  on *= 1. - .85 * smoothstep(.05, .5, lit);\n"                   \
+	"  float3 Y = float3(.2126, .7152, .0722);\n"                      \
+	"  float3 glow = dome.horizon.rgb;\n"                              \
+	"  glow = clamp(glow / max(dot(glow, Y), .02), .6, 1.6);\n"        \
+	"  on *= 1.2 * dot(pbr_linear(amb), Y) * (1. - r.metal);\n"        \
+	"  return glow * r.base * (on * r.ao * ao);\n"                     \
 	"}\n"
 
 #define PBR_TEXTURES_MSL                                                      \
@@ -460,9 +498,28 @@
 	"    }\n"                                                            \
 	"    float3 lamps = pow(max(pbr_lamp, 0.0), float3(1.6)) * 2.4;\n"   \
 	"    lamps = mix(lamps, lobes.diffuse, lamp_mix);\n"                 \
+	"    /* MODULATE2X lifts doors above their frames in shade. */\n"    \
+	"    float fill = 1.;\n"                                             \
+	"    if (door && M.door_shade && dome.top.w > 0. &&\n"               \
+	"        wi.sun_dir.w > 0.) {\n"                                     \
+	"      float low = 1. - smoothstep(.2, .65, -Ld.y);\n"               \
+	"      fill -= .32 * low * smoothstep(.46, .72, day);\n"             \
+	"    }\n"                                                            \
+	"    float calm = 0.;\n"                                             \
+	"    if ((M.flags & (1u << 29)) && wi.sun_dir.w > 0.)\n"             \
+	"      calm = .75 * (1. - smoothstep(.2, .65, -Ld.y)) *\n"           \
+	"             smoothstep(.46, .72, day);\n"                          \
 	"    float3 indirect =\n"                                            \
 	"        pbr_indirect(r, wi.ambient.rgb, wi.fog_col.rgb, g,\n"       \
-	"                     pbr_ao, lamps, float4(0), false, dome);\n"     \
+	"                     pbr_ao, fill, lamps, float4(0), false,\n"      \
+	"                     dome, calm);\n"                                \
+	"    if (k_sun_wall && (M.flags & (1u << 28)) && !door &&\n"         \
+	"        !r.water && r.leaf == 0. && dome.top.w > 0. &&\n"           \
+	"        wi.sun_dir.w > 0.)\n"                                       \
+	"      indirect += pbr_sun_wall(r, geom, wi.sun_dir.xyz,\n"          \
+	"                               wi.ambient.rgb,\n"                   \
+	"                               shv * dot(r.n, Ld), pbr_ao,\n"       \
+	"                               dome);\n"                            \
 	"    float share = k_spec ? SPc.k.y : 1.;\n"                         \
 	"    indirect += lobes.specular * (share * r.boost * lamp_mix);\n"   \
 	"    for (int k = 0; k < 4 && lamp_mix < 1.; k++) {\n"               \
@@ -476,6 +533,9 @@
 	"      float at = 1.0 / max(l.att.x + l.att.y * dist +\n"            \
 	"                               l.att.z * dist * dist,\n"            \
 	"                           1e-6);\n"                                \
+	"      /* The tiled lamp fade skips this highlight. */\n"            \
+	"      if (M.lamp_fade && l.pos.w > 0.)\n"                           \
+	"        at *= 1. - smoothstep(.6 * l.pos.w, l.pos.w, dist);\n"      \
 	"      float3 light = pbr_linear(l.diffuse.rgb) * (at * 2.5);\n"     \
 	"      float3 diffuse =\n"                                           \
 	"          r.base * (1.0 - r.metal) * max(dot(dir, r.n), 0.0);\n"    \
@@ -485,6 +545,16 @@
 	"    }\n"                                                            \
 	"    float3 vc = i.col.rgb;\n"                                       \
 	"    if (M.flags & 2u) vc = mix(vc, max(vc, 0.28), 0.16);\n"         \
+	"    /* Dark paint scales the light below, not occ. */\n"            \
+	"    bool painted = (M.flags & (1u << 27)) != 0u;\n"                 \
+	"    if (painted) {\n"                                               \
+	"      float3 deep = pbr_linear(min(2.0 * i.col.rgb, 1.0));\n"       \
+	"      /* Shade and moonlight are too dim for the full paint. */\n"  \
+	"      float3 soft = mix(float3(1.0), deep, 0.45);\n"                \
+	"      lit_sun *= mix(soft, deep, smoothstep(.46, .72, day));\n"     \
+	"      indirect *= soft;\n"                                          \
+	"      vc = max(vc, 0.5);\n"                                         \
+	"    }\n"                                                            \
 	"    float occ =\n"                                                  \
 	"        (M.flags & 128u)\n"                                         \
 	"            ? 1.0\n"                                                \
@@ -547,7 +617,8 @@
 	"                           l.att.z * dist * dist,\n"                  \
 	"                       1e-6);\n"                                      \
 	"        balance = 1.65;\n"                                            \
-	"      } else if (k_shadow && dot(dir, H.dir.xyz) > 0.98) {\n"         \
+	"      } else if (k_shadow && l.dir.w > 0.75 &&\n"                     \
+	"                 dot(dir, H.dir.xyz) > 0.98) {\n"                     \
 	"        vis = shv;\n"                                                 \
 	"      }\n"                                                            \
 	"      ambient += l.ambient.rgb * at;\n"                               \
@@ -557,7 +628,7 @@
 	"                        k_spec ? SPc.k.x : 1.0);\n"                   \
 	"    }\n"                                                              \
 	"    lin += pbr_indirect(r, 2.0 * ambient * st.ma.rgb, i.fog_col,\n"   \
-	"                        i.gi, pbr_ao, lamps,\n"                       \
+	"                        i.gi, pbr_ao, 1., lamps,\n"                   \
 	"                        float4(evc.rgb, env_weight), true, Sky{});\n" \
 	"    lin += pbr_linear(2.0 * st.me.rgb) * r.base;\n"                   \
 	"    c = pow(max(lin, 0.0), float3(1.0 / 2.2));\n"                     \

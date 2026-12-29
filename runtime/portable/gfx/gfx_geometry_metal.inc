@@ -157,3 +157,22 @@ static uint32_t geo_replace(GfxWorldItem *it)
 	memcpy(it->extent, m->extent, sizeof(it->extent));
 	return m->count;
 }
+
+/* Match the Windurst decks cut by tools/pbr/geometry_deck.py. */
+static int geo_deck(const GfxWorldItem *it)
+{
+	static const uint64_t decks[] = {
+		0x9427da4ee9911747ull, 0x98444c49775b4188ull,
+		0xf0b5b87e66d2fd22ull, 0x210d8d2706baad49ull,
+		0x5e74927b8e89a68cull, 0xb5f751f05b812933ull,
+	};
+
+	if (!geo_count || g_pbr.zone != 241 || it->prim != GFX_TRIANGLELIST ||
+	    it->tex->pbr_hash != 0xf2def95152e93517ull ||
+	    (it->flags & (GFX_WORLD_ATEST | GFX_WORLD_BLEND)))
+		return 0;
+	for (size_t i = 0; i < sizeof(decks) / sizeof(*decks); i++)
+		if (it->mesh_hash == decks[i])
+			return 1;
+	return 0;
+}

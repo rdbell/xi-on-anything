@@ -107,7 +107,7 @@ static const char GI_KERNELS_MSL[] =
 	 * Flattened zone: triangle t of an item in world space, with albedo and
 	 * normal. The normal faces the way the vertex normals do, with the
 	 * corners reordered to match. Flags: 1 textured, 2 two-sided, 4
-	 * canopy cutout.
+	 * canopy cutout, 8 vertex color holds deck_fade data.
 	 */
 	"kernel void gi_flatten(device const uchar* vb [[buffer(0)]], constant FI& I [[buffer(1)]],\n"
 	"                       device packed_float3* pos [[buffer(2)]], device uint2* attr [[buffer(3)]],\n"
@@ -137,7 +137,7 @@ static const char GI_KERNELS_MSL[] =
 	"  uvc /= 3.0;\n"
 	"  if (I.flags & 1u) tc = (tc + tx.sample(rs, uvc, level(float(I.level)))) * 0.25;\n"
 	"  else tc = float4(0.5);\n"
-	"  vc /= 3.0;\n"
+	"  vc = I.flags & 8u ? float4(128.0 / 255.0) : vc / 3.0;\n"
 	"  if (I.flags & 4u) gi_cutout(p, cut, mask, I.canopy);\n"
 	"  float3 fn = cross(p[1] - p[0], p[2] - p[0]);\n"
 	"  if (dot(fn, n) < 0.0) { float3 x = p[1]; p[1] = p[2]; p[2] = x; fn = -fn; }\n"
@@ -754,6 +754,8 @@ void gfx_gi_zone(const GfxGiZone *z)
 				[e setTexture:t->view atIndex:1];
 				if (gi_canopy(it, m, fi.canopy))
 					fi.flags |= 4u;
+				if (geo_deck(it))
+					fi.flags |= 8u;
 			}
 			[e setBuffer:it->vb->b offset:0 atIndex:0];
 			[e setBytes:&fi length:sizeof fi atIndex:1];

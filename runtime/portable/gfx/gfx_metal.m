@@ -260,6 +260,21 @@ static dispatch_semaphore_t g_frames_sem;
 static Frame g_frames[FRAMES];
 static uint32_t g_frame; /* index into g_frames */
 static uint64_t g_serial = 1; /* the frame being recorded */
+#ifdef XI_STUDIO
+static uint64_t studio_pose_start;
+#endif
+
+/* Each settled pose starts the same noise pattern as a single replay. */
+static float frame_rotation(void)
+{
+	uint64_t frame = g_serial;
+
+#ifdef XI_STUDIO
+	frame -= studio_pose_start;
+#endif
+	return (float)fmod((double)frame * 0.6180339887, 1.0);
+}
+
 static _Atomic uint64_t g_completed; /* the last frame the GPU finished */
 static int g_frame_open; /* the semaphore was taken for g_serial */
 static uint32_t g_cmd_draws; /* draws in the command buffer being recorded */
@@ -998,7 +1013,7 @@ struct canopy_mesh {
 	id<MTLBuffer> vb, ib, roots;
 	struct canopy_bounds *bounds;
 	uint64_t hash;
-	uint32_t first, count, prim;
+	uint32_t first, count, prim, taper;
 };
 
 static void canopy_release(struct canopy_mesh *mesh)
@@ -2816,6 +2831,7 @@ static int water_mode(const GfxDraw *d);
 static int water_capture(int mode);
 static void water_bind(void);
 static void reflection_bind(const GfxDraw *d, int ocean);
+static void pond_before(const GfxDraw *d);
 static void up_promote(GfxTex *t);
 static int up_bilinear(GfxTex *t);
 
@@ -2857,6 +2873,7 @@ static int draw_encode(const GfxDraw *d)
 					break;
 				}
 			}
+		pond_before(d);
 		int mode = g_rt ? water_mode(d) : 0;
 		int water = mode > 0 && water_capture(mode) ? mode : 0;
 
@@ -6878,6 +6895,7 @@ static void water_bind(void)
  * before the interface is drawn.
  */
 #include "gfx_pbr_metal.inc"
+#include "gfx_understory.h"
 #include "gfx_gi_msl.h"
 #include "gfx_ao_msl.h"
 
@@ -6940,7 +6958,8 @@ static void water_bind(void)
 	"                       thread float3& dif, thread float3& amb, depth2d_array<float> SM, depth2d_array<float> ZM,\n"                                                            \
 	"                       constant float4x4* SMM,\n"                                                                                                                              \
 	"                       float3 Ps, bool soft, float3 V = 0.,\n"                                                                                                                 \
-	"                       float a2 = 0., float3 f0 = 0.) {\n"                                                                                                                     \
+	"                       float a2 = 0., float3 f0 = 0.,\n"                                                                                                                       \
+	"                       float pool = 0.) {\n"                                                                                                                                   \
 	"  LampLobes out = {};\n"                                                                                                                                                       \
 	"  int2 t = int2((fp - U.vp.xy) / 64.0);\n"                                                                                                                                     \
 	"  if (any(t < 0) || t.x >= int(U.t.x) || t.y >= int(U.t.y)) return out;\n"                                                                                                     \
@@ -6953,13 +6972,20 @@ static void water_bind(void)
 	"    if (q >= 1.0) continue;\n"                                                                                                                                                 \
 	"    float w = saturate(1.0 - q * q * q * q);\n"                                                                                                                                \
 	"    float at = w * w / max(l.att.x + l.att.y * d + l.att.z * d * d, 1e-3);\n"                                                                                                  \
+	"    float fire = smoothstep(.05, .35, l.col.r - 1.5 * l.col.b);\n"                                                                                                             \
+	"    /* Y points down. Limit overlap on the path below warm lamps. */\n"                                                                                                        \
+	"    if (pool > 0.) {\n"                                                                                                                                                        \
+	"      float broad = smoothstep(6., 10., l.pos.w);\n"                                                                                                                           \
+	"      float below = smoothstep(1., 3., -v.y);\n"                                                                                                                               \
+	"      float tail = smoothstep(.4, .8, q);\n"                                                                                                                                   \
+	"      at *= 1. - .65 * pool * fire * broad * below * tail;\n"                                                                                                                  \
+	"    }\n"                                                                                                                                                                       \
 	"    amb += l.amb.rgb * at;\n"                                                                                                                                                  \
 	"    float sh = l.att.w > 0.5 && U.t.z > 0.5 ? lamp_shadow(SM, ZM, SMM, uint(l.att.w) - 1u, Ps, l.pos.xyz, N, lamp_z(U.k.x, l.att.w), soft ? U.k.y : 0.0, int(U.k.z)) : 1.0;\n" \
 	"    float3 Ld = v / max(d, 1e-4);\n"                                                                                                                                           \
 	"    float nl = max(dot(N, Ld), 0.);\n"                                                                                                                                         \
 	"    dif += l.col.rgb * at * sh * nl;\n"                                                                                                                                        \
 	"    if (a2 > 0.) {\n"                                                                                                                                                          \
-	"      float fire = smoothstep(.05, .35, l.col.r - 1.5 * l.col.b);\n"                                                                                                           \
 	"      out.fire = max(out.fire, fire * w * saturate(7. / l.pos.w));\n"                                                                                                          \
 	"      if (nl <= 0. || sh <= 0.) continue;\n"                                                                                                                                   \
 	"      float3 tint = pow(max(l.col.rgb, 0.), float3(1.8));\n"                                                                                                                   \
@@ -7016,7 +7042,8 @@ static void water_bind(void)
  * apart, the rest one; each is the hardware's 2x2 filter. k_soft 0
  * takes one everywhere. A blocker search can miss a narrow contact shadow
  * between samples. Check the center in the nearest PBR cascade before
- * declaring the surface fully lit. Returns 1 lit, 0 in shadow.
+ * declaring the surface fully lit. Wall contact extends that check to
+ * steep faces in the selected cities. Returns 1 lit, 0 in shadow.
  */
 #define SHADOW_MSL                                                                                                                                                                                         \
 	"struct SH { float4x4 m[4]; float4 cas[4]; float4 cbox[4]; float4 dir; float4 cam; float4 info; float4x4 cm[4];\n"                                                                                 \
@@ -7103,9 +7130,12 @@ static void water_bind(void)
 	"  if (abs(h.x) > 0.995 || abs(h.y) > 0.995) return -1.0;\n"                                                                                                                                       \
 	"  float2 uv = float2(h.x * 0.5 + 0.5, 0.5 - h.y * 0.5);\n"                                                                                                                                        \
 	"  float v;\n"                                                                                                                                                                                     \
+	"  bool wall = false;\n"                                                                                                                                                                           \
 	"  if (k_soft == 2 && soft && S.pk.x > 0.0) {\n" /* soft: all the taps in the nearest cascade, half in the next, a quarter beyond */                                                               \
 	"    int k = c == 0u ? 1 : c == 1u ? 2 : 4;\n"                                                                                                                                                     \
-	"    v = sh_pcss(zm, cs, S.m[c], c, uv, h.z, S.info.w, S.pk.x, max(int(S.pk.y) / k, 1), max(int(S.pk.z) / k, 4), sh_turn(wp), nl, k_pbr && c == 0u);\n"                                            \
+	"    wall = k_wall_contact && abs(n.y) < S.pk.w;\n"                                                                                                                                                \
+	"    bool contact = (k_pbr && c == 0u) || wall;\n"                                                                                                                                                 \
+	"    v = sh_pcss(zm, cs, S.m[c], c, uv, h.z, S.info.w, S.pk.x, max(int(S.pk.y) / k, 1), max(int(S.pk.z) / k, 4), sh_turn(wp), nl, contact);\n"                                                     \
 	"  } else\n"                                                                                                                                                                                       \
 	"    v = k_soft == 0 ? zm.sample_compare(cs, uv, c, h.z)\n" /* shadow_soft_q 0: hard */                                                                                                            \
 	"      : soft && S.ctx.z > 1.01 && c < 2u ? sh_cpcf(zm, cs, uv, c, h.z, S.info.w * S.ctx.z) : sh_pcf(zm, cs, uv, c, h.z, S.info.w);\n" /* the moon's wider */                                      \
@@ -7113,7 +7143,9 @@ static void water_bind(void)
 	"    float2 e = float2(2.0 * S.info.w, -2.0 * S.info.w);\n"                                                                                                                                        \
 	"    float w = 0.25 * (zm.sample_compare(cs, uv + e.xx, c, h.z) + zm.sample_compare(cs, uv + e.xy, c, h.z) +\n"                                                                                    \
 	"                      zm.sample_compare(cs, uv + e.yx, c, h.z) + zm.sample_compare(cs, uv + e.yy, c, h.z));\n"                                                                                    \
-	"    v = mix(v, 1.0, (1.0 - nl / 0.15) * (1.0 - abs(2.0 * w - 1.0)));\n" /* a wall in shade throughout keeps it */                                                                                 \
+	"    float fade = (1.0 - nl / 0.15) * (1.0 - abs(2.0 * w - 1.0));\n"                                                                                                                               \
+	"    /* Patchy neighbors must not light a fully blocked wall. */\n"                                                                                                                                \
+	"    v = mix(v, 1.0, wall ? fade * v : fade);\n"                                                                                                                                                   \
 	"  }\n"                                                                                                                                                                                            \
 	"  if (k_charsh && v > 0.0 && S.info.y > 0.0) v = min(v, sh_char(S, cm, ct, cs, c, wp, n, nl, soft));\n"                                                                                           \
 	"  return v;\n"                                                                                                                                                                                    \
@@ -7144,6 +7176,7 @@ static void water_bind(void)
 	"}\n"
 
 #include "gfx_marsh_msl.h"
+#include "gfx_limbs_msl.h"
 
 #include "gfx_canopy_metal.inc"
 
@@ -7151,6 +7184,10 @@ static const char WORLD_MSL[] =
 	"#include <metal_stdlib>\n"
 	"constant bool k_canopy [[function_constant(12)]];\n"
 	"constant bool k_simple [[function_constant(13)]];\n"
+	"constant bool k_canopy_depth [[function_constant(14)]];\n"
+	"constant bool k_wall_contact [[function_constant(15)]];\n"
+	"constant bool k_crowns [[function_constant(18)]];\n"
+	"constant bool k_limbs [[function_constant(16)]];\n"
 	"using namespace metal;\n"
 	"constant bool k_pbr [[function_constant(11)]];\n"
 	"constant bool k_pixel [[function_constant(0)]];\n"
@@ -7159,13 +7196,16 @@ static const char WORLD_MSL[] =
 	"constant bool k_gi [[function_constant(3)]];\n"
 	"constant bool k_ao [[function_constant(4)]];\n"
 	"constant bool k_spec [[function_constant(5)]];\n"
+	"constant bool k_lamp_pool [[function_constant(20)]];\n"
+	"constant bool k_sun_wall [[function_constant(22)]];\n"
+	"constant bool k_understory [[function_constant(19)]];\n"
 	"constant bool k_lamps [[function_constant(6)]];\n"
 	"constant int k_soft [[function_constant(7)]];\n" /* sh_variant */
 	"constant int k_probe [[function_constant(8)]];\n"
 	"constant bool k_charsh [[function_constant(9)]];\n"
 	"constant bool k_band [[function_constant(10)]];\n" SHADOW_MSL SPEC_MSL
 		LAMP_MSL GI_MSL AO_MSL PBR_TYPES_MSL PBR_WATER_GLSL PBR_END_MSL
-			PBR_MSL PBR_LEAF_MSL MARSH_NOISE_MSL
+			PBR_MSL PBR_SUN_WALL_MSL PBR_LEAF_MSL MARSH_NOISE_MSL
 	"static float bank_noise(float3 p, float3 w) {\n"
 	"  float3 q = .81*p+.586*p.yzx;\n"
 	"  float3 r = .81*p.yzx-.586*p;\n"
@@ -7265,7 +7305,7 @@ static const char WORLD_MSL[] =
 	"  float3 slope = grad*sign(det)*.012/max(1.e-9,abs(det));\n"
 	"  N = normalize(N-slope*rsqrt(1.+dot(slope,slope)*1.6));\n"
 	"  return fade*clamp(detail+.17,-.64,.79);\n"
-	"}\n"
+	"}\n" LIMB_MSL
 	"struct WF { float4x4 vp; float4 params; };\n" /* params: alpha reference 0..255, the pixel-centre fixup */
 	"struct WL { float4 pos, diffuse, ambient, att; };\n"
 	"struct WI { float4x4 world, world_inv; float4 sun_dir, sun_col, sun2_dir, sun2_col, ambient, fog, fog_col; int4 light; };\n"
@@ -7291,13 +7331,14 @@ static const char WORLD_MSL[] =
 	"                  thread float3& amb, thread float3& lmp) {\n"
 	"  float3 pl = float3(0.0);\n"
 	"  float3 a = I.ambient.rgb * g.a + g.rgb, d = float3(0.0), s = float3(0.0);\n"
+	"  bool fixed = k_understory && I.sun_dir.w > 1.5;\n"
 	"  if (I.sun_dir.w > 0.0) {\n"
 	"    float3 t = I.sun_col.rgb * max(dot(N, I.sun_dir.xyz), 0.0);\n"
-	"    if (dot(I.sun_dir.xyz, sd) > 0.98) s += t; else d += t;\n"
+	"    if (fixed || dot(I.sun_dir.xyz, sd) > 0.98) s += t; else d += t;\n"
 	"  }\n"
 	"  if (I.sun2_dir.w > 0.0) {\n"
 	"    float3 t = I.sun2_col.rgb * max(dot(N, I.sun2_dir.xyz), 0.0);\n"
-	"    if (dot(I.sun2_dir.xyz, sd) > 0.98) s += t; else d += t;\n"
+	"    if (!fixed && dot(I.sun2_dir.xyz, sd) > 0.98) s += t; else d += t;\n"
 	"  }\n"
 	"  for (int k = 0; k < 4 && !k_lamps; ++k) {\n" /* (the lamps, every one, per pixel instead: world_fs) */
 	"    int li = I.light[k];\n"
@@ -7315,9 +7356,30 @@ static const char WORLD_MSL[] =
 	"  amb = vc * a;\n"
 	"  return vc * a + vc * d;\n"
 	"}\n"
+	/*
+	 * The characters' shadow on the understory's overhead light. Their map
+	 * is drawn from the real sun, so it fades as the sun leaves the zenith.
+	 */
+	"static float actor_shadow(constant SH& S, depth2d_array<float> cm,\n"
+	"                          depth2d_array<float> ct, sampler cs,\n"
+	"                          float3 up, float3 p, float3 n) {\n"
+	"  float high = smoothstep(.75, .95, dot(up, S.dir.xyz));\n"
+	"  if (!k_charsh || S.info.y <= 0. || high <= 0.) return 1.;\n"
+	"  float d = distance(p, S.cam.xyz);\n"
+	"  for (uint c = 0; c < uint(S.info.x); ++c) {\n"
+	"    if (S.cas[c].w == 0. || d > S.cas[c].x) continue;\n"
+	"    float nl = saturate(dot(n, S.sdirc[c].xyz));\n"
+	"    float v = sh_char(S, cm, ct, cs, c, p, n, nl, true);\n"
+	"    return mix(1., v, S.info.z * high);\n"
+	"  }\n"
+	"  return 1.;\n"
+	"}\n"
+	"static float canopy_fade(float3 p, constant WD& D) {\n"
+	"  return 1.-smoothstep(10.,18.,distance(p,D.eye.xyz));\n"
+	"}\n"
 	"static float3 canopy_bend(float3 p, float4 offset, float4x4 W,\n"
 	"                          constant WD& D, bool casting) {\n"
-	"  float fade = 1.-smoothstep(10.,18.,distance(p,D.eye.xyz));\n"
+	"  float fade = canopy_fade(p,D);\n"
 	"  float phase = dot(W[3].xyz,float3(.7,.08,.33));\n"
 	"  float gust = casting ? 0. : sin(phase-D.eye.w*1.4);\n"
 	"  float3 wind = float3(.115,.014,.06)*gust*offset.w;\n"
@@ -7398,6 +7460,38 @@ static const char WORLD_MSL[] =
 	"  float grey = dot(rgb,float3(.24,.61,.15));\n"
 	"  return mix(rgb,float3(grey),.14)*tone;\n"
 	"}\n"
+	/*
+	 * Shade a crown as a dome around its trunk. Each card is one branch,
+	 * rooted at (0,1) in q. Dark roots set off the tips in front of them.
+	 * Crowns overlap many times, so the corners carry the light and tip.
+	 */
+	"static float2 crown_light(float3 p, float2 uv, float3 L, float2 at) {\n"
+	"  float2 q = uv*2.;\n"
+	"  float3 out = (p+float3(0.,14.,0.))/float3(16.,12.,16.);\n"
+	"  float reach = length(out);\n"
+	"  float tip = smoothstep(.25,1.1,length(float2(q.x,1.-q.y)));\n"
+	"  float dome = smoothstep(.35,1.05,reach);\n"
+	"  float side = dot(out,L)/max(reach,.35);\n"
+	"  float tree = fract(dot(at,float2(.137,.071)))-.5;\n"
+	"  return float2(.42+.48*tip+.54*dome+.15*side+.26*tree,tip);\n"
+	"}\n"
+	/*
+	 * Far gaps are thinner than a pixel and flicker. Raise them back to
+	 * the painted deck. geometry_deck.py packs what that needs into the
+	 * color of each gap vertex. Alpha is the depth, in quarter millimetres
+	 * from 128. Below 128, the gap ends in a wall and closes sooner. RGB
+	 * is the normal of the flat deck.
+	 */
+	"static void deck_fade(thread VI& v, float4x4 W, float3 eye) {\n"
+	"  float4 flat_deck = round(v.col*255.) - 128.;\n"
+	"  if (flat_deck.a == 0.) return;\n"
+	"  v.col = 128./255.;\n"
+	"  float d = distance((W*float4(v.pos,1.)).xyz,eye);\n"
+	"  float fade = flat_deck.a < 0. ? smoothstep(5.,8.,d)\n"
+	"                                : smoothstep(7.,9.,d);\n"
+	"  v.pos.y -= fade*abs(flat_deck.a)*.00025;\n"
+	"  v.nrm = mix(v.nrm,flat_deck.rgb/127.,fade);\n"
+	"}\n"
 	"vertex VO world_vs(VI v [[stage_in]], uint id [[vertex_id]],\n"
 	"                   uint root [[instance_id]],\n"
 	"                   const device float4* bends [[buffer(5), function_constant(k_atest)]],\n"
@@ -7410,10 +7504,17 @@ static const char WORLD_MSL[] =
 	"                   texture2d<float> gid [[texture(5), function_constant(k_gi)]],\n"
 	"                   constant AU& A [[buffer(10), function_constant(k_ao)]]) {\n"
 	"  constant WI& in = I[D.inst];\n"
+	"  if (!k_atest && D.moss == 2u) deck_fade(v,in.world,D.eye.xyz);\n"
 	"  float4 wp = in.world * float4(v.pos, 1.0);\n"
 	"  float3 n = (float4(v.nrm, 0.0) * in.world_inv).xyz;\n"
 	"  if (D.flags & 32u) n = normalize(n);\n"
 	"  VO o;\n"
+	/* Fade the rib with the fold before the original strip takes over. */
+	"  if (k_pixel && k_atest && (D.style & (1u << 31))) {\n"
+	"    float rib = saturate(1.-abs(128.*v.uv.x-59.)/5.);\n"
+	"    float3 shade = round(v.col.rgb*255.*(1.-.16*rib))/255.;\n"
+	"    v.col.rgb = mix(v.col.rgb,shade,canopy_fade(wp.xyz,D));\n"
+	"  }\n"
 	"  if (k_atest && D.style)\n"
 	"    wp.xyz = canopy_bend(wp.xyz,bends[k_canopy ? root : id],in.world,D,false);\n"
 	"  o.blade = -1.;\n"
@@ -7422,6 +7523,12 @@ static const char WORLD_MSL[] =
 	"    o.blade = canopy_vertex(id,pos,n,tint,v.nrm,D,false);\n"
 	"    wp.xyz = pos;\n"
 	"    v.col.rgb = tint;\n"
+	"  }\n"
+	"  if (k_crowns) {\n"
+	"    float3 at = in.world[3].xyz;\n"
+	/* The strength reaches zero while the sun and moon trade places. */
+	"    float3 L = k_shadow ? S.dir.xyz*S.info.z : float3(0.);\n"
+	"    o.blade = crown_light(wp.xyz-at,v.uv,L,at.xz);\n"
 	"  }\n"
 	/* Join rotated terrain tiles on the world grid, as in WORLD_GLSL. */
 	"  float3 grid = round(wp.xyz);\n"
@@ -7493,6 +7600,7 @@ static const char WORLD_MSL[] =
 	"    }\n"
 	"  }\n"
 	"  float3 geom = N;\n"
+	"  bool cutout = k_pbr && (M.flags & (1u << 24));\n"
 	"  bool use_pbr = k_pbr && k_pixel && (M.flags & 1u);\n"
 	"  float bark = 0.;\n"
 	"  bool thin = false;\n"
@@ -7509,6 +7617,15 @@ static const char WORLD_MSL[] =
 	"      if (thin) use_pbr = false;\n"
 	"    }\n"
 	"  }\n"
+	"  bool spray = false, limb = false;\n"
+	"  float lumps = 0.;\n"
+	"  if (k_limbs && M.limbs) {\n"
+	"    float2 f = fract(i.uv);\n"
+	"    spray = f.x >= .75 && f.y < .25;\n"
+	"    limb = f.x >= .75 && f.y >= .25 && f.y < .5;\n"
+	"    if (limb && grain.get_width() > 1)\n"
+	"      lumps = limb_relief(grain,M.camera.xyz,i.wpos,N);\n"
+	"  }\n"
 	"  if (k_simple) use_pbr = false;\n"
 	"  float pbr_ao = 1.0;\n"
 	"  float3 pbr_lamp = 0.0;\n"
@@ -7522,8 +7639,13 @@ static const char WORLD_MSL[] =
 	"    if (door) r.base = saturate(2.0 * r.base);\n"
 	"    if ((M.flags & 512u) && !r.water) use_pbr = false;\n"
 	"    else N = r.n;\n"
+	"    if (cutout) {\n"
+	"      N = mix(r.n, geom, smoothstep(9., 17., i.z));\n"
+	"      use_pbr = false;\n"
+	"    }\n"
 	"  }\n"
 	"  float4 tx = t.sample(s, i.uv);\n"
+	"  if (cutout && (M.flags & 16u)) tx.a = orig.sample(s, i.uv).a;\n"
 	"  if (use_pbr) tx.a = r.alpha;\n"
 	"  if (k_atest && (thin || (use_pbr && (M.flags & 8192u) &&\n"
 	"      (M.flags & 24u) == 24u)))\n"
@@ -7542,7 +7664,8 @@ static const char WORLD_MSL[] =
 	"      lamp_mix = 1. - smoothstep(.46, .72, pbr_day(I[i.inst].ambient.rgb));\n"
 	"    lobes = lamp_light(LUc, LS, TL, i.pos.xy, i.wpos, normalize(N),\n"
 	"                       ld, la, lsm, zlsm, lsmm, i.wpos, true,\n"
-	"                       r.v, lamp_mix > 0. ? r.a2 : 0., r.f0);\n"
+	"                       r.v, lamp_mix > 0. ? r.a2 : 0., r.f0,\n"
+	"                       k_lamp_pool ? lamp_mix : 0.);\n"
 	"    lamp_mix *= lobes.fire;\n"
 	"    if (lamp_mix > 0.)\n"
 	"      lobes.diffuse += pow(max(la, 0.), float3(1.6)) * 2.4;\n"
@@ -7557,8 +7680,24 @@ static const char WORLD_MSL[] =
 	"    pbr_ao = ao;\n"
 	"    c -= amb * (1.0 - ao);\n"
 	"  }\n"
+	"  if (cutout && (M.flags & 2048u) && i.z < 10.) {\n"
+	"    float fade = 1. - smoothstep(5., 10., i.z);\n"
+	"    float shade = 1. - orm.sample(s, i.uv).r;\n"
+	"    c -= amb * (pbr_ao * shade * fade);\n"
+	"  }\n"
 	"  if (k_gi && G.k.z > 0.5)\n" /* scene_gi_debug: 1 the bounce light on the vertex colour, 2 the ambient's factor, 3 the bounce x 8 */
 	"    return float4(saturate(G.k.z > 2.5 ? 8.0 * g.rgb : G.k.z > 1.5 ? float3(g.a) : 2.0 * i.col.rgb * g.rgb), 1.0);\n"
+	"  float actor = 1.;\n"
+	"  bool fixed = k_understory && I[i.inst].sun_dir.w > 1.5;\n"
+	"  if (fixed && k_shadow && any(sun > 0.)) {\n"
+	"    float3 Y = float3(.2126, .7152, .0722);\n"
+	"    actor = actor_shadow(S, cm, ct, cs, I[i.inst].sun_dir.xyz,\n"
+	"                         i.wpos, normalize(geom));\n"
+	"    actor = mix(actor, 1., saturate(S.ctx.w * dot(lmp, Y) /\n"
+	"                                    max(dot(sun, Y), 1e-4)));\n"
+	"    c += sun * actor;\n"
+	"    sun = 0.;\n"
+	"  }\n"
 	"  if (k_shadow && S.cam.w > 1.5) {\n" /* scene_shadow_debug: the shadow, tinted by its cascade; black facing away */
 	"    float d = length(i.wpos - S.cam.xyz);\n"
 	"    uint k = 0;\n"
@@ -7568,15 +7707,18 @@ static const char WORLD_MSL[] =
 	"    return float4(nl > 0.0 ? tint * (0.2 + 0.8 * shadow(S, zm, cm, ct, cs, i.wpos, normalize(i.nrm), true)) : float3(0.05), 1.0);\n"
 	"  }\n"
 	"  if (k_shadow) {\n"
-	"    bool leaf = thin || (use_pbr && (M.flags & 8192u));\n"
+	"    bool leaf = thin || spray || (use_pbr && (M.flags & 8192u));\n"
 	"    if (any(sun > 0.0) || leaf) {\n"
 	"      float3 bias = normalize(geom);\n"
 	"      if (leaf && dot(bias, S.dir.xyz) < 0.0) bias = -bias;\n"
 	"      shv = shadow(S, zm, cm, ct, cs, i.wpos, bias, true);\n"
 	"      float3 Y = float3(0.2126, 0.7152, 0.0722);\n" /* where the lamps outshine the sun or moon, its shadow fades out */
-	"      shv = mix(shv, 1.0, saturate(S.ctx.w * dot(lmp, Y) / max(dot(sun, Y), 1e-4)));\n"
+	/* A leaf under the fixed light has no sun here for a lamp to outshine. */
+	"      if (!fixed)\n"
+	"        shv = mix(shv, 1.0, saturate(S.ctx.w * dot(lmp, Y) / max(dot(sun, Y), 1e-4)));\n"
 	"      sun *= shv;\n"
 	"    }\n"
+	"    shv = min(shv, actor);\n"
 	"    c = saturate(c + sun);\n"
 	"  } else if (k_pixel || k_ao) c = saturate(c + sun);\n"
 	"  if (thin) {\n"
@@ -7595,8 +7737,7 @@ static const char WORLD_MSL[] =
 	"    if (wi.sun_dir.w > 0. || wi.sun2_dir.w > 0.)\n"
 	"      c += i.col.rgb*light*mix(.35,1.,leaves)*translucence;\n"
 	"    c += amb*leaves*float3(.20,.23,.15);\n"
-	"  }\n"
-	"  float3 rgb = 2.0 * tx.rgb * c;\n"
+	"  }\n" LIMB_LIGHT_MSL "  float3 rgb = 2.0 * tx.rgb * c;\n"
 	"  if (F.params.w == 0.0) {\n"
 	"    float3 hi = max(rgb - 0.75, 0.0);\n"
 	"    rgb = min(rgb, 0.75) + hi / (1.0 + 4.0 * hi);\n"
@@ -7659,6 +7800,42 @@ static const char WORLD_MSL[] =
 	"    coat += fine*(.68*(curl-.5)+.72*(grain-.5));\n"
 	"    float3 tint = float3(.07,.09,.04)+coat*.89;\n"
 	"    o.rgb *= 1.+fade*tint;\n"
+	"  }\n"
+	"  if (k_canopy_depth && k_atest && (thin || use_pbr) &&\n"
+	"      (M.flags & (131072u|262144u)) &&\n"
+	"      all(i.uv >= M.canopy.xy) && all(i.uv < M.canopy.zw)) {\n"
+	"    float2 uv = (i.uv-M.canopy.xy)/(M.canopy.zw-M.canopy.xy);\n"
+	"    float reach = length(i.wpos.xz-I[i.inst].world[3].xz);\n"
+	"    float fade = 1.-smoothstep(12.,32.,distance(M.camera.xyz,i.wpos));\n"
+	"    float light;\n"
+	"    if (M.flags & 262144u) {\n"
+	/* Fronds share a sheet in pairs. Each cups around its own rib. */
+	"      float rib = abs(2.*fract(uv.x*2.)-1.);\n"
+	"      float cup = smoothstep(.02,.72,rib);\n"
+	"      float base = smoothstep(.12,.93,uv.y);\n"
+	"      float inner = 1.-smoothstep(.5,1.65,reach);\n"
+	"      float tilt = smoothstep(.18,.85,abs(i.nrm.y));\n"
+	"      light = .02+.23*cup+.2*tilt-.41*base-.18*inner;\n"
+	"    } else {\n"
+	"      float2 p = i.uv*float2(orig.get_width(),orig.get_height());\n"
+	"      float fold = mud(p*float2(.14,.031));\n"
+	"      float outer = smoothstep(1.,7.,reach);\n"
+	"      float tuft = smoothstep(.105,.32,tx.g);\n"
+	"      light = .46*(outer-.6)+.48*(fold-.5)+.28*(tuft-.55);\n"
+	/* Mixed sheets have two rows of moss. Whole trees include the trunk. */
+	"      if (M.flags & 524288u)\n"
+	"        light += .32*(smoothstep(0.,.75,fract(uv.y*2.))-.5);\n"
+	"      else\n"
+	"        fade *= smoothstep(.6,1.6,reach);\n"
+	"    }\n"
+	"    o.rgb *= 1.+fade*clamp(light,-.42,.33);\n"
+	"  }\n"
+	"  if (k_crowns) {\n"
+	"    float3 tone = mix(float3(.94,.98,1.06),float3(1.05,1.02,.92),\n"
+	"                      i.blade.y);\n"
+	"    float3 gain = i.blade.x*tone-1.;\n"
+	"    float lum = dot(o.rgb,float3(.25,.65,.1));\n"
+	"    o.rgb *= 1.+gain*(1.-.85*smoothstep(.1,.5,lum)*step(0.,gain));\n"
 	"  }\n"
 	"  if (!use_pbr && !thin && k_spec && k_shadow) {\n" /* the sun's (or moon's) highlight, where it reaches, and the lamps' */
 	"    constant WI& in = I[i.inst];\n"
@@ -7799,8 +7976,8 @@ typedef struct ShU {
 	 */
 	float ctx[4];
 	/*
-	 * Soft shadows: the light's tan(angular radius) (0: off), the blocker
-	 * search's taps, the filter's taps.
+	 * Soft shadow settings hold the light's angular tangent, tap counts
+	 * for search and filtering, and the limit on abs(normal.y) for walls.
 	 */
 	float pk[4];
 	/* toward the light the maps are drawn from (dir: the light itself) */
@@ -8036,6 +8213,10 @@ static ScenePipe *scene_pipe_find(ScenePipe *v, uint32_t n, uint64_t key)
 #define WK_CANOPY (1ull << 63)
 /* Only a full shader can stand in for both material paths. */
 #define WK_SIMPLE (1ull << 62)
+/* Crown shading stays with its own meshes, even while pipelines build. */
+#define WK_CROWNS (1ull << 58)
+/* Other zones keep the plain shader, so their frames stay exact. */
+#define WK_UNDERSTORY (1ull << 57)
 
 /*
  * Both keys have five effect bits after the fixed draw state. A fallback
@@ -8045,7 +8226,9 @@ static id<MTLRenderPipelineState> scene_pipe_near(ScenePipe *v, uint32_t n,
 						  uint64_t key, int fixed)
 {
 	uint64_t same = ((1ull << fixed) - 1) | WK_CANOPY;
-	uint64_t unbound = ((31ull << fixed) | WK_SIMPLE) & ~key;
+	uint64_t unbound =
+		((31ull << fixed) | WK_SIMPLE | WK_CROWNS | WK_UNDERSTORY) &
+		~key;
 	void *best = NULL;
 	int score = -1;
 
@@ -8156,12 +8339,27 @@ static void scene_pipes_prewarm(void)
 		n);
 }
 
+/* The town shade is a define, so the default shader does not change. */
+static id<MTLLibrary> world_library(void)
+{
+	const char *town = getenv("FFXI_PBR_TOWN_SHADE");
+
+	if (!town || !atoi(town))
+		return compile(WORLD_MSL);
+	@autoreleasepool {
+		NSString *source = [NSString
+			stringWithFormat:@"#define TOWN_SHADE\n%s", WORLD_MSL];
+
+		return compile(source.UTF8String);
+	}
+}
+
 static int world_init(void)
 {
 	if (g_world.tried)
 		return g_world.lib != nil;
 	g_world.tried = 1;
-	g_world.lib = compile(WORLD_MSL);
+	g_world.lib = world_library();
 	if (!g_world.lib)
 		return 0;
 	MTLVertexDescriptor *vd = [[MTLVertexDescriptor alloc] init];
@@ -8522,6 +8720,19 @@ static void sh_constants(MTLFunctionConstantValues *fc, int32_t sv, int at)
 #define WK_COLOR(k) ((MTLPixelFormat)(((k) >> 3) & 0x3ff))
 #define WK_DEPTH(k) ((MTLPixelFormat)(((k) >> 13) & 0x3ff))
 
+/* A steady overhead light under Yuhtunga's canopy. Off by default. */
+static bool understory_on(void)
+{
+	static int on = -1;
+
+	if (on < 0) {
+		const char *env = getenv("FFXI_CANOPY_LIGHT");
+
+		on = env && atoi(env);
+	}
+	return on && gfx_pbr_pack_get_zone() == UNDERSTORY_ZONE;
+}
+
 /* Start building the world pipeline for key (world_pipeline's layout). */
 static void world_start(ScenePipe *e)
 {
@@ -8541,14 +8752,44 @@ static void world_start(ScenePipe *e)
 		[fc setConstantValue:&bo type:MTLDataTypeBool atIndex:4];
 		[fc setConstantValue:&bsp type:MTLDataTypeBool atIndex:5];
 		[fc setConstantValue:&bl type:MTLDataTypeBool atIndex:6];
+		const char *pool = getenv("FFXI_PBR_LAMP_POOL");
+		bool lamp_pool = pool && atoi(pool);
+
+		[fc setConstantValue:&lamp_pool
+				type:MTLDataTypeBool
+			     atIndex:20];
+		bool understory = (k & WK_UNDERSTORY) != 0;
+
+		[fc setConstantValue:&understory
+				type:MTLDataTypeBool
+			     atIndex:19];
 		bool pbr = g_pbr.on;
 
 		[fc setConstantValue:&pbr type:MTLDataTypeBool atIndex:11];
+		const char *sun = getenv("FFXI_PBR_SUN_WALL");
+		bool sun_wall = pbr && !ba && sun && atoi(sun);
+
+		[fc setConstantValue:&sun_wall type:MTLDataTypeBool atIndex:22];
 		bool canopy = (k & WK_CANOPY) != 0;
 		bool simple = (k & WK_SIMPLE) != 0;
+		const char *depth_env = getenv("FFXI_PBR_CANOPY_DEPTH");
+		bool canopy_depth = depth_env && atoi(depth_env);
+		const char *wall = getenv("FFXI_SHADOW_WALL_CONTACT");
+		bool contact = pbr && !ba && wall && atoi(wall);
 
 		[fc setConstantValue:&canopy type:MTLDataTypeBool atIndex:12];
 		[fc setConstantValue:&simple type:MTLDataTypeBool atIndex:13];
+		[fc setConstantValue:&canopy_depth
+				type:MTLDataTypeBool
+			     atIndex:14];
+		[fc setConstantValue:&contact type:MTLDataTypeBool atIndex:15];
+		bool crowns = (k & WK_CROWNS) != 0;
+
+		[fc setConstantValue:&crowns type:MTLDataTypeBool atIndex:18];
+		const char *limb = getenv("FFXI_PBR_JUGNER_LIMBS");
+		bool limbs = pbr && bp && ba && limb && atoi(limb);
+
+		[fc setConstantValue:&limbs type:MTLDataTypeBool atIndex:16];
 		sh_constants(fc, (int32_t)(k >> 29), 7);
 		NSError *err = nil;
 		id<MTLFunction> vf = [g_world.lib
@@ -8618,6 +8859,8 @@ world_pipeline(int pixel, int atest, int blend, int shadow, int gi, int ao,
 		       (uint64_t)ao << 26 | (uint64_t)spec << 27 |
 		       (uint64_t)lamps << 28 | (uint64_t)sv << 29;
 
+	if (understory_on())
+		key |= WK_UNDERSTORY;
 	return world_pipe(key | variant, variant != WK_CANOPY);
 }
 
@@ -9076,9 +9319,17 @@ static int world_draw(const GfxWorldFrame *f, int door)
 		id<MTLBuffer> fb, ib, lb;
 		NSUInteger fo, io, lo;
 		memcpy(ring(sizeof fu, 256, &fb, &fo), &fu, sizeof fu);
-		memcpy(ring((size_t)f->ninst * sizeof(GfxWorldInst), 256, &ib,
-			    &io),
-		       f->inst, (size_t)f->ninst * sizeof(GfxWorldInst));
+		GfxWorldInst *inst =
+			ring((size_t)f->ninst * sizeof(*inst), 256, &ib, &io);
+
+		memcpy(inst, f->inst, (size_t)f->ninst * sizeof(*inst));
+		if (understory_on()) {
+			uint32_t zone = gfx_pbr_pack_get_zone();
+
+			for (uint32_t i = 0; i < f->ninst; i++)
+				if (understory_light(zone, f->inst + i))
+					inst[i].sun_dir[3] = UNDERSTORY_LIGHT;
+		}
 		GfxWorldLight none;
 		memset(&none, 0, sizeof none);
 		const GfxWorldLight *lights = f->nlight ? f->light : &none;
@@ -9176,6 +9427,9 @@ static int world_draw(const GfxWorldFrame *f, int door)
 
 			if (g_pbr.on)
 				m = pbr_bind(it->tex, it->mesh_hash, !blend, 0,
+					     !blend && !door &&
+						     !(it->flags &
+						       GFX_WORLD_ATEST),
 					     &sk, &simple);
 			else
 				[g_enc setFragmentTexture:it->tex->view
@@ -9183,7 +9437,10 @@ static int world_draw(const GfxWorldFrame *f, int door)
 			id<MTLRenderPipelineState> p = world_pipeline(
 				pixel, (it->flags & GFX_WORLD_ATEST) != 0,
 				blend, shadow, gi, ao, spec, lamps, cf, df, sf,
-				pixel && simple ? WK_SIMPLE : 0);
+				(pixel && simple ? WK_SIMPLE : 0) |
+					(pixel && m && crown_enabled(it) ?
+						 WK_CROWNS :
+						 0));
 			if (!p)
 				continue;
 			if (p != cur)
@@ -9199,8 +9456,14 @@ static int world_draw(const GfxWorldFrame *f, int door)
 				mesh = canopy_prepare(it,
 						      f->inst[it->inst].world,
 						      m, g_pbr.iv + 12);
-			if (mesh && mesh->vb)
+			if (mesh && mesh->vb) {
 				canopy_state(&dc, m, g_pbr.iv + 12);
+				dc.style |= mesh->taper << 31;
+			}
+			if (!door && g_pbr.have_view && geo_deck(it)) {
+				dc.moss = WORLD_DECK;
+				memcpy(dc.eye, g_pbr.iv + 12, 12);
+			}
 			[g_enc setVertexBytes:&dc length:sizeof dc atIndex:4];
 			[g_enc setFragmentBytes:&dc length:sizeof dc atIndex:4];
 			if (mesh && mesh->vb) {
@@ -9324,6 +9587,7 @@ static const char CHARS_MSL[] =
 	"#include <metal_stdlib>\n"
 	"using namespace metal;\n"
 	"constant bool k_pbr [[function_constant(9)]];\n"
+	"constant bool k_wall_contact = false;\n"
 	"constant bool k_shadow [[function_constant(0)]];\n"
 	"constant bool k_gi [[function_constant(1)]];\n"
 	"constant bool k_ao [[function_constant(2)]];\n"
@@ -9405,7 +9669,8 @@ static const char CHARS_MSL[] =
 	"    }\n"
 	"    amb += l.ambient.rgb * at;\n"
 	"    float3 t = l.diffuse.rgb * at * max(dot(wn, L), 0.0);\n"
-	"    if (k_shadow && l.dir.w < 1.5 && dot(L, H.dir.xyz) > 0.98) sun += t; else dif += t;\n" /* the sun or moon */
+	"    bool sky = l.dir.w > 0.75 && l.dir.w < 1.5;\n" /* not an area's fixed light */
+	"    if (k_shadow && sky && dot(L, H.dir.xyz) > 0.98) sun += t; else dif += t;\n" /* the sun or moon */
 	"  }\n"
 	"  float3 rest = s.ma.rgb * amb + s.md.rgb * dif + s.me.rgb;\n"
 	"  o.col = float4(k_shadow || k_ao ? rest : saturate(rest), s.md.a);\n"
@@ -9659,6 +9924,29 @@ int gfx_chars_draw(const GfxCharFrame *f)
 	return drew;
 }
 
+/*
+ * Copy the characters' states for the GPU. Yuhtunga's canopy has a fixed
+ * overhead light, which the shader would take for the sun near noon. Give it
+ * its own kind (dir.w = 0.5) in the copy. Off by default.
+ */
+static void chars_states(GfxCharState *to, const GfxCharState *from, uint32_t n)
+{
+	static int on = -1;
+
+	if (on < 0) {
+		const char *env = getenv("FFXI_CANOPY_LIGHT");
+
+		on = env && atoi(env);
+	}
+	memcpy(to, from, (size_t)n * sizeof(*to));
+	if (!on || gfx_pbr_pack_get_zone() != 123)
+		return;
+	for (uint32_t i = 0; i < n; i++)
+		for (int k = 0; from[i].fog[3] > 0 && k < 4; k++)
+			if (from[i].light[k].dir[3] == 1)
+				to[i].light[k].dir[3] = 0.5f;
+}
+
 static int chars_draw(const GfxCharFrame *f)
 {
 	if (!g_dev || !f->nitem || !f->nbones || !chars_init())
@@ -9702,9 +9990,9 @@ static int chars_draw(const GfxCharFrame *f)
 		NSUInteger po, so;
 		memcpy(ring((size_t)f->nbones * 64, 256, &pb, &po), f->palette,
 		       (size_t)f->nbones * 64);
-		memcpy(ring((size_t)f->nstate * sizeof(GfxCharState), 256, &sb,
-			    &so),
-		       f->state, (size_t)f->nstate * sizeof(GfxCharState));
+		chars_states(ring((size_t)f->nstate * sizeof(GfxCharState), 256,
+				  &sb, &so),
+			     f->state, f->nstate);
 		[g_enc setRenderPipelineState:p];
 		[g_enc setDepthStencilState:g_chars.ds];
 		[g_enc setCullMode:MTLCullModeNone];
@@ -9744,7 +10032,7 @@ static int chars_draw(const GfxCharFrame *f)
 			GfxSampler sk = it->samp;
 
 			if (g_pbr.on) {
-				pbr_bind(it->tex, 0, 1, 1, &sk, NULL);
+				pbr_bind(it->tex, 0, 1, 1, 0, &sk, NULL);
 				pbr_env(f, it);
 				[g_enc setFragmentBytes:dc
 						 length:sizeof dc
@@ -10613,10 +10901,13 @@ static void shadow_begin(const GfxShadowFrame *f)
 		u->ctx[3] = fmaxf(g_fxs.shadow_fill, 0.0f);
 		int hq = g_fxs.shadow_soft_q >= 1.5f,
 		    hard = g_fxs.shadow_soft_q < 0.5f;
-		/* the light's size, gathers, compares (the filter: sh_variant) */
+		/* Cliffs and trunks can be as steep as city walls. */
+		uint32_t zone = g_pbr.zone;
+		bool city = zone == 230 || zone == 235 || zone == 241;
+
 		u->pk[0] = hard ? 0.0f : f->soft_tan,
 		u->pk[1] = hq ? 4.0f : 2.0f, u->pk[2] = hq ? 16.0f : 8.0f,
-		u->pk[3] = 0.0f;
+		u->pk[3] = city ? 0.5f : 0.0f;
 		u->info[0] = (float)nc, u->info[2] = f->strength,
 		u->info[3] = 1.0f / (float)f->size;
 		g_shd.on = 1;
@@ -10852,6 +11143,7 @@ static const char POST_MSL[] =
 	"  float4 vp;    // the scene's viewport in its target\n"
 	"  float4 lt;    // the lamps' tiles: origin x, y, tiles across, down (0: no lamps)\n"
 	"  float4 dbg;   // x: fog_debug; y: how far above the game's light its lantern hangs (the halo's centre)\n"
+	"  float4 haze;\n"
 	"};\n"
 	"struct FL { float4 pos, col, att, amb; };\n"
 	/* The integral of exponential height fog, with Y down. */
@@ -10870,6 +11162,12 @@ static const char POST_MSL[] =
 	"  float ray = 0.75 * (1.0 + mu * mu);\n"
 	"  float3 mid = mix(air.rgb, sky, 0.3) * ray;\n"
 	"  return mix(mid, air.rgb, smoothstep(0.5, 2.0, d * air.w));\n"
+	"}\n"
+	/* Keep the extra light below the canopy and out of opaque fog. */
+	"static float3 forest_haze(float4 haze, float y, float d, float T) {\n"
+	"  if (haze.w == 0.0) return 0.0;\n"
+	"  float k = smoothstep(22.0, 70.0, d) * smoothstep(-0.24, -0.04, y);\n"
+	"  return haze.rgb * (haze.w * k * T / (1.0 + 6.0 * (1.0 - T)));\n"
 	"}\n"
 	"// a point light's light scattered toward the eye along the ray inside its reach: the integral of 1 / r^2 in closed form\n"
 	"static float fog_lamp(float3 Lp, float range, float3 dir, float d) {\n"
@@ -10897,7 +11195,9 @@ static const char POST_MSL[] =
 	"  float T = exp(-fog_tau(u.p.xy, dir, d));\n"
 	"  float mu = dot(dir, u.sun.xyz);\n"
 	"  float3 sun = u.sunc.rgb * fog_phase(u.sun.w, mu);\n"
-	"  float3 I = (fog_air(u.airc, mu, d) + sun) * (1.0 - T);\n"
+	"  float3 air = fog_air(u.airc, mu, d);\n"
+	"  air += forest_haze(u.haze, dir.y, d, T);\n"
+	"  float3 I = (air + sun) * (1.0 - T);\n"
 	"  if (u.lt.z > 0.0 && u.p.z > 0.0) {\n" /* the lamps in this tile: their light scattered in the mist round them */
 	"    int2 tq = int2((fp - u.lt.xy) / 64.0);\n"
 	"    if (all(tq >= 0) && tq.x < int(u.lt.z) && tq.y < int(u.lt.w)) {\n"
@@ -10941,6 +11241,7 @@ static const char POST_MSL[] =
 	"  float4 wind;\n"
 	"  float4 lt;\n"
 	"  float4 fs;     // shadow strength, PBR sky, time, sky density\n"
+	"  float4 haze;\n"
 	"};\n"
 	"struct SL { float4 pos, col, att, amb; };\n"
 	"// low, smooth noise for the ground fog: value noise, two octaves, 0..1\n"
@@ -11115,7 +11416,9 @@ static const char POST_MSL[] =
 	"      float nearT = dist > u.cam.w ? exp(-fog_tau(p, dir, u.cam.w)) : T;\n"
 	"      float shadow = (1.0 - light.a) * (1.0 - nearT);\n"
 	"      c += sun * (1.0 - T - shadow);\n"
-	"      c += fog_air(u.airc, mu, dist) * (1.0 - T - u.fs.x * shadow);\n"
+	"      float3 air = fog_air(u.airc, mu, dist);\n"
+	"      air += forest_haze(u.haze, dir.y, dist, T);\n"
+	"      c += air * (1.0 - T - u.fs.x * shadow);\n"
 	"      a = 1.0 - T * (ws > 1e-6 ? saturate(mist / ws) : 1.0);\n"
 	"    }\n"
 	"  }\n"
@@ -11205,7 +11508,7 @@ typedef struct PostU {
 typedef struct ShaftU {
 	float ivp[16], pvp[16], m[4][16], cas[4][4], cam[4], sun[4], sunc[4],
 		p[4], vp[4], lo[4], hist[4], pcam[4];
-	float airc[4], fv[4], wind[4], lt[4], fs[4];
+	float airc[4], fv[4], wind[4], lt[4], fs[4], haze[4];
 } ShaftU;
 
 enum { POST_LEVELS = 6 };
@@ -11439,6 +11742,31 @@ static float fog_range(const GfxScene *s)
 	return fminf(fmaxf(end, 20.0f), 3000.0f);
 }
 
+/* Distant city walls can be as far away as the wooded ridges. */
+static void forest_haze(float haze[4])
+{
+	static int enabled = -1;
+	const float *sun = g_zl.l.col;
+	uint32_t zone;
+	float light, day;
+
+	if (enabled < 0) {
+		const char *env = getenv("FFXI_FOREST_HAZE");
+
+		enabled = env && atoi(env);
+	}
+	if (!enabled || g_fixed_light || !zone_lit() || g_zl.l.dir[3] <= 0)
+		return;
+	zone = gfx_pbr_pack_get_zone();
+	if (zone != 104 && zone != 123)
+		return;
+	/* The moon can also be high in the sky. */
+	light = 0.2126f * sun[0] + 0.7152f * sun[1] + 0.0722f * sun[2];
+	day = (fminf(-g_zl.l.dir[1], light) - 0.3f) * 2.5f;
+	memcpy(haze, g_zl.l.amb, sizeof(g_zl.l.amb));
+	haze[3] = fminf(fmaxf(day, 0), 1);
+}
+
 /*
  * At the zone's fog distance a level ray keeps half the surface light.
  * Indoors the air carries only dust. Return a separate density for sky
@@ -11548,6 +11876,7 @@ static void post_shafts(GfxTex *color, const GfxScene *s, id<MTLTexture> depth,
 	int tag = g_fxs.post_shafts > 0.0f ? GFX_PASS_POST_SHAFTS :
 					     GFX_PASS_POST_FOG;
 	if (vol) {
+		forest_haze(u.haze);
 		if (g_fxs.post_shafts <= 0.0f)
 			for (int c = 0; c < 3; ++c)
 				u.sunc[c] = fmaxf(sc[c], 0.0f) *
@@ -11595,7 +11924,7 @@ static void post_shafts(GfxTex *color, const GfxScene *s, id<MTLTexture> depth,
 			u.lt[0] = g_lamps.lu[0], u.lt[1] = g_lamps.lu[1],
 			u.lt[2] = g_lamps.lu[4], u.lt[3] = g_lamps.lu[5];
 	}
-	u.p[3] = (float)fmod((double)g_serial * 0.6180339887, 1.0);
+	u.p[3] = frame_rotation();
 	u.vp[0] = vx, u.vp[1] = vy, u.vp[2] = vw, u.vp[3] = vh;
 	u.lo[0] = (float)lw, u.lo[1] = (float)lh, u.lo[2] = 1.0f / (float)lw,
 	u.lo[3] = 1.0f / (float)lh;
@@ -11669,6 +11998,7 @@ static void post_shafts(GfxTex *color, const GfxScene *s, id<MTLTexture> depth,
 typedef struct {
 	float ivp[16];
 	float cam[4], sun[4], sunc[4], airc[4], p[4], vp[4], lt[4], dbg[4];
+	float haze[4];
 } FogU;
 
 /*
@@ -11689,6 +12019,22 @@ static float fog_ref(void)
 		memcpy(last, g_fx.focus, sizeof last);
 	}
 	return set ? ref : 0.0f;
+}
+
+/* A shared shader changes blade coverage even with the trial off. */
+#define FIELD_MID_SIDE 140
+#define FIELD_DEFINE(n) "#define MID_SIDE " #n "\n"
+#define FIELD_GRID(n) FIELD_DEFINE(n)
+
+static id<MTLLibrary> field_grass_library(void)
+{
+	static const char source[] =
+		"#include <metal_stdlib>\n"
+		"using namespace metal;\n"
+		"struct PV { float4 pos [[position]]; float2 uv; };\n" FIELD_GRID(
+			FIELD_MID_SIDE) MARSH_MSL;
+
+	return compile(source);
 }
 
 struct marsh_uniform {
@@ -11731,9 +12077,10 @@ static id<MTLRenderPipelineState> grass_pipeline(MTLPixelFormat fmt,
 	int shadow = depth == MTLPixelFormatInvalid;
 	MTLRenderPipelineDescriptor *pd =
 		[[MTLRenderPipelineDescriptor alloc] init];
-	id<MTLFunction> vs = [g_post.lib
+	id<MTLLibrary> lib = g_pbr.field_grass ?: g_post.lib;
+	id<MTLFunction> vs = [lib
 		newFunctionWithName:shadow ? @"bank_shadow_vs" : @"bank_vs"];
-	id<MTLFunction> fs = [g_post.lib
+	id<MTLFunction> fs = [lib
 		newFunctionWithName:shadow ? @"bank_shadow_fs" : @"bank_fs"];
 	NSError *err = nil;
 	id<MTLRenderPipelineState> pipe;
@@ -11766,8 +12113,9 @@ static id<MTLRenderPipelineState> grass_pipeline(MTLPixelFormat fmt,
 static void bank_grass(id<MTLTexture> ct, id<MTLTexture> depth,
 		       id<MTLTexture> soil, const struct marsh_uniform *u)
 {
-	const NSUInteger cells =
-		u->near_side * u->near_side + u->far_side * u->far_side;
+	const NSUInteger mid = g_pbr.field_grass ? FIELD_MID_SIDE : 0;
+	const NSUInteger cells = u->near_side * u->near_side + mid * mid +
+				 u->far_side * u->far_side;
 	MTLViewport vp = {
 		u->rect[0], u->rect[1], u->rect[2], u->rect[3], 0, 1
 	};
@@ -11822,7 +12170,7 @@ static void bank_grass(id<MTLTexture> ct, id<MTLTexture> depth,
 	[e setVertexBytes:u length:sizeof(*u) atIndex:0];
 	[e setVertexTexture:g_pbr.marsh atIndex:0];
 	[e setVertexTexture:soil atIndex:1];
-	/* Four blades per cell on the two grids in bank_tuft. */
+	/* Four blades per cell on the grids in bank_tuft. */
 	[e drawPrimitives:MTLPrimitiveTypeTriangleStrip
 		  vertexStart:0
 		  vertexCount:7
@@ -11856,6 +12204,11 @@ static void scene_marsh(GfxTex *color, const GfxScene *s)
 	u.lawn = g_pbr.cfg.short_grass;
 	u.near_side = u.lawn ? 128 : 192;
 	u.far_side = u.lawn ? 96 : 160;
+	if (g_pbr.field_grass) {
+		/* Share the cell budget with the middle grid. */
+		u.near_side = 144;
+		u.far_side = 148;
+	}
 	u.time = g_pbr.time;
 	for (int i = 0; i < 4; i++)
 		u.rect[i] = s->vp[i];
@@ -11962,6 +12315,7 @@ static void scene_fog(GfxTex *color, const GfxScene *s)
 		u.sun[j] = sl > 1e-4f ? sd[j] / sl : 0.0f;
 	u.sun[3] = 0.6f;
 	fog_uniforms(s, u.cam[1], u.airc, u.p);
+	forest_haze(u.haze);
 	int shafts = g_fxs.post_shafts > 0.0f && g_shd.zmap &&
 		     g_shd.cframe == g_serial && g_shd.u.dir[3] > 0.0f;
 	float up = fmaxf(-u.sun[1], 0.0f), low = 1.0f - up;
@@ -14275,8 +14629,7 @@ static void scene_fx(GfxTex *color, const GfxScene *s, int defer)
 				 * The pattern's turn: a golden-ratio step each
 				 * frame.
 				 */
-				u.hist[1] = (float)fmod(
-					(double)g_serial * 0.6180339887, 1.0);
+				u.hist[1] = frame_rotation();
 				u.hist[2] = fminf(fmaxf(g_fxs.temporal, 0.0f),
 						  0.95f);
 				memcpy(g_fx.prev_view, s->view, 64),

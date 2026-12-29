@@ -1389,6 +1389,16 @@ void gfx_pbr_parse_mat_file(const char *path, struct GfxPbrMatParams *p)
 				p->flags |= PBR_DOOR_BEVEL_MASK;
 			else
 				p->flags &= ~(uint32_t)PBR_DOOR_BEVEL_MASK;
+		} else if (!strcmp(line, "source_cutout")) {
+			if (v > 0.5f)
+				p->flags |= PBR_SOURCE_CUTOUT;
+			else
+				p->flags &= ~(uint32_t)PBR_SOURCE_CUTOUT;
+		} else if (!strcmp(line, "painted_shade")) {
+			if (v > 0.5f)
+				p->flags |= PBR_PAINTED_SHADE;
+			else
+				p->flags &= ~(uint32_t)PBR_PAINTED_SHADE;
 		} else if (!strcmp(line, "fixed_albedo")) {
 			if (v > 0.5f)
 				p->flags |= PBR_FIXED_ALBEDO;
@@ -2163,6 +2173,24 @@ int gfx_pbr_match_load_sync(const struct pbr_idx_ent *e,
 		slot_path(e, SLOT_MAT, pm, sizeof(pm));
 		gfx_pbr_parse_mat_file(pm, &out->params);
 		any = 1;
+	}
+	/* A cutout must not pick up another mesh's maps from lower packs. */
+	if (out->params.flags & PBR_SOURCE_CUTOUT) {
+		int maps = 0;
+
+		if (!(e->mesh_slots & (1u << SLOT_MAT)) ||
+		    out->params.flags !=
+			    (PBR_ON | PBR_SOURCE_CUTOUT | PBR_KEEP_ALPHA))
+			return 0;
+		for (int s = SLOT_ALBEDO; s < SLOT_COUNT; s++) {
+			if (e->pack[s] == 0xffu)
+				continue;
+			if (!owns_image(e, s) || ++maps > 1)
+				return 0;
+		}
+		if (!maps)
+			return 0;
+		any = 0;
 	}
 	slot_path(e, SLOT_ALBEDO, pa, sizeof(pa));
 	slot_path(e, SLOT_NORMAL, pn, sizeof(pn));

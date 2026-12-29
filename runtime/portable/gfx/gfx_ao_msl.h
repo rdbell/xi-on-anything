@@ -1,9 +1,22 @@
 /*
- * The shading side of the scene renderer's ambient occlusion, used by the zone
- * and character shaders. gfx_ao_metal.inc makes the occlusion. gfx_metal.m
- * includes this ahead of those shaders.
+ * Metal ambient occlusion helpers. gfx_ao_metal.inc uses AO_CONTACT_MSL
+ * while tracing. The zone and character shaders read the result with AO_MSL.
  */
 #pragma once
+
+/*
+ * A blocker must rise above both the ground and the local slope. Give
+ * the slope more leeway because half-size depth can tilt the normal on
+ * some rows of level ground.
+ */
+#define AO_CONTACT_MSL                                                \
+	"constant bool k_contact [[function_constant(0)]];\n"         \
+	"static float ao_contact(float3 d, float l, float3 up,\n"     \
+	"                        float3 n, float reach) {\n"          \
+	"  float lift = min(dot(d, up), dot(d, n) + .27 * l);\n"      \
+	"  float rise = smoothstep(.28, .72, (lift - .015) / l);\n"   \
+	"  return rise * (1. - smoothstep(.15 * reach, reach, l));\n" \
+	"}\n"
 
 /*
  * AU holds the last occlusion made:

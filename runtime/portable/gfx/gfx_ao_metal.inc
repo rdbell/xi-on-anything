@@ -14,7 +14,9 @@
  *   ao_gtao     ground-truth AO (Jimenez et al. 2016, as XeGTAO). Per
  *               pixel, slices around the view find the horizon each way
  *               within scene_ao_radius world units, and integrate the
- *               cosine-weighted visible arc between them.
+ *               cosine-weighted visible arc between them. FFXI_AO_CONTACT=1
+ *               also uses the steepest nearby rise in each slice to shade
+ *               the ground at the foot of objects.
  *   ao_rays     or: short rays over the normal's hemisphere against the
  *               zone's structure (static geometry at its coarsest model,
  *               no characters). A hit within reach occludes by nearness.
@@ -33,7 +35,7 @@
 static const char AO_KERNELS_MSL[] =
 	"#include <metal_stdlib>\n"
 	"using namespace metal;\n"
-	"using namespace metal::raytracing;\n"
+	"using namespace metal::raytracing;\n" AO_CONTACT_MSL
 	/*
 	 * vp: viewport in the target (x, y, w, h). hs: half size and its
 	 * inverse. pr: P00, P11, P20, P21 (D3D projection, row-major). pz: P22,
@@ -112,7 +114,12 @@ static const char AO_KERNELS_MSL[] =
 	"  float fr = U.tp.z, n0 = ao_ign(float2(p) + 5.588238 * fr), n1 = ao_ign(float2(p) + float2(37.0, 17.0) + 5.588238 * fr);\n"
 	"  float2 hi = U.hs.xy - 1.0;\n"
 	"  float vis = 0.0;\n"
+	"  float3 up = -float3(U.iv[0].y, U.iv[1].y, U.iv[2].y * U.pz.z);\n"
+	"  float ground = smoothstep(.45, .85, dot(N, up));\n"
+	"  float reach = min(.78, U.prm.x);\n"
+	"  float contact = 0.0;\n"
 	"  for (int s = 0; s < slices; ++s) {\n"
+	"    float peak = 0.0;\n"
 	"    float phi = (float(s) + n0) * (3.14159265 / float(slices));\n"
 	"    float2 om = float2(cos(phi), -sin(phi));\n"
 	"    float3 dv = float3(cos(phi), sin(phi), 0.0), od = dv - dot(dv, V) * V, ax = normalize(cross(od, V));\n"
@@ -133,15 +140,24 @@ static const char AO_KERNELS_MSL[] =
 	"        if (l < 1e-4) continue;\n"
 	"        float w = saturate((R - l) / (0.4 * R));\n"
 	"        float c = dot(dd, V) / l;\n"
+	"        if (k_contact) {\n"
+	"          peak = max(peak, ao_contact(dd, l, up, N, reach));\n"
+	"        }\n"
 	"        if (side == 0) h0c = max(h0c, mix(lo0, c, w)); else h1c = max(h1c, mix(lo1, c, w));\n"
 	"      }\n"
 	"    }\n"
 	"    float h0 = -ao_acos(clamp(h1c, -1.0, 1.0)), h1 = ao_acos(clamp(h0c, -1.0, 1.0));\n"
 	"    h0 = n + clamp(h0 - n, -1.5707963, 1.5707963), h1 = n + clamp(h1 - n, -1.5707963, 1.5707963);\n"
 	"    float sn = sin(n);\n"
+	"    contact += peak;\n"
 	"    vis += pl * ((cn + 2.0 * h0 * sn - cos(2.0 * h0 - n)) + (cn + 2.0 * h1 * sn - cos(2.0 * h1 - n))) * 0.25;\n"
 	"  }\n"
-	"  out.write(float4(saturate(vis / float(slices))), p);\n"
+	"  float ao = saturate(vis / float(slices));\n"
+	"  if (k_contact) {\n"
+	"    float mask = saturate(1.7 * contact / slices);\n"
+	"    ao *= 1. - .78 * ground * mask;\n"
+	"  }\n"
+	"  out.write(float4(ao), p);\n"
 	"}\n"
 	/*
 	 * Zone triangle colors and normals (gi_flatten in gfx_gi_metal.inc): x
@@ -277,7 +293,24 @@ static int ao_init(void)
 			       @"ao_resolve" };
 	for (int i = 0; i < 4; ++i) {
 		NSError *err = nil;
-		id<MTLFunction> fn = [g_ao.lib newFunctionWithName:names[i]];
+		id<MTLFunction> fn;
+
+		if (pp[i] == &g_ao.gtao) {
+			const char *v = getenv("FFXI_AO_CONTACT");
+			bool contact = v && atoi(v);
+			MTLFunctionConstantValues *fc =
+				[[MTLFunctionConstantValues alloc] init];
+
+			[fc setConstantValue:&contact
+					type:MTLDataTypeBool
+				     atIndex:0];
+			fn = [g_ao.lib newFunctionWithName:names[i]
+					    constantValues:fc
+						     error:&err];
+			[fc release];
+		} else {
+			fn = [g_ao.lib newFunctionWithName:names[i]];
+		}
 		*pp[i] =
 			fn ? [made(FX_MADE_PIPELINE, "scene AO")
 				     newComputePipelineStateWithFunction:fn

@@ -61,6 +61,8 @@ struct metal_batch {
 static struct {
 	struct GfxPbrEnvCfg env;
 	int on, global, sky, doors, clouds, lamps, reflect, ocean;
+	int mirror;
+	int door_shade, lamp_fade, paving_tint, town_shade;
 	struct sky_vertex sky_mesh[640 * 3];
 	unsigned int sky_count;
 	struct sky_light dome;
@@ -79,9 +81,16 @@ static struct {
 	struct GfxPbrWater surface;
 	struct GfxPbrReedBeds beds;
 	id<MTLBuffer> shoreline;
-	id<MTLRenderPipelineState> surface_pipe;
-	MTLPixelFormat surface_format;
+	id<MTLRenderPipelineState> surface_pipe, mirror_pipe;
+	MTLPixelFormat surface_format, mirror_format;
+	id<MTLTexture> before; /* the frame before its blended effects */
+	id<MTLTexture> before_from;
+	uint64_t before_at;
+	uint64_t pond_vis_at;
+	int pond_vis;
+	float tint[4], tint_keep;
 	id<MTLTexture> marsh, marsh_src;
+	id<MTLLibrary> field_grass;
 	id<MTLRenderPipelineState> marsh_pipe, grass_pipe, grass_shadow;
 	MTLPixelFormat grass_depth;
 	struct metal_model meshes[GFX_PBR_MAX_ZONE_MESHES];
@@ -154,15 +163,27 @@ static void metal_pbr_init(void)
 	const char *sky = getenv("FFXI_PBR_SKY");
 	const char *clouds = getenv("FFXI_PBR_CLOUDS");
 	const char *doors = getenv("FFXI_PBR_DOORS");
+	const char *door_shade = getenv("FFXI_PBR_DOOR_SHADE");
 	const char *lamps = getenv("FFXI_PBR_LAMPS");
+	const char *lamp_fade = getenv("FFXI_PBR_LAMP_FADE");
+	const char *paving = getenv("FFXI_PBR_PAVING_TINT");
+	const char *town = getenv("FFXI_PBR_TOWN_SHADE");
 	const char *water = getenv("FFXI_PBR_WATER");
 	const char *ocean = getenv("FFXI_PBR_OCEAN");
+	const char *mirror = getenv("FFXI_PBR_WATER_MIRROR");
 
 	g_pbr.sky = !sky || atoi(sky);
 	g_pbr.clouds = g_pbr.sky && (!clouds || atoi(clouds));
 	g_pbr.doors = !doors || atoi(doors);
+	g_pbr.door_shade = door_shade && atoi(door_shade);
+	g_pbr.paving_tint = paving && atoi(paving);
+	g_pbr.town_shade = town && atoi(town);
 	g_pbr.lamps = lamps && atoi(lamps);
+	g_pbr.lamp_fade = lamp_fade && atoi(lamp_fade);
 	g_pbr.reflect = water && atoi(water);
+	/* mirror_fs reads the frame it draws into. */
+	g_pbr.mirror = g_pbr.reflect && mirror && atoi(mirror) &&
+		       [g_dev supportsFamily:MTLGPUFamilyApple1];
 	g_pbr.ocean = g_pbr.reflect && ocean && atoi(ocean);
 	gfx_pbr_pack_read_env(env);
 	if (env->packs)
@@ -940,11 +961,14 @@ static void pbr_zone_clear(void)
 	[g_pbr.marsh release];
 	[g_pbr.marsh_src release];
 	g_pbr.marsh = g_pbr.marsh_src = nil;
+	[g_pbr.field_grass release];
+	g_pbr.field_grass = nil;
 	pbr_clear_terrain_pipelines();
 	gfx_pbr_zone_cfg_free(&g_pbr.cfg);
 }
 
 static void lamp_zone_reset(void);
+static id<MTLLibrary> field_grass_library(void);
 
 static void pbr_zone_models(uint32_t id)
 {
@@ -969,7 +993,8 @@ static void pbr_zone_models(uint32_t id)
 	}
 	if (g_pbr.cfg.has_marsh_y ||
 	    (g_pbr.cfg.has_terrain_y && g_pbr.cfg.ngrass)) {
-		char path[544];
+		char path[544], zone[16];
+		const char *grass = getenv("FFXI_PBR_GRASS_ZONE");
 		struct GfxPbrImage image;
 
 		snprintf(path, sizeof(path), "%s/marsh.png", g_pbr.cfg.dir);
@@ -979,6 +1004,10 @@ static void pbr_zone_models(uint32_t id)
 		}
 		if (!g_pbr.marsh)
 			fprintf(stderr, "[recomp] gfx: cannot load %s\n", path);
+		snprintf(zone, sizeof(zone), "%u", id);
+		if (g_pbr.marsh && !g_pbr.cfg.has_marsh_y &&
+		    !g_pbr.cfg.short_grass && grass && !strcmp(grass, zone))
+			g_pbr.field_grass = field_grass_library();
 	}
 	fprintf(stderr, "[recomp] gfx: Metal zone %u (%u meshes, %u lamps)\n",
 		id, g_pbr.cfg.nmeshes, g_pbr.cfg.nlights);
@@ -1018,6 +1047,8 @@ static void metal_pbr_shutdown(void)
 		return;
 	cloud_shutdown();
 	[g_pbr.surface_pipe release];
+	[g_pbr.mirror_pipe release];
+	[g_pbr.before release];
 	pbr_zone_clear();
 	for (uint32_t i = 0; g_pbr.models && i < gfx_pbr_pack_model_count();
 	     i++)
@@ -1364,6 +1395,8 @@ enum {
 	METAL_PBR_NORMAL = 1u << 10,
 	METAL_PBR_ORM = 1u << 11,
 	METAL_PBR_BANK = 1u << 15,
+	METAL_PBR_SUN_WALL = 1u << 28,
+	METAL_PBR_PAVING_TINT = 1u << 29,
 };
 
 /* The layout matches PM in gfx_pbr_msl.h. */
@@ -1372,16 +1405,38 @@ struct metal_pbr_uniform {
 	uint32_t flags;
 	float water, has_water, time;
 	float canopy[4], bark[4];
-	float mip_scale, pad[3];
+	float mip_scale;
+	uint32_t door_shade, lamp_fade, limbs;
 };
+
+/* Solid surfaces in Bastok Markets and Windurst Woods share one shade. */
+static int town_shade(uint32_t flags)
+{
+	uint32_t skip = PBR_PROP | PBR_FOLIAGE | PBR_REEDS | PBR_SPRIG |
+			PBR_MOSS | PBR_FROND | PBR_BARK | PBR_SOURCE_CUTOUT;
+
+	return g_pbr.town_shade && (g_pbr.zone == 235 || g_pbr.zone == 241) &&
+	       (flags & PBR_ON) && !(flags & skip);
+}
 
 static const struct GfxPbrMatParams *pbr_bind(const GfxTex *t, uint64_t mesh,
 					      int global, int character,
-					      GfxSampler *sk, int *simple)
+					      int solid, GfxSampler *sk,
+					      int *simple)
 {
 	struct metal_material *m = pbr_resolve(t, mesh);
 	struct metal_pbr_uniform u = { 0 };
 	id<MTLTexture> base = t->view, normal = nil, orm = nil;
+	int cutout = m && (m->params.flags & PBR_SOURCE_CUTOUT);
+
+	/* A shared sheet may also cover bark or a different detail level. */
+	if (cutout) {
+		if (character || !mesh || t->levels != 1 ||
+		    (m->albedo &&
+		     (m->albedo.width != t->w || m->albedo.height != t->h ||
+		      m->albedo.mipmapLevelCount != 1)))
+			m = NULL;
+	}
 
 	if (m) {
 		const struct GfxPbrMatParams *p = &m->params;
@@ -1404,7 +1459,7 @@ static const struct GfxPbrMatParams *pbr_bind(const GfxTex *t, uint64_t mesh,
 			base = m->albedo;
 		normal = m->normal;
 		orm = m->orm;
-	} else if (g_pbr.global && global) {
+	} else if (!cutout && g_pbr.global && global) {
 		u.flags = PBR_ON | PBR_WET_ZONE;
 		u.scale[0] = 1;
 		u.scale[1] = 1.1f;
@@ -1452,20 +1507,37 @@ static const struct GfxPbrMatParams *pbr_bind(const GfxTex *t, uint64_t mesh,
 		int tree = (u.flags & leaves) ? (u.flags & PBR_FOLIAGE) :
 						(u.flags & PBR_BARK);
 
-		*simple = !(u.flags & PBR_ON) || (tree && !(u.flags & maps));
+		*simple = !(u.flags & PBR_ON) || (tree && !(u.flags & maps)) ||
+			  (cutout && !normal);
 	}
+	/* The low sun light is tuned for Bastok Markets. */
+	if (!character && g_pbr.zone == 235 && (u.flags & PBR_ON) &&
+	    !(u.flags & (PBR_PROP | PBR_FOLIAGE | PBR_SOURCE_CUTOUT)))
+		u.flags |= METAL_PBR_SUN_WALL;
+	/* Two cobbles meet in the Markets. Tint both or the join shows. */
+	if (g_pbr.paving_tint && !character && g_pbr.zone == 235 &&
+	    (u.flags & PBR_ON) &&
+	    (t->pbr_hash == 0x1480bf01110a7df4ull ||
+	     t->pbr_hash == 0x6a9192ac9262bb3bull))
+		u.flags |= METAL_PBR_PAVING_TINT;
+	if (solid && town_shade(u.flags))
+		u.flags |= METAL_PBR_PAVING_TINT;
 	u.time = g_pbr.time;
+	u.door_shade = g_pbr.door_shade;
+	u.lamp_fade = g_pbr.lamp_fade;
+	u.limbs = m && !character && t->pbr_hash == 0xc8c89b7359fb867dull;
 	/* Single-level originals bypass the sampler bias. Their replacement
 	 * maps can still have mip chains.
 	 */
 	u.mip_scale = t->levels == 1 && rt_upscaled() ? g_up.mip_scale : 1;
 	if (u.flags & PBR_ANTITILE)
 		sk->addr_u = sk->addr_v = 1;
-	if (m) {
+	/* Changing minification alone can move the alpha test by a pixel. */
+	if (m && !cutout) {
 		sk->mag = sk->min = 2;
 		sk->max_level = sk->lod_cap = 0;
 	}
-	if (u.flags &&
+	if (u.flags && !cutout &&
 	    ((base.mipmapLevelCount > 1 &&
 	      (base != t->view ||
 	       (t->levels < 32 && t->filled == (1u << t->levels) - 1))) ||

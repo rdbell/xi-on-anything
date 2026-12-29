@@ -76,6 +76,7 @@ static struct {
 	double clock; /* ticks */
 	int clock_have, clocked, off_told;
 	int swapping;
+	int on_time; /* swapping, with the game's sun where our clock has it */
 	float sun_up; /* our sun's height, sine; NAN not known */
 	uint32_t time_env, time_was; /* the env whose time it set, its own */
 	/* sky_ease */
@@ -459,6 +460,14 @@ static void sky_from_clock(uint32_t env, const float *g, float t, float dt)
 	 */
 	g_sky.swapping = !test && fabsf(g_sky.sun_up) < SKY_SWAP &&
 			 fabsf(rdf32(env + SKY_SUN + 4)) < SKY_SWAP;
+	if (g_sky.swapping) {
+		float sun[3] = { rdf32(env + SKY_SUN), rdf32(env + SKY_SUN + 4),
+				 rdf32(env + SKY_SUN + 8) };
+		float p[3];
+
+		sky_clock_light(p, env, sun, t, test);
+		g_sky.on_time = sky_angle(p, sun) <= SKY_OFF;
+	}
 	if (ease) {
 		/* A short difference is the game's light stepping. */
 		int r = 0;
@@ -524,7 +533,7 @@ static void sky_frame(void)
 		return;
 	g_sky.frame = g_frame_no, g_sky.ran = 1;
 	g_sky.c = 1.0f, g_sky.s = 0.0f;
-	g_sky.swapping = 0;
+	g_sky.swapping = g_sky.on_time = 0;
 #ifdef FFXI_SCENE_ENV
 	uint32_t env = rd32(FFXI_SCENE_ENV);
 	uint32_t rec = env ? rd32(env + 0x18) : 0;
@@ -594,14 +603,15 @@ static void sky_turn_sun(float *v)
 /*
  * The main light's colour share near the horizon: 0 where the sun crosses it
  * (the game swaps sun and moon there), 1 at SKY_SWAP and beyond. 1 without
- * our clock. Times the fade of a large change (sky_ease).
+ * our clock, unless only the game's turn between the two took the light off it.
+ * Times the fade of a large change (sky_ease).
  */
 static float sky_swap(void)
 {
 	float k = 1.0f;
 
 	sky_frame();
-	if (g_sky.clocked && !isnan(g_sky.sun_up)) {
+	if ((g_sky.clocked || g_sky.on_time) && !isnan(g_sky.sun_up)) {
 		float t = fabsf(g_sky.sun_up) / SKY_SWAP;
 
 		t = t > 1.0f ? 1.0f : t;

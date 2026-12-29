@@ -11,6 +11,10 @@ struct GfxTex {
 	uint64_t pbr_hash;
 };
 
+static struct {
+	uint32_t zone;
+} g_pbr;
+
 static int uploads;
 
 static GfxBuf *pbr_buffer(const void *data, uint32_t size)
@@ -41,6 +45,49 @@ static int load(const void *data, size_t size)
 	if (!ok)
 		geo_clear();
 	return ok;
+}
+
+static void test_deck(void)
+{
+	static const uint64_t decks[] = {
+		0x9427da4ee9911747ull, 0x98444c49775b4188ull,
+		0xf0b5b87e66d2fd22ull, 0x210d8d2706baad49ull,
+		0x5e74927b8e89a68cull, 0xb5f751f05b812933ull,
+	};
+	static const uint32_t others[] = { 0, 123, 235, 240, 242 };
+	const uint64_t sheet = 0xf2def95152e93517ull;
+	GfxTex tex = { .pbr_hash = sheet };
+	GfxWorldItem it = { .tex = &tex, .prim = GFX_TRIANGLELIST };
+
+	for (size_t i = 0; i < sizeof(decks) / sizeof(*decks); i++) {
+		it.mesh_hash = decks[i];
+		g_pbr.zone = 241;
+		assert(!geo_deck(&it));
+		geo_count = 1;
+		assert(geo_deck(&it));
+		it.flags = GFX_WORLD_ATEST;
+		assert(!geo_deck(&it));
+		it.flags = GFX_WORLD_BLEND;
+		assert(!geo_deck(&it));
+		it.flags = 0;
+		it.prim = GFX_TRIANGLESTRIP;
+		assert(!geo_deck(&it));
+		it.prim = GFX_TRIANGLELIST;
+		tex.pbr_hash = sheet + 1;
+		assert(!geo_deck(&it));
+		tex.pbr_hash = sheet;
+		it.mesh_hash++;
+		assert(!geo_deck(&it));
+		it.mesh_hash--;
+		for (size_t k = 0; k < sizeof(others) / sizeof(*others); k++) {
+			g_pbr.zone = others[k];
+			assert(!geo_deck(&it));
+		}
+		g_pbr.zone = 241;
+		assert(geo_deck(&it));
+		geo_count = 0;
+	}
+	g_pbr.zone = 0;
 }
 
 int main(void)
@@ -102,6 +149,7 @@ int main(void)
 	data[144] = 9;
 	data[8] = 87;
 	assert(!load(data, 272) && !uploads);
+	test_deck();
 	puts("Geometry reader passed");
 	return 0;
 }

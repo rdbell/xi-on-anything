@@ -529,6 +529,22 @@ static void test_packs_and_async(void)
 	assert(params.face_normal == 0);
 	assert(!(params.flags & (PBR_MOSS | PBR_SPRIG | PBR_FROND)));
 	assert(!(params.flags & (PBR_BARK | PBR_PALE | PBR_PALM)));
+	assert(!(params.flags & PBR_SOURCE_CUTOUT));
+	const char *reset = "source_cutout=1\nsource_cutout=0\n";
+
+	write_file(fpath, reset, strlen(reset));
+	gfx_pbr_parse_mat_file(fpath, &params);
+	assert(!(params.flags & PBR_SOURCE_CUTOUT));
+	const char *shade = "painted_shade=1\n";
+	uint32_t flags = params.flags;
+
+	write_file(fpath, shade, strlen(shade));
+	gfx_pbr_parse_mat_file(fpath, &params);
+	assert(params.flags == (flags | PBR_PAINTED_SHADE));
+	shade = "painted_shade=0\n";
+	write_file(fpath, shade, strlen(shade));
+	gfx_pbr_parse_mat_file(fpath, &params);
+	assert(params.flags == flags);
 	write_file(fpath, mat_hi, strlen(mat_hi));
 	snprintf(fpath, sizeof(fpath), "%s/0000000000000001.mat", sub);
 	write_file(fpath, mat_leaf, strlen(mat_leaf));
@@ -788,6 +804,7 @@ static void test_mesh_materials(void)
 	const char *low = "roughness_scale=0.5\n";
 	const char *high = "roughness_scale=0.8\n";
 	const char *pair = "roughness_scale=0.3\n";
+	const char *cutout = "source_cutout=1\n";
 	uint64_t mesh = 0x9e3779b97f4a7c14ull;
 	uint64_t other = 0x3c6ef372fe94f82bull;
 	unsigned int seen = 0;
@@ -808,7 +825,23 @@ static void test_mesh_materials(void)
 	snprintf(name, sizeof(name),
 		 "%s/0000000000000003-0000000000000004_normal.png", dir);
 	write_file(name, PNG_1X1, sizeof(PNG_1X1));
+	snprintf(name, sizeof(name), "%s/0000000000000005-0000000000000006.mat",
+		 dir);
+	write_file(name, cutout, strlen(cutout));
+	snprintf(name, sizeof(name),
+		 "%s/0000000000000005-0000000000000006_albedo.png", dir);
+	write_file(name, PNG_1X1, sizeof(PNG_1X1));
+	snprintf(name, sizeof(name), "%s/0000000000000001-0000000000000006.mat",
+		 dir);
+	write_file(name, cutout, strlen(cutout));
 	assert(gfx_pbr_pack_init(dir, 0) == 1);
+	assert(gfx_pbr_match_load_sync(gfx_pbr_pack_match(5, 6), &m));
+	assert(m.params.flags & PBR_SOURCE_CUTOUT);
+	assert(m.params.flags & PBR_KEEP_ALPHA);
+	assert(m.albedo.data);
+	gfx_pbr_loaded_free(&m);
+	assert(!gfx_pbr_pack_match(5, 7));
+	assert(!gfx_pbr_match_load_sync(gfx_pbr_pack_match(1, 6), &m));
 	base = gfx_pbr_pack_match(1, 0);
 	a = gfx_pbr_pack_match(1, mesh);
 	b = gfx_pbr_pack_match(2, other);

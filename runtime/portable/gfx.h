@@ -560,7 +560,7 @@ typedef struct GfxWorldInst {
 	float sun2_dir[4]; /* a second directional, w = 1 when there is one */
 	float sun2_col[4];
 	float ambient[4]; /* D3DRS_AMBIENT */
-	float fog[4]; /* start, end, on */
+	float fog[4]; /* start, end, on, 1 when sun_dir is fixed (no sky) */
 	float fog_col[4];
 	int32_t light[GFX_WORLD_LIGHTS]; /* into GfxWorldFrame.light; -1 none */
 } GfxWorldInst;
@@ -633,7 +633,7 @@ typedef struct GfxCharState /* per mesh and material */
 	float ambient[4]; /* D3DRS_AMBIENT */
 	float mat_diffuse[4], mat_ambient[4], mat_emissive[4];
 	float tfactor[4]; /* D3DRS_TEXTUREFACTOR */
-	float fog[4]; /* start, end, on */
+	float fog[4]; /* start, end, on, 1 when the area's light is fixed */
 	float fog_col[4];
 } GfxCharState;
 typedef struct GfxCharItem {

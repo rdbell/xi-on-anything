@@ -3,6 +3,7 @@
  * shoreline at all hours. The game still draws the changing tint.
  */
 #include "gfx_water_msl.h"
+#include "gfx_mirror_msl.h"
 
 static const char POND_MSL[] =
 	"struct Pond { float4x4 vp; float4 pixel; };\n"
@@ -27,20 +28,33 @@ static const char POND_MSL[] =
 	"    return reflect_water(u, col, dep, sky, in.pos, a, 1., 0.);\n"
 	"}\n";
 
+/* Only the Bastok fountain and the Windurst Woods river use the mirror. */
+static int pond_mirror(void)
+{
+	return g_pbr.mirror && (g_pbr.zone == 235 || g_pbr.zone == 241);
+}
+
 static id<MTLRenderPipelineState> pond_pipeline(MTLPixelFormat fmt)
 {
-	if (g_pbr.surface_format == fmt)
-		return g_pbr.surface_pipe;
-	[g_pbr.surface_pipe release];
-	g_pbr.surface_pipe = nil;
-	g_pbr.surface_format = fmt;
+	int mirror = pond_mirror();
+	id<MTLRenderPipelineState> *pipe = mirror ? &g_pbr.mirror_pipe :
+						    &g_pbr.surface_pipe;
+	MTLPixelFormat *format = mirror ? &g_pbr.mirror_format :
+					  &g_pbr.surface_format;
+
+	if (*format == fmt)
+		return *pipe;
+	[*pipe release];
+	*pipe = nil;
+	*format = fmt;
 	NSString *source = [NSString
 		stringWithFormat:
-			@"#include <metal_stdlib>\nusing namespace metal;\n%s%s",
-			REFLECTION_MSL, POND_MSL];
+			@"#include <metal_stdlib>\nusing namespace metal;\n%s%s%s",
+			REFLECTION_MSL, POND_MSL, mirror ? MIRROR_MSL : ""];
 	id<MTLLibrary> lib = compile(source.UTF8String);
 	id<MTLFunction> vs = [lib newFunctionWithName:@"pond_vs"];
-	id<MTLFunction> fs = [lib newFunctionWithName:@"pond_fs"];
+	id<MTLFunction> fs =
+		[lib newFunctionWithName:mirror ? @"mirror_fs" : @"pond_fs"];
 	MTLRenderPipelineDescriptor *pd =
 		[[MTLRenderPipelineDescriptor alloc] init];
 	NSError *err = nil;
@@ -50,10 +64,10 @@ static id<MTLRenderPipelineState> pond_pipeline(MTLPixelFormat fmt)
 	pd.vertexFunction = vs;
 	pd.fragmentFunction = fs;
 	pd.colorAttachments[0].pixelFormat = fmt;
-	g_pbr.surface_pipe = [made(FX_MADE_PIPELINE, "water")
+	*pipe = [made(FX_MADE_PIPELINE, "water")
 		newRenderPipelineStateWithDescriptor:pd
 					       error:&err];
-	if (!g_pbr.surface_pipe)
+	if (!*pipe)
 		fprintf(stderr, "[recomp] gfx: water failed: %s\n",
 			err.localizedDescription.UTF8String);
 done:
@@ -61,7 +75,7 @@ done:
 	[fs release];
 	[lib release];
 	[pd release];
-	return g_pbr.surface_pipe;
+	return *pipe;
 }
 
 static int pond_ready(GfxTex *color)
@@ -84,29 +98,136 @@ static int pond_ready(GfxTex *color)
 	       fx_tex(&g_fx.wcol, ct.pixelFormat, ct.width, ct.height);
 }
 
+/* Skip the copy and the pass when every strip is outside the frame. */
+static int pond_visible(void)
+{
+	if (g_pbr.pond_vis_at == g_serial)
+		return g_pbr.pond_vis;
+	const struct GfxPbrWater *water = &g_pbr.surface;
+	const float (*v)[4] = g_pbr.shoreline.contents;
+	float m[16];
+	int visible = 0;
+
+	gfx_mat_mul(m, g_pbr.frame.view, g_pbr.frame.proj);
+	for (uint32_t i = 0; i < water->nstrips; i++) {
+		const struct GfxPbrWaterStrip *s = &water->strips[i];
+		int out = 31;
+
+		for (uint32_t j = 0; j < s->count && out; j++) {
+			const float *p = v[s->first + j];
+			float c[4];
+
+			for (int k = 0; k < 4; k++)
+				c[k] = p[0] * m[k] + p[1] * m[4 + k] +
+				       p[2] * m[8 + k] + m[12 + k];
+			/* The margin covers the lift and the pixel offset. */
+			float w = 1.1f * c[3] + 1;
+
+			out &= (c[0] < -w) | (c[0] > w) << 1 |
+			       (c[1] < -w) << 2 | (c[1] > w) << 3 |
+			       (c[3] < -1) << 4;
+		}
+		if (!out) {
+			visible = 1;
+			break;
+		}
+	}
+	g_pbr.pond_vis_at = g_serial;
+	g_pbr.pond_vis = visible;
+	return visible;
+}
+
+/*
+ * The game adds or blends a flat color over the water. Keep it, so the shader
+ * can tell that color from the light of the jets and foam.
+ */
+static void pond_tint(const GfxDraw *d)
+{
+	size_t n = (d->count + 2ull) * 36;
+
+	if (d->prim != GFX_TRIANGLESTRIP || d->u.stride[0] != 36)
+		return;
+	const uint8_t *v = pbr_stream(d, 0, n);
+
+	if (!gfx_pbr_water_matches(&g_pbr.surface, d->prim, d->count, v, n))
+		return;
+	/* D3DCOLOR is stored as BGRA. The stage doubles it. */
+	for (int i = 0; i < 3; i++)
+		g_pbr.tint[i] =
+			fminf(v[26 - i] / 255.f * d->u.tfactor[i] * 2, 1);
+	/* Alpha varies along the strip. The stage multiplies it by four. */
+	g_pbr.tint[3] = d->u.tfactor[3] * 4;
+	g_pbr.tint_keep = d->pipe.dst == 2;
+}
+
+static int pond_copy(id<MTLTexture> ct)
+{
+	if (!fx_tex(&g_pbr.before, ct.pixelFormat, ct.width, ct.height))
+		return 0;
+	flush_pass();
+	id<MTLBlitCommandEncoder> b = blit_enc(cmd());
+
+	[b copyFromTexture:ct toTexture:g_pbr.before];
+	[b endEncoding];
+	g_pbr.before_at = g_serial;
+	g_pbr.before_from = ct;
+	return 1;
+}
+
+/*
+ * The mirror reflects the frame as it is before the first blended draw. That
+ * one copy also shows what the jets and foam add later.
+ */
+static void pond_before(const GfxDraw *d)
+{
+	if (!pond_mirror() || !d->pipe.blend || d->vs.rhw || g_rt_face ||
+	    g_rt_level || !g_rt || g_rt != g_pbr.zone_target)
+		return;
+	if (g_pbr.before_at != g_serial) {
+		if (!pond_ready(g_rt) || !pond_visible() ||
+		    !pond_copy(g_rt->tex))
+			return;
+		memset(g_pbr.tint, 0, sizeof(g_pbr.tint));
+		g_pbr.tint_keep = 1;
+	}
+	pond_tint(d);
+}
+
 static void pond_reflections(GfxTex *color)
 {
 	const GfxWorldFrame *f = &g_pbr.frame;
 	const struct GfxPbrWater *water = &g_pbr.surface;
+	int mirror = pond_mirror();
 
-	if (!pond_ready(color))
+	if (!pond_ready(color) || (mirror && !pond_visible()))
 		return;
 	@autoreleasepool {
 		id<MTLTexture> ct = color->tex;
 		id<MTLTexture> depth = color->depth_world ?: color->depth_seen;
 
-		flush_pass();
-		id<MTLBlitCommandEncoder> b = blit_enc(cmd());
+		if (mirror) {
+			if (g_pbr.before_at != g_serial ||
+			    g_pbr.before_from != ct) {
+				if (!pond_copy(ct))
+					return;
+				memset(g_pbr.tint, 0, sizeof(g_pbr.tint));
+				g_pbr.tint_keep = 1;
+			}
+			flush_pass();
+		} else {
+			flush_pass();
+			id<MTLBlitCommandEncoder> b = blit_enc(cmd());
 
-		[b copyFromTexture:ct
-			     sourceSlice:0
-			     sourceLevel:0
-			       toTexture:g_fx.wcol
-			destinationSlice:0
-			destinationLevel:0
-			      sliceCount:1
-			      levelCount:1];
-		[b endEncoding];
+			[b copyFromTexture:ct
+				     sourceSlice:0
+				     sourceLevel:0
+				       toTexture:g_fx.wcol
+				destinationSlice:0
+				destinationLevel:0
+				      sliceCount:1
+				      levelCount:1];
+			[b endEncoding];
+		}
 		MTLRenderPassDescriptor *rp =
 			[MTLRenderPassDescriptor renderPassDescriptor];
 
@@ -139,10 +260,17 @@ static void pond_reflections(GfxTex *color)
 			vp.originY = g_up.jit[1];
 		}
 		[e setViewport:vp];
-		[e setRenderPipelineState:g_pbr.surface_pipe];
+		[e setRenderPipelineState:pond_pipeline(ct.pixelFormat)];
 		[e setVertexBuffer:g_pbr.shoreline offset:0 atIndex:0];
 		[e setVertexBytes:&u length:sizeof(u) atIndex:1];
-		reflection_set(e, 0, g_fx.wcol, depth);
+		reflection_set(e, 0, mirror ? g_pbr.before : g_fx.wcol, depth);
+		if (mirror) {
+			float tint[8] = { g_pbr.tint[0], g_pbr.tint[1],
+					  g_pbr.tint[2], g_pbr.tint[3],
+					  g_pbr.tint_keep };
+
+			[e setFragmentBytes:tint length:sizeof(tint) atIndex:6];
+		}
 		for (uint32_t i = 0; i < water->nstrips; i++) {
 			const struct GfxPbrWaterStrip *s = &water->strips[i];
 

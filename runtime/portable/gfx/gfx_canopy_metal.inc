@@ -1,5 +1,7 @@
 /* Static foliage buffers shared by the scene and the sun maps. */
 #include "gfx_canopy.h"
+#include "gfx_hems.h"
+#include "gfx_trunks.h"
 
 /* Store the bend stream first so the floats stay aligned. */
 #define CANOPY_STRIDE (sizeof(simd_float4) + sizeof(struct canopy_vertex))
@@ -45,13 +47,41 @@ static const uint8_t *canopy_mask(GfxTex *t)
 	return mask;
 }
 
+static int canopy_taper_enabled(const GfxWorldItem *it)
+{
+	const char *setting;
+
+	if (g_pbr.zone != 123 || it->tex->pbr_hash != 0x9666e00531b5424bull ||
+	    (it->mesh_hash != 0x308d3b5ef6716133ull &&
+	     it->mesh_hash != 0xdacd761849009f20ull))
+		return 0;
+	setting = getenv("FFXI_PBR_FROND_TAPER");
+	return setting && atoi(setting);
+}
+
+/* Windurst's crowns share one branch sheet and one card layout. */
+static int crown_enabled(const GfxWorldItem *it)
+{
+	const char *setting;
+
+	if (it->tex->pbr_hash != 0xdd6ef08abaf7efbbull ||
+	    !(it->flags & GFX_WORLD_ATEST) ||
+	    (it->mesh_hash != 0x4bd73dbe3f0367f2ull &&
+	     it->mesh_hash != 0x661841ba56877694ull &&
+	     it->mesh_hash != 0xdaee74dcd617c47dull))
+		return 0;
+	setting = getenv("FFXI_PBR_CROWNS");
+	return setting && atoi(setting);
+}
+
 /*
  * Size both buffers before allocating. Oversized meshes use the game's
  * vertices. Mixed sheets keep their non-plant triangles intact.
  */
 static void canopy_surface(struct canopy_mesh *mesh,
 			   const struct canopy_vertex *src, uint32_t count,
-			   int strip, const struct GfxPbrMatParams *m)
+			   int strip, const struct GfxPbrMatParams *m,
+			   int taper, const struct hem_set *hems)
 {
 	uint32_t nv = 0, ni = 0, steps = (m->flags & PBR_FROND) ? 8 : 4;
 	uint32_t stems = 0, other = 0;
@@ -101,24 +131,33 @@ static void canopy_surface(struct canopy_mesh *mesh,
 	nv = 0;
 	for (uint32_t i = 0; i < count; i++) {
 		const struct canopy_vertex *v = src + (strip ? i : i * 3);
+		const struct hem *hem;
 		uint32_t n;
 
 		if (!(canopy_area(v) > 0))
 			continue;
 		n = canopy_inside(v, box) ? steps : 1;
+		hem = n > 1 ? hem_above(hems, v, box) : NULL;
 		canopy_subdivide(vertices + nv, indices, nv, v, n,
 				 strip && (i & 1));
 		for (uint32_t j = 0; j < (n + 1) * (n + 2) / 2; j++, nv++) {
-			offset[nv] =
-				n == 1 ? (simd_float4){ 0 } :
-					 canopy_offset(vertices + nv, box,
-						       m->flags & PBR_MOSS,
-						       m->flags & PBR_FROND);
+			if (n == 1)
+				offset[nv] = (simd_float4){ 0 };
+			else if (taper)
+				offset[nv] = canopy_taper(vertices + nv);
+			else
+				offset[nv] = canopy_offset(
+					vertices + nv, box, m->flags & PBR_MOSS,
+					m->flags & PBR_FROND);
+			if (hem)
+				offset[nv] +=
+					hem_moss(hems, hem, vertices + nv);
 		}
 		indices += n * n * 3;
 	}
 	mesh->vb = vb;
 	mesh->ib = ib;
+	mesh->taper = taper;
 }
 
 static void canopy_shoots(struct canopy_mesh *mesh,
@@ -164,6 +203,97 @@ static void canopy_shoots(struct canopy_mesh *mesh,
 	free(motion);
 }
 
+/* Seed strands before changing the triangle order on mixed tree sheets. */
+static void canopy_trunk(struct canopy_mesh *mesh)
+{
+	const char *enabled = getenv("FFXI_PBR_TRUNKS");
+	uint32_t nv = mesh->vb.length / CANOPY_STRIDE;
+	uint32_t ni = mesh->ib.length / sizeof(uint16_t);
+	const simd_float4 *old = mesh->vb.contents;
+	const struct canopy_vertex *src = (const void *)(old + nv);
+	struct trunk_band band;
+
+	if (!enabled || !atoi(enabled) || nv + TRUNK_VERTICES > 65536 ||
+	    !trunk_fit(&band, src, mesh->ib.contents, ni))
+		return;
+	id<MTLBuffer> vb = [g_dev
+		newBufferWithLength:(nv + TRUNK_VERTICES) * CANOPY_STRIDE
+			    options:MTLResourceStorageModeShared];
+	id<MTLBuffer> ib = [g_dev
+		newBufferWithLength:(ni + TRUNK_INDICES) * sizeof(uint16_t)
+			    options:MTLResourceStorageModeShared];
+
+	if (!vb || !ib) {
+		[vb release];
+		[ib release];
+		return;
+	}
+	simd_float4 *offset = vb.contents;
+	struct canopy_vertex *v = (void *)(offset + nv + TRUNK_VERTICES);
+
+	memcpy(offset, old, nv * sizeof(*offset));
+	memcpy(v, src, nv * sizeof(*v));
+	memcpy(ib.contents, mesh->ib.contents, mesh->ib.length);
+	trunk_expand(&band, v, offset, ib.contents, nv, ni);
+	[mesh->vb release];
+	[mesh->ib release];
+	mesh->vb = vb;
+	mesh->ib = ib;
+}
+
+static int limb_curve_enabled(const GfxWorldItem *it)
+{
+	const char *setting;
+
+	if (!trunk_reviewed(it->tex->pbr_hash, it->mesh_hash))
+		return 0;
+	setting = getenv("FFXI_PBR_LIMB_CURVE");
+	return setting && atoi(setting);
+}
+
+/* Seed strands first. New faces would change their random order. */
+static void canopy_limbs(struct canopy_mesh *mesh, const struct hem_set *hems,
+			 const float *box)
+{
+	uint32_t nv = mesh->vb.length / CANOPY_STRIDE;
+	uint32_t ni = mesh->ib.length / sizeof(uint16_t);
+	uint32_t vmax = nv + ni / 3 * HEM_VERTICES;
+	uint32_t imax = ni + ni / 3 * HEM_INDICES;
+	const simd_float4 *old = mesh->vb.contents;
+	simd_float4 *offset = malloc(vmax * sizeof(*offset));
+	struct canopy_vertex *v = malloc(vmax * sizeof(*v));
+	uint16_t *index = malloc(imax * sizeof(*index));
+	id<MTLBuffer> vb = nil, ib = nil;
+
+	if (!offset || !v || !index || vmax > 65536)
+		goto out;
+	memcpy(offset, old, nv * sizeof(*offset));
+	memcpy(v, old + nv, nv * sizeof(*v));
+	memcpy(index, mesh->ib.contents, mesh->ib.length);
+	if (!hem_split(hems, box, v, offset, index, &nv, &ni))
+		goto out;
+	vb = [g_dev newBufferWithLength:nv * CANOPY_STRIDE
+				options:MTLResourceStorageModeShared];
+	ib = [g_dev newBufferWithBytes:index
+				length:ni * sizeof(*index)
+			       options:MTLResourceStorageModeShared];
+	if (!vb || !ib) {
+		[vb release];
+		[ib release];
+		goto out;
+	}
+	memcpy(vb.contents, offset, nv * sizeof(*offset));
+	memcpy((simd_float4 *)vb.contents + nv, v, nv * sizeof(*v));
+	[mesh->vb release];
+	[mesh->ib release];
+	mesh->vb = vb;
+	mesh->ib = ib;
+out:
+	free(offset);
+	free(v);
+	free(index);
+}
+
 static int canopy_near(const GfxWorldItem *it, const float *world,
 		       const float *eye)
 {
@@ -190,6 +320,7 @@ static struct canopy_mesh *canopy_prepare(const GfxWorldItem *it,
 	struct canopy_mesh *mesh = &vb->canopy;
 	const struct canopy_vertex *src;
 	const uint8_t *mask = NULL;
+	struct hem_set hems;
 	uint32_t total = vb->size / sizeof(*src);
 	int strip = it->prim == GFX_TRIANGLESTRIP;
 
@@ -214,15 +345,27 @@ static struct canopy_mesh *canopy_prepare(const GfxWorldItem *it,
 	}
 	src += it->first;
 	canopy_release(mesh);
-	canopy_surface(mesh, src, it->count, strip, m);
+	hems.count = 0;
+	if (limb_curve_enabled(it))
+		hem_collect(&hems, src, it->count, strip, m->canopy);
+	canopy_surface(mesh, src, it->count, strip, m,
+		       (m->flags & PBR_FROND) && canopy_taper_enabled(it),
+		       &hems);
 	if (mask)
 		canopy_shoots(mesh, src, it, m, mask);
+	if (mesh->vb && hems.count)
+		canopy_limbs(mesh, &hems, m->canopy);
+	if (mesh->vb && trunk_reviewed(it->tex->pbr_hash, it->mesh_hash))
+		canopy_trunk(mesh);
 	mesh->hash = it->tex->pbr_hash;
 	mesh->first = it->first;
 	mesh->count = it->count;
 	mesh->prim = it->prim;
 	return mesh;
 }
+
+/* Opaque draws have no moss. The decks use this value to fade their gaps. */
+#define WORLD_DECK 2
 
 struct world_draw_state {
 	uint32_t inst, flags, moss, style;

@@ -18,6 +18,7 @@ import tempfile
 import numpy as np
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+from pbr import geometry_arcade  # pylint: disable=wrong-import-position
 from pbr import geometry_arch  # pylint: disable=wrong-import-position
 from pbr import geometry_bevel  # pylint: disable=wrong-import-position
 from pbr import geometry_arches  # pylint: disable=wrong-import-position
@@ -31,7 +32,7 @@ from pbr import geometry_windurst  # pylint: disable=wrong-import-position
 from pbr import pbr_zone_export as zone  # pylint: disable=wrong-import-position
 
 _GROUPS = {
-    230: geometry_sandoria.GROUPS,
+    230: (*geometry_sandoria.GROUPS, *geometry_arcade.GROUPS),
     235: (*geometry_arches.GROUPS, geometry_columns.PAIRS[:2],
           geometry_columns.PAIRS[2:4], geometry_rails.PAIRS[:2]),
     238: geometry_windurst.WATERS_GROUPS,

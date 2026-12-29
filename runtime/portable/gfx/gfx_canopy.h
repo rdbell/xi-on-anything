@@ -195,6 +195,26 @@ static simd_float3 canopy_sin(simd_float3 p)
 	return (simd_float3){ sinf(p.x), sinf(p.y), sinf(p.z) };
 }
 
+/* The pale blade spans columns 39 to 79. Its rib ends on row 159. */
+static simd_float4 canopy_taper(const struct canopy_vertex *v)
+{
+	float x = (128 * v->uv[0] - 59) / 20;
+	float t = (256 * v->uv[1] - 1) / 158;
+	float tip = 1 - t;
+	float base = t * t;
+	float wave = sinf(10 * t + .7f * v->pos[0] + .33f * v->pos[2]);
+	float curl = (.05f + .02f * wave) * x * x - .065f * sinf(3.14f * t);
+	simd_float3 n, d;
+
+	memcpy(&n, v->nrm, 12);
+	curl += .06f * tip * tip * (.4f + wave);
+	d = n * curl * fminf(1, tip * 3);
+	/* Seat the narrow end of the cutout below the soil. */
+	d += (simd_float3){ .08f * x * n.z, .095f, -.08f * x * n.x } *
+	     (base * base);
+	return (simd_float4){ d.x, d.y, d.z, tip * tip };
+}
+
 /* Local displacement and wind weight. Keep hanging strips on the limb. */
 static simd_float4 canopy_offset(const struct canopy_vertex *v,
 				 const float *box, int moss, int frond)

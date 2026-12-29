@@ -32,6 +32,8 @@ enum {
 	PBR_PALM = 1u << 21,
 	PBR_MASONRY = 1u << 22,
 	PBR_DOOR_BEVEL_MASK = 1u << 23,
+	PBR_SOURCE_CUTOUT = 1u << 24,
+	PBR_PAINTED_SHADE = 1u << 27,
 };
 
 enum GfxPbrFmt {

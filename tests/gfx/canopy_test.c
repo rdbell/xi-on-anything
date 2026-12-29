@@ -260,6 +260,33 @@ static void test_attachment(void)
 	}
 }
 
+static void test_frond_taper(void)
+{
+	struct canopy_vertex v = {
+		.nrm = { 0, 0, -1 },
+		.color = { 120, 128, 100, 255 },
+		.uv = { 59.f / 128, 159.f / 256 },
+	};
+	simd_float4 root = canopy_taper(&v);
+
+	CHECK(root.x == 0 && root.z == 0 && root.w == 0);
+	CHECK(root.y > 0 && root.y < .1f);
+	CHECK(v.color[0] == 120 && v.color[1] == 128 && v.color[2] == 100);
+	CHECK(v.color[3] == 255);
+	for (int side = -1; side <= 1; side += 2) {
+		simd_float4 edge;
+		struct canopy_vertex margin = v;
+
+		margin.uv[0] = (59 + side * 20) / 128.f;
+		edge = canopy_taper(&margin);
+		CHECK(!memcmp(v.color, margin.color, sizeof(v.color)));
+		CHECK(edge.x * side < 0 && fabsf(edge.x) < .1f);
+		CHECK(edge.y == root.y && edge.z == 0 && edge.w == 0);
+	}
+	v.uv[1] = 1.f / 256;
+	CHECK(canopy_taper(&v).w == 1);
+}
+
 static void test_bounds(void)
 {
 	struct canopy_bounds b[2];
@@ -296,6 +323,7 @@ int main(void)
 	}
 	test_seeds();
 	test_attachment();
+	test_frond_taper();
 	test_bounds();
 	test_mask();
 	test_fringe();
