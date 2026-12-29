@@ -21,6 +21,7 @@ DEP_FILES = (
     os.path.join(PBR_DIR, 'pbr_dat.h'),
     os.path.join(PBR_DIR, 'pbr_classify.h'),
     os.path.join(PBR_DIR, 'pbr_synth.h'),
+    os.path.join(ROOT, 'third_party', 'stb', 'stb_image.h'),
 )
 
 

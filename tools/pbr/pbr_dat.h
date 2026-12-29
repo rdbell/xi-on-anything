@@ -272,7 +272,7 @@ static uint32_t dat_zone_fid(uint32_t zone_id)
 	if (zone_id >= 1u && zone_id <= 255u)
 		return 100u + zone_id;
 	if (zone_id >= 256u && zone_id <= 299u)
-		return 83956u + (zone_id - 256u);
+		return 83891u + (zone_id - 256u);
 	return 0u;
 }
 

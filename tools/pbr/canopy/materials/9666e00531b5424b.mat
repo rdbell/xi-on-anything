@@ -1,0 +1,8 @@
+# model/yu_w01c
+normal_scale=0.62
+spec_boost=0.24
+sheen=0.05
+keep_alpha=1
+foliage=1
+canopy=frond 0 0 .625 .625
+bark=palm 0 0.625 1 1

@@ -8,6 +8,9 @@
  */
 #ifndef _WIN32
 #define _POSIX_C_SOURCE 200809L
+#ifdef __APPLE__
+#define _DARWIN_C_SOURCE
+#endif
 #endif
 
 #include <ctype.h>
@@ -29,6 +32,24 @@
 #include <sys/stat.h>
 #include <time.h>
 #include <unistd.h>
+#endif
+
+#if defined(__clang__)
+#pragma clang diagnostic push
+#pragma clang diagnostic ignored "-Wunused-function"
+#elif defined(__GNUC__)
+#pragma GCC diagnostic push
+#pragma GCC diagnostic ignored "-Wunused-function"
+#endif
+#define STB_IMAGE_STATIC
+#define STB_IMAGE_IMPLEMENTATION
+#define STBI_ONLY_PNG
+#define STBI_MAX_DIMENSIONS 4096
+#include "../../third_party/stb/stb_image.h"
+#if defined(__clang__)
+#pragma clang diagnostic pop
+#elif defined(__GNUC__)
+#pragma GCC diagnostic pop
 #endif
 
 #include "pbr_synth.h"
@@ -346,6 +367,21 @@ static int hset_insert(struct hash_set *hs, uint64_t key)
 	return 1;
 }
 
+static int hset_has(const struct hash_set *hs, uint64_t key)
+{
+	size_t s;
+
+	if (!hs->cap)
+		return 0;
+	s = hset_slot(key, hs->cap);
+	while (hs->keys[s]) {
+		if (hs->keys[s] == key)
+			return 1;
+		s = (s + 1u) & (hs->cap - 1u);
+	}
+	return 0;
+}
+
 static void hset_free(struct hash_set *hs)
 {
 	free(hs->keys);
@@ -364,11 +400,53 @@ struct cook_batch {
 	size_t count;
 	size_t next;
 	const char *mats_dir;
+	const char *art_dir;
 	uint32_t scale;
 	struct cook_mutex mu;
 	size_t cooked;
 	size_t failed;
 };
+
+/* A painted replacement supplies RGB only. The game owns the alpha mask. */
+static int cook_material(struct cook_batch *b, const struct cook_job *job)
+{
+	const struct pbr_dat_tex *t = &job->tex;
+	struct pbr_dat_tex art = { 0 };
+	int ok;
+
+	if (b->art_dir) {
+		char path[1024];
+		int w, h, n;
+		FILE *file;
+
+		n = snprintf(path, sizeof(path), "%s/%016llx.png", b->art_dir,
+			     (unsigned long long)t->hash);
+		if (n < 0 || (size_t)n >= sizeof(path))
+			return 0;
+		file = fopen(path, "rb");
+		if (file) {
+			art.rgba = stbi_load_from_file(file, &w, &h, NULL,
+						       STBI_rgb_alpha);
+			fclose(file);
+			if (!art.rgba || w < (int)t->w || h < (int)t->h ||
+			    w % t->w || h % t->h || w / t->w != h / t->h ||
+			    w / t->w > 8) {
+				fprintf(stderr, "Invalid art %s\n", path);
+				stbi_image_free(art.rgba);
+				return 0;
+			}
+			art.w = w;
+			art.h = h;
+		} else if (errno != ENOENT) {
+			perror(path);
+			return 0;
+		}
+	}
+	ok = synth_cook_material(t, &job->ci, b->mats_dir, b->scale,
+				 art.rgba ? &art : NULL);
+	stbi_image_free(art.rgba);
+	return ok;
+}
 
 static void cook_worker_run(struct cook_batch *b)
 {
@@ -383,8 +461,7 @@ static void cook_worker_run(struct cook_batch *b)
 		cook_mutex_unlock(&b->mu);
 		if (idx >= b->count)
 			break;
-		ok = synth_cook_material(&b->jobs[idx].tex, &b->jobs[idx].ci,
-					 b->mats_dir, b->scale);
+		ok = cook_material(b, &b->jobs[idx]);
 		cook_mutex_lock(&b->mu);
 		if (ok)
 			b->cooked++;
@@ -471,6 +548,7 @@ struct cook_cfg {
 	const char *out_dir;
 	const char *pack_name;
 	const char *report_path;
+	const char *source_dir;
 	int priority;
 	uint32_t scale;
 	int njobs;
@@ -478,12 +556,36 @@ struct cook_cfg {
 	int want_chars;
 	int dry_run;
 	int force;
+	int compact;
+	int reconstruct;
 };
+
+static const struct {
+	const char *name;
+	enum pbr_mortar mortar;
+	enum pbr_mat_class finish;
+} surfaces[] = {
+	{ "--light-mortar", MORTAR_LIGHT, MAT_SKIP },
+	{ "--masked-mortar", MORTAR_LIGHT, MAT_TRIM },
+	{ "--dark-mortar", MORTAR_DARK, MAT_SKIP },
+	{ "surface", MORTAR_NONE, MAT_CLASS_COUNT },
+	{ "foliage", MORTAR_NONE, MAT_FOLIAGE },
+	{ "wood", MORTAR_NONE, MAT_WOOD },
+	{ "stone", MORTAR_NONE, MAT_STONE },
+	{ "tile", MORTAR_NONE, MAT_TILE },
+	{ "trim", MORTAR_NONE, MAT_TRIM },
+	{ "metal", MORTAR_NONE, MAT_METAL },
+	{ "cloth", MORTAR_NONE, MAT_CLOTH },
+};
+
+#define ARRAY_SIZE(a) (sizeof(a) / sizeof((a)[0]))
 
 struct cook_ctx {
 	struct cook_cfg cfg;
 	char mats_dir[768];
 	struct hash_set seen;
+	struct hash_set selected[ARRAY_SIZE(surfaces)];
+	size_t requested, matched;
 	struct cook_batch batch;
 	FILE *report;
 	size_t dats_scanned;
@@ -496,6 +598,40 @@ struct cook_ctx {
 	size_t tileable_count;
 };
 
+static void free_selection(struct cook_ctx *ctx)
+{
+	for (size_t i = 0; i < ARRAY_SIZE(surfaces); ++i)
+		hset_free(&ctx->selected[i]);
+}
+
+static size_t find_surface(const struct cook_ctx *ctx, uint64_t hash)
+{
+	for (size_t i = 0; i < ARRAY_SIZE(surfaces); ++i) {
+		if (hset_has(&ctx->selected[i], hash))
+			return i;
+	}
+	return ARRAY_SIZE(surfaces);
+}
+
+static int select_surface(struct cook_ctx *ctx, const char *kind, const char *s)
+{
+	uint64_t hash;
+
+	if (strlen(s) != 16 || strspn(s, "0123456789abcdefABCDEF") != 16)
+		return 0;
+	hash = strtoull(s, NULL, 16);
+	if (!hash || find_surface(ctx, hash) != ARRAY_SIZE(surfaces))
+		return 0;
+	for (size_t i = 0; i < ARRAY_SIZE(surfaces); ++i) {
+		if (!strcmp(kind, surfaces[i].name) &&
+		    hset_insert(&ctx->selected[i], hash)) {
+			ctx->requested++;
+			return 1;
+		}
+	}
+	return 0;
+}
+
 static const char *alpha_name(enum pbr_alpha_mode m)
 {
 	if (m == ALPHA_CUTOUT)
@@ -503,6 +639,24 @@ static const char *alpha_name(enum pbr_alpha_mode m)
 	if (m == ALPHA_SOFT)
 		return "soft";
 	return "opaque";
+}
+
+static int write_source(const char *dir, const struct pbr_dat_tex *tex)
+{
+	char path[768];
+	size_t pixels = (size_t)tex->w * tex->h;
+	FILE *f;
+	int n, ok;
+
+	n = snprintf(path, sizeof(path), "%s/%016llx.rgba", dir,
+		     (unsigned long long)tex->hash);
+	if (n < 0 || (size_t)n >= sizeof(path))
+		return 0;
+	f = fopen(path, "wb");
+	if (!f)
+		return 0;
+	ok = fwrite(tex->rgba, 4, pixels, f) == pixels;
+	return !fclose(f) && ok;
 }
 
 static int on_dat_tex(struct pbr_dat_tex *tex, void *vctx)
@@ -515,6 +669,31 @@ static int on_dat_tex(struct pbr_dat_tex *tex, void *vctx)
 		return 1;
 	ctx->tex_unique++;
 	pbr_classify_tex(tex, &ci);
+	if (ctx->requested) {
+		size_t i = find_surface(ctx, tex->hash);
+		int masked = 0;
+
+		if (i == ARRAY_SIZE(surfaces))
+			return 1;
+		if (surfaces[i].mortar) {
+			masked = surfaces[i].finish == MAT_TRIM;
+			if (masked && (ci.alpha_mode != ALPHA_CUTOUT ||
+				       ci.cls != MAT_TRIM))
+				return 1;
+			if (!synth_masonry_preset(&ci, tex, surfaces[i].mortar))
+				return 1;
+		} else if (surfaces[i].finish == MAT_CLASS_COUNT) {
+			if (!synth_surface_preset(&ci, tex))
+				return 1;
+		} else if (!synth_detail_preset(&ci, tex, surfaces[i].finish)) {
+			return 1;
+		}
+		ci.compact = ctx->cfg.compact;
+		ci.reconstruct = ctx->cfg.reconstruct &&
+				 (ci.alpha_mode == ALPHA_OPAQUE || masked) &&
+				 (ci.mortar || surfaces[i].finish == MAT_STONE);
+		ctx->matched++;
+	}
 	ctx->class_counts[ci.cls]++;
 	if (ci.tileable)
 		ctx->tileable_count++;
@@ -526,6 +705,12 @@ static int on_dat_tex(struct pbr_dat_tex *tex, void *vctx)
 			ci.preset.name, alpha_name(ci.alpha_mode), ci.tileable,
 			ci.tile_h, ci.tile_v, ci.preset.pom_scale,
 			ci.preset.wet_zone);
+	}
+	if (ctx->cfg.source_dir && !write_source(ctx->cfg.source_dir, tex)) {
+		fprintf(stderr, "Failed to export %016llx.rgba\n",
+			(unsigned long long)tex->hash);
+		ctx->batch.failed++;
+		return 1;
 	}
 	if (ci.cls == MAT_SKIP) {
 		ctx->tex_skipped++;
@@ -677,9 +862,56 @@ static int write_pack_json(const struct cook_cfg *cfg)
 	return 1;
 }
 
+static const char encode_usage[] =
+	"  --encode-dds albedo|normal|orm IN.png OUT.dds [--skip-mips 0|1|2]\n";
+
+static int encode_map(int argc, char **argv)
+{
+	int w, h, ok, normal, skip = 0;
+	uint8_t *rgba;
+	FILE *out;
+
+	if ((argc != 5 && argc != 7) ||
+	    (strcmp(argv[2], "normal") && strcmp(argv[2], "albedo") &&
+	     strcmp(argv[2], "orm"))) {
+		fputs(encode_usage, stderr);
+		return 1;
+	}
+	if (argc == 7) {
+		if (strcmp(argv[5], "--skip-mips") || strlen(argv[6]) != 1 ||
+		    argv[6][0] < '0' || argv[6][0] > '2') {
+			fputs(encode_usage, stderr);
+			return 1;
+		}
+		skip = argv[6][0] - '0';
+	}
+	normal = !strcmp(argv[2], "normal");
+	rgba = stbi_load(argv[3], &w, &h, NULL, STBI_rgb_alpha);
+	if (!rgba) {
+		fprintf(stderr, "Cannot read PNG %s\n", argv[3]);
+		return 1;
+	}
+	out = fopen(argv[4], "wbx");
+	if (!out) {
+		perror(argv[4]);
+		stbi_image_free(rgba);
+		return 1;
+	}
+	ok = synth_encode_dds(out, rgba, w, h, normal,
+			      normal ? MIP_NORMAL : MIP_AVERAGE, skip);
+	stbi_image_free(rgba);
+	if (fclose(out) || !ok) {
+		fprintf(stderr, "Cannot write DDS %s\n", argv[4]);
+		remove(argv[4]);
+		return 1;
+	}
+	return 0;
+}
+
 static void print_usage(FILE *f)
 {
 	fprintf(f, "Usage: pbr_cook [options]\n");
+	fputs(encode_usage, f);
 	fprintf(f, "  --game <dir>      FFXI install directory\n");
 	fprintf(f, "  --out <dir>       Output PBR pack directory\n");
 	fprintf(f,
@@ -692,12 +924,26 @@ static void print_usage(FILE *f)
 	fprintf(f,
 		"  --scale <1|2>     Upscale factor (default 2, max 1024px)\n");
 	fprintf(f,
+		"  --light-mortar H  Select a tile with pale joints by hash\n"
+		"  --dark-mortar H   Select a tile with dark joints by hash\n"
+		"  --masked-mortar H Select a masked wall with pale joints\n"
+		"  --detail KIND H   Wood, stone, tile, trim, metal or cloth\n"
+		"                    Use surface for 4x detail or foliage\n"
+		"                    for 4x leaf cutouts\n"
+		"                    Repeat to cook only selected materials\n"
+		"                    Up to 8x for selections (max 4096px)\n"
+		"  --reconstruct-stone  Separate baked light and roughness\n"
+		"                    for opaque stone and reviewed masked walls\n"
+		"  --compact         Reduce selected normal and ORM maps\n"
+		"  --art-dir DIR     Optional RGB art for selections, H.png\n");
+	fprintf(f,
 		"  --jobs <N>        Worker thread count (default CPU count)\n");
 	fprintf(f,
 		"  --name <str>      pack.json name (default pbr-baseline)\n");
 	fprintf(f, "  --priority <int>  pack.json priority (default 10)\n");
 	fprintf(f,
 		"  --report <tsv>    Write per-texture classification TSV\n");
+	fprintf(f, "  --source-dir DIR  Save H.rgba during a dry run\n");
 	fprintf(f,
 		"  --dry-run         Classify only, write no DDS/.mat files\n");
 	fprintf(f, "  --force           Overwrite existing cooked materials\n");
@@ -710,7 +956,10 @@ int main(int argc, char **argv)
 	struct path_list scanned_dats;
 	const char *zones_spec = NULL;
 	double t0 = cook_now_sec();
+	int status = 1;
 
+	if (argc > 1 && !strcmp(argv[1], "--encode-dds"))
+		return encode_map(argc, argv);
 	memset(&ctx, 0, sizeof(ctx));
 	memset(&explicit_dats, 0, sizeof(explicit_dats));
 	memset(&scanned_dats, 0, sizeof(scanned_dats));
@@ -724,7 +973,8 @@ int main(int argc, char **argv)
 
 		if (!strcmp(a, "-h") || !strcmp(a, "--help")) {
 			print_usage(stdout);
-			return 0;
+			status = 0;
+			goto out;
 		} else if (!strcmp(a, "--game") && i + 1 < argc) {
 			ctx.cfg.game_dir = argv[++i];
 		} else if (!strcmp(a, "--out") && i + 1 < argc) {
@@ -737,6 +987,32 @@ int main(int argc, char **argv)
 			ctx.cfg.all_zones = 1;
 		} else if (!strcmp(a, "--chars")) {
 			ctx.cfg.want_chars = 1;
+		} else if (!strcmp(a, "--art-dir") && i + 1 < argc) {
+			ctx.batch.art_dir = argv[++i];
+		} else if (!strcmp(a, "--reconstruct-stone")) {
+			ctx.cfg.reconstruct = 1;
+		} else if (!strcmp(a, "--compact")) {
+			ctx.cfg.compact = 1;
+		} else if (!strcmp(a, "--light-mortar") ||
+			   !strcmp(a, "--dark-mortar") ||
+			   !strcmp(a, "--masked-mortar") ||
+			   !strcmp(a, "--detail")) {
+			const char *kind = a;
+
+			if (!strcmp(a, "--detail")) {
+				if (i + 1 >= argc || argv[i + 1][0] == '-') {
+					fprintf(stderr,
+						"Missing detail kind\n");
+					goto out;
+				}
+				kind = argv[++i];
+			}
+			if (i + 1 >= argc ||
+			    !select_surface(&ctx, kind, argv[++i])) {
+				fprintf(stderr, "Invalid selection: %s %s\n",
+					kind, argv[i]);
+				goto out;
+			}
 		} else if (!strcmp(a, "--scale") && i + 1 < argc) {
 			int s = atoi(argv[++i]);
 
@@ -755,6 +1031,8 @@ int main(int argc, char **argv)
 			ctx.cfg.priority = atoi(argv[++i]);
 		} else if (!strcmp(a, "--report") && i + 1 < argc) {
 			ctx.cfg.report_path = argv[++i];
+		} else if (!strcmp(a, "--source-dir") && i + 1 < argc) {
+			ctx.cfg.source_dir = argv[++i];
 		} else if (!strcmp(a, "--dry-run")) {
 			ctx.cfg.dry_run = 1;
 		} else if (!strcmp(a, "--force")) {
@@ -762,37 +1040,50 @@ int main(int argc, char **argv)
 		} else {
 			fprintf(stderr, "pbr_cook: unknown option '%s'\n", a);
 			print_usage(stderr);
-			path_list_free(&explicit_dats);
-			return 1;
+			goto out;
 		}
 	}
 
+	if (ctx.cfg.reconstruct && !ctx.requested) {
+		fprintf(stderr, "--reconstruct-stone needs a selection\n");
+		goto out;
+	}
+	if (ctx.cfg.compact && !ctx.requested) {
+		fprintf(stderr, "--compact needs a selection\n");
+		goto out;
+	}
+	if (ctx.batch.art_dir &&
+	    (!ctx.requested || !cook_is_dir(ctx.batch.art_dir))) {
+		fprintf(stderr, "--art-dir needs a folder and a selection\n");
+		goto out;
+	}
+	if (ctx.cfg.source_dir &&
+	    (!ctx.cfg.dry_run || !cook_is_dir(ctx.cfg.source_dir))) {
+		fprintf(stderr, "--source-dir needs --dry-run and a folder\n");
+		goto out;
+	}
 	if (!zones_spec && !ctx.cfg.all_zones && !ctx.cfg.want_chars &&
 	    !explicit_dats.count) {
 		fprintf(stderr,
 			"pbr_cook: pass --zones, --all-zones, --chars, or --dat\n");
 		print_usage(stderr);
-		path_list_free(&explicit_dats);
-		return 1;
+		goto out;
 	}
 	if ((zones_spec || ctx.cfg.all_zones || ctx.cfg.want_chars) &&
 	    !ctx.cfg.game_dir) {
 		fprintf(stderr, "pbr_cook: --game <dir> is required\n");
-		path_list_free(&explicit_dats);
-		return 1;
+		goto out;
 	}
 	if (!ctx.cfg.dry_run && !ctx.cfg.out_dir) {
 		fprintf(stderr,
 			"pbr_cook: --out <dir> is required unless --dry-run\n");
-		path_list_free(&explicit_dats);
-		return 1;
+		goto out;
 	}
 	if (zones_spec &&
 	    !parse_zone_list(zones_spec, ctx.cfg.game_dir, &explicit_dats)) {
 		fprintf(stderr, "pbr_cook: invalid --zones list '%s'\n",
 			zones_spec);
-		path_list_free(&explicit_dats);
-		return 1;
+		goto out;
 	}
 
 	if (!ctx.cfg.dry_run) {
@@ -801,14 +1092,12 @@ int main(int argc, char **argv)
 		if (!cook_mkdir_p(ctx.mats_dir)) {
 			fprintf(stderr, "pbr_cook: failed to create %s\n",
 				ctx.mats_dir);
-			path_list_free(&explicit_dats);
-			return 1;
+			goto out;
 		}
 		if (!write_pack_json(&ctx.cfg)) {
 			fprintf(stderr,
 				"pbr_cook: failed to write pack.json\n");
-			path_list_free(&explicit_dats);
-			return 1;
+			goto out;
 		}
 	}
 	if (ctx.cfg.report_path) {
@@ -816,8 +1105,7 @@ int main(int argc, char **argv)
 		if (!ctx.report) {
 			fprintf(stderr, "pbr_cook: failed to open report %s\n",
 				ctx.cfg.report_path);
-			path_list_free(&explicit_dats);
-			return 1;
+			goto out;
 		}
 		fprintf(ctx.report,
 			"hash\tdat\tcat\tname\tw\th\tclass\talpha\ttileable\ttile_h\ttile_v\tpom\twet\n");
@@ -855,6 +1143,11 @@ int main(int argc, char **argv)
 	if (ctx.report)
 		fclose(ctx.report);
 
+	if (ctx.matched != ctx.requested) {
+		fprintf(stderr, "pbr_cook: matched %zu of %zu selections\n",
+			ctx.matched, ctx.requested);
+		ctx.batch.failed += ctx.requested - ctx.matched;
+	}
 	fprintf(stderr,
 		"pbr_cook: dats=%zu matched=%zu tex=%zu unique=%zu cooked=%zu cached=%zu skipped=%zu failed=%zu tileable=%zu time=%.2fs\n",
 		ctx.dats_scanned, ctx.dats_matched, ctx.tex_total,
@@ -869,8 +1162,11 @@ int main(int argc, char **argv)
 	}
 	fprintf(stderr, "\n");
 
+	status = ctx.batch.failed ? 1 : 0;
+out:
+	free_selection(&ctx);
 	hset_free(&ctx.seen);
 	path_list_free(&explicit_dats);
 	path_list_free(&scanned_dats);
-	return ctx.batch.failed ? 1 : 0;
+	return status;
 }

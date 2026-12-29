@@ -1,0 +1,8 @@
+# model/jag_w01c
+normal_scale=0.62
+spec_boost=0.24
+sheen=0.05
+keep_alpha=1
+foliage=1
+canopy=moss 0 0 .5 .25
+bark=rough 0.5 0 0.75 0.75

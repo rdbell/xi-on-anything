@@ -1,0 +1,7 @@
+# model/yu_w17c
+normal_scale=0.62
+spec_boost=0.24
+sheen=0.05
+keep_alpha=1
+foliage=1
+canopy=frond 0 0 .75 .5

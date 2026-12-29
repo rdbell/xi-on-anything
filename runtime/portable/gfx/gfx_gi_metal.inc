@@ -68,14 +68,50 @@ static const char GI_KERNELS_MSL[] =
 	"  }\n"
 	"  return -1.0;\n"
 	"}\n"
-	"struct FI { float4x4 world, inv; uint first, count, prim, tri; uint flags, level, pad0, pad1; };\n"
+	"struct FI { float4x4 world, inv; uint first, count, prim, tri; uint flags, level, pad0, pad1; float4 canopy; };\n"
+	/*
+	 * Fit one triangle to the leaves at zone load. Its area follows the
+	 * covered fraction of 16 equal cells. Shift it towards their centre,
+	 * keeping it inside the original triangle. Rays stay opaque and the
+	 * structure needs no extra triangles. Leave bark and any triangles
+	 * that cross the edge of the leaf atlas region intact.
+	 */
+	"static void gi_cutout(thread float3* p, thread const float3* uv,\n"
+	"                      texture2d<float> mask, float4 box) {\n"
+	"  for (int k = 0; k < 3; ++k)\n"
+	"    if (!all(uv[k].xy >= box.xy) || !all(uv[k].xy <= box.zw)) return;\n"
+	"  constexpr sampler s(filter::linear, address::repeat);\n"
+	"  float3 sum = float3(0.0);\n"
+	"  int count = 0;\n"
+	"  for (int i = 0; i < 4; ++i) {\n"
+	"    for (int j = 0; j < 4; ++j) {\n"
+	"      float2 xy = (float2(i, j) + 1.0 / 3.0) * 0.25;\n"
+	"      if (i + j >= 4) xy = 1.0 - xy;\n"
+	"      float3 w = float3(1.0 - xy.x - xy.y, xy);\n"
+	"      float3 a = w.x * uv[0] + w.y * uv[1] + w.z * uv[2];\n"
+	"      if (4.0 * a.z * mask.sample(s, a.xy, level(0)).a > 96.0) {\n"
+	"        sum += w;\n"
+	"        ++count;\n"
+	"      }\n"
+	"    }\n"
+	"  }\n"
+	"  if (count == 16) return;\n"
+	"  if (!count) { p[1] = p[2] = p[0]; return; }\n"
+	"  float scale = sqrt(float(count) / 16.0);\n"
+	"  float3 b = max(sum / float(count) - scale / 3.0, 0.0);\n"
+	"  b *= (1.0 - scale) / (b.x + b.y + b.z);\n"
+	"  float3 offset = b.x * p[0] + b.y * p[1] + b.z * p[2];\n"
+	"  for (int k = 0; k < 3; ++k) p[k] = offset + scale * p[k];\n"
+	"}\n"
 	/*
 	 * Flattened zone: triangle t of an item in world space, with albedo and
 	 * normal. The normal faces the way the vertex normals do, with the
-	 * corners reordered to match. flags: 1 textured, 2 two-sided.
+	 * corners reordered to match. Flags: 1 textured, 2 two-sided, 4
+	 * canopy cutout.
 	 */
 	"kernel void gi_flatten(device const uchar* vb [[buffer(0)]], constant FI& I [[buffer(1)]],\n"
 	"                       device packed_float3* pos [[buffer(2)]], device uint2* attr [[buffer(3)]],\n"
+	"                       texture2d<float> mask [[texture(1)]],\n"
 	"                       texture2d<float> tx [[texture(0)]], uint t [[thread_position_in_grid]]) {\n"
 	"  if (t >= I.count) return;\n"
 	"  constexpr sampler rs(coord::normalized, filter::linear, mip_filter::linear, address::repeat);\n"
@@ -85,6 +121,7 @@ static const char GI_KERNELS_MSL[] =
 	"  float3 p[3], n = float3(0.0);\n"
 	"  float4 vc = float4(0.0), tc = float4(0.0);\n"
 	"  float2 uvc = float2(0.0);\n"
+	"  float3 cut[3];\n"
 	"  for (int k = 0; k < 3; ++k) {\n"
 	"    device const uchar* v = vb + vi[k] * 36u;\n"
 	"    device const float* f = (device const float*)v;\n"
@@ -93,6 +130,7 @@ static const char GI_KERNELS_MSL[] =
 	"    uchar4 c = *(device const uchar4*)(v + 24);\n"
 	"    vc += float4(c.z, c.y, c.x, c.w) / 255.0;\n"
 	"    float2 uv = float2(f[7], f[8]);\n"
+	"    cut[k] = float3(uv, float(c.w));\n"
 	"    uvc += uv;\n"
 	"    if (I.flags & 1u) tc += tx.sample(rs, uv, level(float(I.level)));\n"
 	"  }\n"
@@ -100,6 +138,7 @@ static const char GI_KERNELS_MSL[] =
 	"  if (I.flags & 1u) tc = (tc + tx.sample(rs, uvc, level(float(I.level)))) * 0.25;\n"
 	"  else tc = float4(0.5);\n"
 	"  vc /= 3.0;\n"
+	"  if (I.flags & 4u) gi_cutout(p, cut, mask, I.canopy);\n"
 	"  float3 fn = cross(p[1] - p[0], p[2] - p[0]);\n"
 	"  if (dot(fn, n) < 0.0) { float3 x = p[1]; p[1] = p[2]; p[2] = x; fn = -fn; }\n"
 	"  float fl = length(fn);\n"
@@ -594,6 +633,24 @@ static void gi_zone_poll(void)
 	gi_zone_done();
 }
 
+static int gi_canopy(const GfxWorldItem *it, const struct metal_material *m,
+		     float *box)
+{
+	const struct GfxPbrMatParams *p;
+
+	if (!(it->flags & GFX_WORLD_ATEST) || (it->flags & GFX_WORLD_BLEND) ||
+	    !it->tex->pbr_hash)
+		return 0;
+	p = m ? &m->params :
+		gfx_pbr_match_settings(
+			gfx_pbr_pack_match(it->tex->pbr_hash, it->mesh_hash));
+	if (!p || !(p->flags & PBR_KEEP_ALPHA) || !(p->flags & PBR_FOLIAGE) ||
+	    !(p->flags & (PBR_MOSS | PBR_SPRIG | PBR_FROND)))
+		return 0;
+	memcpy(box, p->canopy, sizeof(p->canopy));
+	return 1;
+}
+
 void gfx_gi_zone(const GfxGiZone *z)
 {
 	if (!g_dev)
@@ -615,6 +672,14 @@ void gfx_gi_zone(const GfxGiZone *z)
 		g_gi.warm = 1;
 		if (!z || !z->nitem || !gi_init())
 			return;
+		GfxGiZone replaced;
+
+		if (g_pbr.on) {
+			pbr_zone();
+			replaced = *z;
+			pbr_world(NULL, &replaced);
+			z = &replaced;
+		}
 		uint64_t t0 = gfx_now_ns();
 		uint32_t ntri = 0;
 		for (uint32_t i = 0; i < z->nitem; ++i)
@@ -650,7 +715,8 @@ void gfx_gi_zone(const GfxGiZone *z)
 		struct {
 			float world[16], inv[16];
 			uint32_t first, count, prim, tri, flags, level, pad[2];
-		} fi;
+			float canopy[4];
+		} fi = { 0 };
 		uint32_t at = 0;
 		for (uint32_t i = 0; i < z->nitem; ++i) {
 			const GfxWorldItem *it = &z->item[i];
@@ -670,18 +736,24 @@ void gfx_gi_zone(const GfxGiZone *z)
 				 * a mip about 8 texels across, when the chain
 				 * is complete
 				 */
-				uint32_t lv = 0, w = t->w < t->h ? t->w : t->h;
-				while (w > 8 && lv + 1 < t->levels)
-					w >>= 1, ++lv;
-				fi.level =
-					t->levels > 1 && t->levels < 32 &&
-							t->filled ==
-								(1u
-								 << t->levels) -
-									1 ?
-						lv :
-						0;
-				[e setTexture:t->view atIndex:0];
+				struct metal_material *m =
+					g_pbr.on ?
+						pbr_resolve(t, it->mesh_hash) :
+						NULL;
+				id<MTLTexture> tex =
+					m && m->albedo ? m->albedo : t->view;
+				uint32_t levels = tex.mipmapLevelCount;
+				uint32_t w = MIN(tex.width, tex.height);
+
+				if (tex == t->view && t->levels < 32 &&
+				    t->filled != (1u << t->levels) - 1)
+					levels = 1;
+				while (w > 8 && fi.level + 1 < levels)
+					w >>= 1, ++fi.level;
+				[e setTexture:tex atIndex:0];
+				[e setTexture:t->view atIndex:1];
+				if (gi_canopy(it, m, fi.canopy))
+					fi.flags |= 4u;
 			}
 			[e setBuffer:it->vb->b offset:0 atIndex:0];
 			[e setBytes:&fi length:sizeof fi atIndex:1];

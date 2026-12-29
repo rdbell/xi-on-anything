@@ -5,6 +5,9 @@
         generated/ (Square Enix code: generated/ is gitignored, never committed)
   python3 tools/build_posix.py boot64 --game <folder>    the boot test (R3.1)
   python3 tools/build_posix.py host64 --game <folder>    the game host, with SDL3
+  python3 tools/build_posix.py studio                    Metal scene viewer
+  python3 tools/build_posix.py studio-client --game <folder>
+        game host with Metal scene capture for tools/studio/capture.py
   python3 tools/build_posix.py host64-headless --game <folder> [--kit <dir>]
         Linux host with no display or GPU, for CPU profiling
   python3 tools/build_posix.py host64-headless-vk --game <folder> [--kit <dir>]
@@ -22,7 +25,8 @@
         (host/svc), without the game (tests/svc/svc_test.c)
   python3 tools/build_posix.py pacetest                  frame pacing
         (host/pace.c) against a made-up display, without the game
-        (tests/host/pace_test.c), plus the group clock on Linux
+        (tests/host/pace_test.c), plus the game timer on macOS and the
+        group clock on Linux
   python3 tools/build_posix.py giltest                   gil counter input
         (host/gil_input.h), without the game (tests/host/gil_input_test.c)
   python3 tools/build_posix.py datuitest --game <folder>  the game's UI art read from its DATs (host/ui/datui.c):
@@ -693,6 +697,8 @@ def host64(game, target='host64'):
     output = HOST64 if target == 'host64' else f'build/{target}'
     objdir = 'build/obj/' + os.path.basename(output)
     flags = sdl_cflags + tls_cflags + addon_cflags + GFX_CFLAGS
+    if target == 'studio-client':
+        flags.append('-DXI_STUDIO_CAPTURE')
     if target == 'host64-headless-vk':
         flags.append('-DXI_HEADLESS_VK')
     objs += compile_stale(
@@ -712,6 +718,16 @@ def host64(game, target='host64'):
         buildinfo.stamp(os.path.join(ROOT, 'build', 'runtime.json'))
     print(f'built {output}; run: {output} --game {shlex.quote(game)} '
           '--server <name>')
+
+
+def studio():
+    """Build the Metal scene viewer without the game or the render queue."""
+    flags, libs = sdl()
+    sources = [s for s in GFX_SOURCES if not s.endswith('/gfx_queue.c')]
+    objs = compile_stale(sources, 'build/obj/scene-studio',
+                         flags + ['-DXI_STUDIO'])
+    run(CC + ['-o', 'build/scene-studio'] + objs + libs + GFX_LIBS +
+        ['-framework', 'AppKit'])
 
 
 def gfxtest():
@@ -739,6 +755,9 @@ def gfxtest():
                          sdl_cflags)
     run(CC + ['-o', 'build/gfx_test'] + objs + sdl_libs + GFX_LIBS)
     run(['build/gfx_test'])
+    if sys.platform == 'darwin' and not VK_ON_MAC:
+        run([sys.executable, '-m', 'tests.gfx.pbr_render_test',
+             'build/gfx_test'])
     objs = compile_stale(d3d + gfx, 'build/d3d8test', sdl_cflags)
     run(CC + ['-o', 'build/d3d8_test'] + objs + sdl_libs + GFX_LIBS + ['-lm', '-lpthread'])
     run(['build/d3d8_test'])
@@ -786,11 +805,16 @@ def svctest():
 
 
 def pacetest():
-    """Test display pacing and the Linux group clock without the game."""
+    """Test display pacing and platform timers without the game."""
     os.makedirs(os.path.join(ROOT, 'build'), exist_ok=True)
     run(CC + CFLAGS + ['-I', 'host', '-o', 'build/pace_test',
                        'tests/host/pace_test.c', 'host/pace.c', '-lm'])
     run(['build/pace_test'])
+    if sys.platform == 'darwin':
+        run(CC + CFLAGS + ['-o', 'build/game_timer_test',
+                           'tests/runtime/game_timer_test.c',
+                           'runtime/portable/plat_posix.c'])
+        run(['build/game_timer_test'])
     if sys.platform == 'linux':
         run(CC + CFLAGS + ['-I', 'host', '-o', 'build/group_clock_test',
                            'tests/host/group_clock_test.c',
@@ -1005,7 +1029,7 @@ def main():
     ap = argparse.ArgumentParser()
     ap.add_argument('target', choices=[
         'prepare', 'boot64', 'host64', 'gfxtest', 'vfstest', 'keytest',
-        'hookstest',
+        'hookstest', 'studio', 'studio-client',
         'grasstest', 'pacetest', 'svctest', 'giltest', 'datuitest', 'app',
         'kit',
         'desktop', 'host64-headless', 'host64-headless-vk'])
@@ -1035,6 +1059,11 @@ def main():
     if args.target.startswith('host64-headless') and sys.platform != 'linux':
         ap.error(f'{args.target} requires Linux')
     headless_options(ap, args)
+    if args.target in ('studio', 'studio-client'):
+        if sys.platform != 'darwin' or VK_ON_MAC or args.kit:
+            ap.error('Scene Studio requires the macOS Metal source build')
+        if args.target == 'studio':
+            return studio()
     if args.target == 'gfxtest':
         return gfxtest()
     if args.target == 'vfstest':

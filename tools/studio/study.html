@@ -1,0 +1,195 @@
+<!doctype html>
+<html lang="en">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Scene Studio · Matched views</title>
+<style>
+:root{color-scheme:dark;--line:#36433f;--ink:#edf3ed;--sub:#adbbb7;
+--accent:#9cdeca;--gold:#ffd297;font:15px/1.5 system-ui;background:#101614;
+color:var(--ink);font-variant-numeric:tabular-nums}
+body{margin:0 auto;max-width:1920px;padding:clamp(12px,2vw,40px)}
+header,nav,.row,footer{display:flex;align-items:center;flex-wrap:wrap;gap:10px}
+header,footer{justify-content:space-between;color:var(--sub)}
+header{border-bottom:1px solid var(--line);padding-bottom:15px}
+b{color:var(--accent);font-size:12px;letter-spacing:.18em}
+nav{margin:18px 0 10px}
+h1{font:clamp(22px,2.5vw,42px)/1.15 Georgia;margin:0 0 6px}
+a{color:var(--accent);text-underline-offset:4px}
+button,select{font:inherit;border:1px solid var(--line);border-radius:6px;
+background:#1a2521;color:inherit;cursor:pointer;padding:6px 11px;max-width:100%}
+button:hover,select:hover{border-color:var(--accent)}
+:focus-visible{outline:2px solid var(--accent)}
+#view{flex:1;min-width:160px}
+#flagged{color:var(--gold)}
+#flagged:disabled{color:var(--sub);cursor:default}
+#meta,footer,small{color:var(--sub);font-size:13px}
+.tools{justify-content:space-between;margin:15px 0 8px}
+#pictures{display:grid;grid-template-columns:1fr 1fr;gap:6px;
+--x:50%;--y:50%;--zoom:1}
+figure{margin:0;position:relative;overflow:hidden;background:#090b0b}
+img{width:100%;display:block;transform-origin:var(--x) var(--y);
+transform:scale(var(--zoom))}
+figcaption{position:absolute;top:10px;left:10px;background:#101614dc;
+border-radius:4px;padding:3px 10px;pointer-events:none}
+#pictures.wipe{grid-template-columns:1fr}
+.wipe figure{grid-area:1/1}
+.wipe figure+figure{clip-path:inset(0 0 0 var(--split,50%))}
+.wipe figure+figure figcaption{right:10px;left:auto}
+#split{margin:8px 0 0;width:100%;accent-color:var(--accent)}
+#notice{margin:12px 0;color:var(--gold)}
+#notice:empty{display:none}
+.stats{display:flex;flex-wrap:wrap;gap:18px 35px;margin:18px 0}
+.stats div{display:grid;gap:2px;font-size:18px}
+footer{padding:16px 0;border-top:1px solid var(--line)}
+details{max-width:90ch;color:var(--sub);font-size:14px}
+summary{cursor:pointer}
+@media(max-width:740px){#pictures{grid-template-columns:1fr}
+#view{flex-basis:60%}figcaption{font-size:12px}.stats div{font-size:16px}}
+</style>
+<header><div><b>SCENE STUDIO</b> &nbsp; / &nbsp; Metal</div>
+<div class="row"><span id="total"></span><button id="flagged"></button></div></header>
+<nav aria-label="Cameras">
+<button id="prev" aria-label="Previous view">←</button>
+<select id="view" aria-label="View"></select>
+<button id="next" aria-label="Next view">→</button>
+</nav>
+<h1 id="name"></h1>
+<div id="meta"></div>
+<div class="tools row">
+<div class="row"><span id="base"></span> vs
+<select id="profile" aria-label="Comparison profile"></select></div>
+<div class="row">
+<select id="mode" aria-label="Image layout">
+<option>Side by side</option><option>Wipe</option><option>Difference ×5</option>
+</select>
+<select id="zoom" aria-label="Zoom">
+<option value="1">Fit</option><option value="2">2×</option>
+<option value="4">4×</option><option value="8">8×</option>
+</select>
+</div></div>
+<div id="pictures">
+<figure><img id="left" alt=""><figcaption id="labelA"></figcaption></figure>
+<figure><img id="right" alt=""><figcaption id="labelB"></figcaption></figure>
+</div>
+<input type="range" id="split" aria-label="Reveal baseline" hidden>
+<div id="notice" role="status"></div>
+<section class="stats" id="stats"></section>
+<footer><div class="row"><a id="pngA"></a><a id="pngB"></a>
+<a id="diff">Difference ×5</a></div>
+<div class="row"><a id="samples">Samples</a>
+<a href="measurements.csv">Measurements</a><a href="results.json">All data</a></div></footer>
+<details><summary>How to read this study</summary>
+<p id="method"></p>
+<p>Use the arrow keys to change views. At higher zoom, move over either
+image to inspect the same point on both. In wipe mode, drag the slider.</p>
+<p>Changed pixels differ by more than eight levels in any RGB channel.
+Target measurements use the original draw IDs. A DAT preview tracks one
+placement. A client replay groups all visible draws of the same mesh and
+texture in the world pass. Other passes can cover some of those pixels.</p>
+<p>DAT previews use simplified lighting and can omit terrain or water.
+Client replays keep the archived effects and camera. References are for
+context only. Alerts call for inspection. Art approval is manual.</p>
+</details>
+<script type="application/json" id="results">/*RESULTS*/</script>
+<script>
+const el = id => document.getElementById(id);
+const study = JSON.parse(el('results').textContent);
+const {views, profiles, reference, frames, repeat, benchmark} = study;
+const base = profiles[0], view = el('view'), profile = el('profile');
+const pictures = el('pictures'), split = el('split');
+const flagged = v => Object.values(v.alerts).some(a => a.length);
+const count = views.filter(flagged).length;
+const text = (id,s) => el(id).textContent = s;
+text('total', views.length+' views · '+profiles.length+' profiles');
+text('flagged', count ? 'Review flagged views ('+count+')' : 'No alerts');
+el('flagged').disabled = !count;
+text('base', base);
+text('method', repeat+' run(s) per profile in alternating order. Each uses '+
+  frames+' image frames and '+benchmark+' benchmark frames. Times are medians '+
+  'in milliseconds. GPU busy time excludes idle gaps. Offscreen rendering '+
+  'excludes game simulation and display.');
+views.forEach((v,i) => view.add(new Option(
+  (flagged(v) ? '⚑ ' : '')+(i+1)+'  ·  '+v.name, i)));
+for (const p of profiles.slice(1)) {
+  profile.add(new Option(p+(reference.includes(p) ? ' (reference)' : ''),p));
+}
+profile.value = profiles.slice(1).find(p => !reference.includes(p));
+function metric(label, value) {
+  const block = document.createElement('div');
+  const caption = document.createElement('small');
+  caption.textContent = label;
+  block.append(caption,value);
+  el('stats').append(block);
+}
+function link(id,href,label) {
+  el(id).href = href;
+  if (label) text(id,label);
+}
+const fmt = x => x == null ? '—' : x.toFixed(3);
+function draw() {
+  const v = views[view.selectedIndex], p = profile.value;
+  const a = v.metrics[base], b = v.metrics[p];
+  const path = v.folder+'/', diff = el('mode').selectedIndex === 2;
+  text('name', v.name);
+  const meta = ['Zone '+v.zone, v.preview ? 'DAT preview' : 'Client replay'];
+  if (v.control) meta.push('Unchanged control');
+  if (v.mesh) meta.push(v.mesh);
+  if (v.coverage != null) meta.push(v.coverage.toFixed(2)+'% target coverage');
+  text('meta',meta.join('  ·  '));
+  const fileA = path+base+'.png', fileB = path+p+'.png';
+  const delta = path+p+'-diff.png';
+  link('pngA',fileA,base+' PNG');
+  link('pngB',fileB,p+' PNG');
+  link('diff',delta);
+  link('samples',path+'samples.csv');
+  pictures.classList.toggle('wipe',el('mode').selectedIndex === 1);
+  split.hidden = !pictures.classList.contains('wipe');
+  el('left').src = fileA;
+  el('right').src = diff ? delta : fileB;
+  text('labelA',base);
+  text('labelB',diff ? 'Difference ×5' : p);
+  el('left').alt = v.name+' · '+base;
+  el('right').alt = v.name+' · '+el('labelB').textContent;
+  text('notice',v.alerts[p].join('  ·  '));
+  el('stats').replaceChildren();
+  const pair = key => fmt(a[key])+' → '+fmt(b[key]);
+  if (b.target_percent != null)
+    metric('Target changed',fmt(b.target_percent)+'%');
+  metric('Frame changed',fmt(b.over_8_percent)+'%');
+  metric('Brightness change',fmt(b.brightness_delta));
+  if (benchmark) {
+    metric('GPU busy (ms)',pair('gpu_ms'));
+    metric('Offscreen (ms)',pair('frame_ms'));
+  }
+  if (repeat > 1) metric('Repeat error',pair('repeat_error'));
+  metric('Geometry entries',a.geometry+' → '+b.geometry);
+}
+function step(by,alerts=false) {
+  do {
+    view.selectedIndex = (view.selectedIndex+by+views.length)%views.length;
+  } while (alerts && !flagged(views[view.selectedIndex]));
+  if (alerts) profile.value = profiles.find(
+    p => views[view.selectedIndex].alerts[p].length);
+  draw();
+}
+el('prev').onclick = () => step(-1);
+el('next').onclick = () => step(1);
+el('flagged').onclick = () => step(1,true);
+view.onchange = profile.onchange = el('mode').onchange = draw;
+split.oninput = () => pictures.style.setProperty('--split',split.value+'%');
+el('zoom').onchange = e => pictures.style.setProperty('--zoom',e.target.value);
+for (const fig of document.querySelectorAll('figure')) {
+  fig.onpointermove = fig.onpointerdown = e => {
+    const r = fig.getBoundingClientRect();
+    pictures.style.setProperty('--x',100*(e.clientX-r.left)/r.width+'%');
+    pictures.style.setProperty('--y',100*(e.clientY-r.top)/r.height+'%');
+  };
+}
+document.onkeydown = e => {
+  if (e.target.matches('select,input') || e.metaKey || e.altKey) return;
+  if (e.key === 'ArrowLeft') step(-1);
+  if (e.key === 'ArrowRight') step(1);
+};
+draw();
+</script>
+</html>

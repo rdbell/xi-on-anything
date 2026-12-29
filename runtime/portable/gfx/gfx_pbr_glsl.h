@@ -20,6 +20,8 @@
 	"    return false;\n"                                              \
 	"  }\n"                                                            \
 	"  invmax = inversesqrt(invmax);\n"                                \
+	"  /* Remove the projection sign, keeping mirrored UVs. */\n"      \
+	"  if (dot(dp1, dp2perp) < 0.0) invmax = -invmax;\n"               \
 	"  tbn = mat3(T * invmax, B * invmax, N);\n"                       \
 	"  return true;\n"                                                 \
 	"}\n"                                                              \
@@ -63,7 +65,10 @@
 	"  float z = sqrt(max(1.0 - dot(xy, xy), 0.0));\n"                 \
 	"  vec3 mn = normalize(vec3(xy * strength, max(z, 0.25)));\n"      \
 	"  return normalize(tbn * mn);\n"                                  \
-	"}\n"                                                              \
+	"}\n" PBR_WATER_GLSL PBR_WORLD_PARALLAX_GLSL
+
+/* The Metal shaders use the same water and reflection functions. */
+#define PBR_WATER_GLSL                                                     \
 	"float pbr_wh2(vec2 p) {\n"                                        \
 	"  p = fract(p * vec2(123.34, 456.21));\n"                         \
 	"  p += dot(p, p + 45.32);\n"                                      \
@@ -130,8 +135,8 @@
 	"  float dk2 = day_k * day_k;\n"                                   \
 	"  vec3 zen = mix(vec3(0.005, 0.011, 0.032),\n"                    \
 	"                 vec3(0.055, 0.19, 0.58), dk2);\n"                \
-	"  vec3 mid = mix(fog_lin * 0.65 + vec3(0.008, 0.016, 0.042),\n"   \
-	"                 vec3(0.22, 0.48, 0.84), dk2);\n"                 \
+	"  vec3 mid = mix(fog_lin * 0.65 + vec3(0.008, 0.016, 0.042),\n  " \
+	"               vec3(0.22, 0.48, 0.84), dk2);\n"                   \
 	"  vec3 hor = mix(fog_lin * 1.05 + vec3(0.006, 0.010, 0.022),\n"   \
 	"                 mix(fog_lin, vec3(0.82, 0.88, 0.94), 0.45),\n"   \
 	"                 day_k);\n"                                       \
@@ -182,10 +187,12 @@
 	"  float var = 0.5 * (dot(dx, dx) + dot(dy, dy)) * aa;\n"          \
 	"  float a = rough * rough;\n"                                     \
 	"  return clamp(a * a + min(2.0 * var, 0.18), 0.002, 1.0);\n"      \
-	"}\n"                                                              \
+	"}\n"
+
+#define PBR_WORLD_PARALLAX_GLSL                                            \
 	"#if W_SHADOW\n"                                                   \
-	"vec2 pbr_pom(uint nid, uint sid, vec2 uv, vec2 ddx, vec2 ddy,\n"  \
-	"             mat3 tbn, vec3 V, float scale, float cam_d,\n"       \
+	"vec2 pbr_pom(uint nid, uint sid, vec2 uv, vec2 ddx, vec2 ddy,\n " \
+	"            mat3 tbn, vec3 V, float scale, float cam_d,\n"        \
 	"             out float out_h) {\n"                                \
 	"  vec3 Vts = vec3(dot(V, tbn[0]), dot(V, tbn[1]),\n"              \
 	"                  dot(V, tbn[2]));\n"                             \
@@ -310,6 +317,7 @@
 	"  float invmax = max(dot(T, T), dot(B, B));\n"               \
 	"  if (!(invmax > 1e-12)) return N;\n"                        \
 	"  invmax = inversesqrt(invmax);\n"                           \
+	"  if (dot(dp1, dp2perp) < 0.0) invmax = -invmax;\n"          \
 	"  vec2 xy = mapN.xy * 2.0 - 1.0;\n"                          \
 	"  xy.y = -xy.y;\n"                                           \
 	"  float z = sqrt(max(1.0 - dot(xy, xy), 0.0));\n"            \

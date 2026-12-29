@@ -99,6 +99,7 @@ typedef struct GfxVsKey {
                          * function makes goes through the matrix in buffer 5; 2: captured for ray
                          * tracing, that point streamed out in view space (the back ends' rt_capture) */
 	uint8_t water; /* the back end's water (GfxFsKey.water): the view-space position is passed on */
+	uint8_t reed_wind; /* Metal bends each reed with its source card. */
 } GfxVsKey;
 
 typedef struct GfxStage {
@@ -122,7 +123,8 @@ typedef struct GfxFsKey {
 	uint8_t flat;
 	uint8_t water; /* the back end's water (GfxDraw.water, the scene effects' water setting): 1 drawn
                     * over the scene behind it (an alpha-blended draw), 2 only its edges softened */
-	uint8_t pad[2];
+	uint8_t foliage; /* Metal: 1 smooth cutout, 2 reed fibers. */
+	uint8_t pad;
 } GfxFsKey;
 
 /* The render pipeline beyond the functions: blending and the color write mask. */
@@ -165,7 +167,10 @@ typedef struct GfxU {
 	float fogcolor[4];
 	float params2[4]; /* fog density */
 	float vp[4]; /* viewport x, y, width, height: the XYZRHW mapping */
-	int32_t vofs, pad0[3];
+	int32_t vofs;
+	/* Upright placements drawn before the camera reaches the renderer. */
+	float origin_xz[2];
+	int16_t axis_xz[2]; /* local X axis in signed normalized units */
 	int32_t stride[GFX_NSTREAMS];
 	int32_t offset[20]; /* per input register */
 	GfxLight light[GFX_NLIGHTS];

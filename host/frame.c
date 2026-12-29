@@ -228,6 +228,11 @@ static uint64_t wait_until(uint64_t when, uint64_t now, uint64_t *woke)
 		plat_sleep_us((uint32_t)((when - now - 60000ull) / 1000));
 		now = rt_monotonic_ns();
 	}
+#elif defined(PLAT_GAME_TIMER)
+	if (when > now + 100000ull) {
+		plat_game_sleep_until(when - 100000ull);
+		now = rt_monotonic_ns();
+	}
 #else
 	while (when > now + 2000000ull) {
 		plat_sleep_ms((uint32_t)((when - now) / 1000000ull) - 1);

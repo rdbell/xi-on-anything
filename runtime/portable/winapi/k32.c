@@ -855,6 +855,11 @@ static void sh_Sleep(Guest *g)
 	gt_unlock();
 	if (ms == 1 && env_us > 0)
 		plat_sleep_us((uint32_t)env_us);
+#ifdef PLAT_GAME_TIMER
+	/* Both sides of the lobby's worker handoff poll with Sleep(1). */
+	else if (ms == 1 && env_us < 0)
+		plat_game_sleep_until(rt_monotonic_ns() + 1000000ull);
+#endif
 #if defined(__linux__) && !defined(__ANDROID__) && !defined(FFXI_WII)
 	else if (ms == 1 && auto_us)
 		plat_sleep_us(auto_us);

@@ -1,0 +1,7 @@
+# model/go_kw01
+normal_scale=0.62
+spec_boost=0.24
+sheen=0.05
+keep_alpha=1
+foliage=1
+canopy=sprig 0 0 1 1

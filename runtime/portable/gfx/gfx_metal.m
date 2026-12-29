@@ -57,6 +57,8 @@
 #include "gfx_fx.h"
 #include "gfx_key.h"
 #include "gfx_msl.h"
+#include "gfx_pbr_pack.h"
+#include "gfx_pbr_msl.h"
 #include "gfx_scene.h"
 #include "gfx_upscale.h"
 
@@ -98,7 +100,19 @@ enum {
 	CONV_4444,
 };
 
+static int g_pbr_hashing;
+#ifdef XI_STUDIO
+static uint32_t studio_debug;
+static GfxWorldItem studio_hit;
+static uint32_t studio_pick;
+static void studio_time(id<MTLCommandBuffer> cb);
+#endif
+
 struct GfxTex {
+	uint64_t pbr_hash;
+	uint64_t upload;
+	uint8_t *coverage;
+	struct metal_material *material; /* owned by a model primitive */
 	id<MTLTexture> tex; /* what is rendered to and uploaded into */
 	/*
 	 * what is sampled: tex, or a swizzled view (level 0 only for a scene
@@ -346,11 +360,8 @@ static struct {
 		out_h; /* the back buffer: what the world is made up to */
 	uint32_t in_w, in_h; /* what it is drawn at */
 	float jit[2]; /* this frame's offset in world pixels (temporal) */
-	/*
-	 * The world textures' mip bias: log2 of in over out (temporal), half
-	 * that (spatial).
-	 */
-	float bias;
+	/* Temporal sampling targets the output pixel size. */
+	float bias, mip_scale;
 	id tscaler,
 		sscaler; /* id<MTLFXTemporalScaler>, id<MTLFXSpatialScaler> */
 	uint32_t tkey[5],
@@ -983,7 +994,24 @@ static void convert_row(int conv, const uint8_t *src, uint8_t *dst, uint32_t w)
 }
 
 /* --- static buffers --- */
+struct canopy_mesh {
+	id<MTLBuffer> vb, ib, roots;
+	struct canopy_bounds *bounds;
+	uint64_t hash;
+	uint32_t first, count, prim;
+};
+
+static void canopy_release(struct canopy_mesh *mesh)
+{
+	[mesh->vb release];
+	[mesh->ib release];
+	[mesh->roots release];
+	free(mesh->bounds);
+	memset(mesh, 0, sizeof(*mesh));
+}
+
 struct GfxBuf {
+	struct canopy_mesh canopy;
 	id<MTLBuffer> b;
 	uint32_t size;
 	uint64_t used; /* the last frame serial that drew from it */
@@ -1044,6 +1072,7 @@ void gfx_buf_destroy(GfxBuf *b)
 {
 	if (!b)
 		return;
+	canopy_release(&b->canopy);
 	sun_cache_forget(b->b);
 	[b->b release]; /* command buffers using it hold their own references */
 	LIVE_DEL(b);
@@ -1054,6 +1083,7 @@ void gfx_buf_upload(GfxBuf *b, const void *data, uint32_t size)
 {
 	if (!b)
 		return;
+	canopy_release(&b->canopy);
 	if (size > b->size)
 		size = b->size;
 	sun_cache_forget(
@@ -1181,6 +1211,7 @@ void gfx_tex_destroy(GfxTex *t)
 {
 	if (!t)
 		return;
+	free(t->coverage);
 	hdr_forget(t);
 	if (g_rt == t)
 		end_pass(), g_rt = NULL;
@@ -1213,6 +1244,26 @@ static void level_size(const GfxTex *t, uint32_t level, uint32_t *w,
 		*h = 1;
 }
 
+/* Match the Vulkan upload hash, including expansion of 16-bit formats. */
+static void pbr_hash_upload(GfxTex *t, const uint8_t *data, uint32_t pitch,
+			    uint32_t row, uint32_t rows)
+{
+	uint8_t *packed = NULL;
+	size_t size = (size_t)row * rows;
+
+	if (pitch != row) {
+		packed = malloc(size);
+		if (!packed)
+			return;
+		for (uint32_t i = 0; i < rows; i++)
+			memcpy(packed + (size_t)i * row,
+			       data + (size_t)i * pitch, row);
+		data = packed;
+	}
+	t->pbr_hash = gfx_pbr_hash_tex(t->w, t->h, t->fmt, data, size);
+	free(packed);
+}
+
 void gfx_tex_upload_rect(GfxTex *t, uint32_t face, uint32_t level, uint32_t x,
 			 uint32_t y, uint32_t w, uint32_t h, const void *src,
 			 uint32_t pitch)
@@ -1230,6 +1281,23 @@ void gfx_tex_upload_rect(GfxTex *t, uint32_t face, uint32_t level, uint32_t x,
 			w = lw - x;
 		if (y + h > lh)
 			h = lh - y;
+		int hash = g_pbr_hashing && !level && !face &&
+			   t->use == GFX_USE_SAMPLE && t->type == GFX_TEX_2D;
+		if (hash) {
+			free(t->coverage);
+			t->coverage = NULL;
+			t->upload = 0;
+			t->pbr_hash = 0;
+			hash = !x && !y && w == lw && h == lh;
+		}
+		if (hash && t->bc) {
+			uint32_t block =
+				t->bc == FOURCC('D', 'X', 'T', '1') ? 8 : 16;
+
+			pbr_hash_upload(t, src, pitch, ((w + 3) / 4) * block,
+					(h + 3) / 4);
+			hash = 0;
+		}
 		if (t->bc) /* decode blocks to BGRA8, then upload as usual */
 		{
 			static uint8_t *decoded;
@@ -1276,6 +1344,9 @@ void gfx_tex_upload_rect(GfxTex *t, uint32_t face, uint32_t level, uint32_t x,
 						    w);
 				data = scratch, data_pitch = row_bytes;
 			}
+			if (hash)
+				pbr_hash_upload(t, data, data_pitch, row_bytes,
+						rows);
 			[t->tex replaceRegion:region
 				  mipmapLevel:level
 					slice:face
@@ -1301,6 +1372,9 @@ void gfx_tex_upload_rect(GfxTex *t, uint32_t face, uint32_t level, uint32_t x,
 					memcpy(dst + (size_t)r * row_bytes,
 					       data + (size_t)r * pitch,
 					       row_bytes);
+			if (hash)
+				pbr_hash_upload(t, dst, row_bytes, row_bytes,
+						rows);
 			flush_pass();
 			id<MTLBlitCommandEncoder> blit = blit_enc(cmd());
 			[blit copyFromBuffer:buf
@@ -1313,6 +1387,8 @@ void gfx_tex_upload_rect(GfxTex *t, uint32_t face, uint32_t level, uint32_t x,
 				   destinationLevel:level
 				  destinationOrigin:MTLOriginMake(x, y, 0)];
 			[blit endEncoding];
+			if (!level && !face && t->pbr_hash)
+				t->upload = g_serial;
 			t->used = g_serial;
 		}
 	}
@@ -2130,13 +2206,21 @@ static id<MTLRenderPipelineState> pipeline_for(const PipeKey *k,
 	return st && st != PIPE_FAILED ? (id)st : nil;
 }
 
-static id<MTLRenderPipelineState> pipeline(const GfxDraw *d, int *water)
+static uint32_t pbr_fixed_leaf(const GfxDraw *d);
+static int pbr_draw_reeds(const GfxDraw *d);
+static int pbr_draw_bed(const GfxDraw *d);
+
+static id<MTLRenderPipelineState> pipeline(const GfxDraw *d, int *water,
+					   int leaf)
 {
 	PipeKey k;
 	memset(&k, 0, sizeof k);
 	k.lib.vs = d->vs, k.lib.fs = d->fs, k.pipe = d->pipe;
-	k.lib.vs.water = *water == 1,
+	if (*water == GFX_WATER_REFLECTION)
+		k.pipe.blend = 0;
+	k.lib.vs.water = *water == 1;
 	k.lib.fs.water = (uint8_t)*water; /* water_mode */
+	k.lib.fs.foliage = leaf ? 1 : d->fs.foliage;
 	/* The world's lit draws are lit per pixel (gfx_msl.c pixel_lit). */
 	/* 1: the sun per pixel, the game's torches per vertex */
 	if (g_fxs.fx != 0.0f && g_fxs.light != 0.0f && d->vs.lighting &&
@@ -2149,6 +2233,10 @@ static id<MTLRenderPipelineState> pipeline(const GfxDraw *d, int *water)
 	k.x8 = (uint8_t)g_rt->x8;
 	id<MTLRenderPipelineState> p =
 		pipeline_for(&k, d->vs_tokens, d->ps_tokens);
+	if (!p && k.lib.fs.foliage) {
+		k.lib.fs.foliage = 0;
+		p = pipeline_for(&k, d->vs_tokens, d->ps_tokens);
+	}
 	if (!p && k.lib.vs.pixel) {
 		/*
 		 * Per-pixel lighting is still building, so light per vertex
@@ -2160,6 +2248,7 @@ static id<MTLRenderPipelineState> pipeline(const GfxDraw *d, int *water)
 	}
 	if (!p && *water) {
 		/* Water still building: draw it as the game did meanwhile. */
+		k.pipe = d->pipe;
 		k.lib.vs.water = k.lib.fs.water = 0, *water = 0;
 		p = pipeline_for(&k, d->vs_tokens, d->ps_tokens);
 	}
@@ -2643,7 +2732,7 @@ static MTLPrimitiveType metal_prim(uint32_t prim)
 	}
 }
 
-static void draw_encode(const GfxDraw *d);
+static int draw_encode(const GfxDraw *d);
 
 /*
  * The scene filter. A large render target drawn smaller onto another large
@@ -2683,14 +2772,30 @@ static void scene_mips(const GfxDraw *d)
 	}
 }
 
+#ifdef XI_STUDIO_CAPTURE
+static void studio_extra(const GfxDraw *d);
+#endif
+
+static void cloud_note(const GfxDraw *d);
+static void pbr_sky(const GfxDraw *d);
+static int pbr_door(const GfxDraw *d, GfxSampler sk);
+
 void gfx_draw(const GfxDraw *d)
 {
 	if (!g_dev || !d->count)
 		return;
 	uint64_t t0 = gfx_profiling ? gfx_now_ns() : 0;
 	gfx_cpu_enter(GFX_CPU_ENCODE);
+#ifdef XI_STUDIO_CAPTURE
+	studio_extra(d);
+#endif
 	scene_mips(d);
-	draw_encode(d);
+	if (!d->caster && d->u.stride[0] == 16)
+		pbr_sky(d);
+	else if (d->pipe.blend)
+		cloud_note(d);
+	if (d->count != 4 || !g_pbr_hashing || !pbr_draw_bed(d))
+		draw_encode(d);
 	g_cmd_draws++;
 	gfx_trace.draws++;
 	/*
@@ -2704,9 +2809,13 @@ void gfx_draw(const GfxDraw *d)
 		g_prof.draw_ns += gfx_now_ns() - t0, g_prof.draws++;
 }
 
+static id<MTLTexture> pbr_fixed_albedo(const GfxDraw *d, GfxSampler *sk);
+enum { WATER_OCEAN = GFX_WATER_REFLECTION + 1 };
+
 static int water_mode(const GfxDraw *d);
-static int water_capture(void);
+static int water_capture(int mode);
 static void water_bind(void);
+static void reflection_bind(const GfxDraw *d, int ocean);
 static void up_promote(GfxTex *t);
 static int up_bilinear(GfxTex *t);
 
@@ -2719,7 +2828,7 @@ static int up_fresh(const GfxTex *t)
 	return t->virt && t->up && t->up_serial == g_serial;
 }
 
-static void draw_encode(const GfxDraw *d)
+static int draw_encode(const GfxDraw *d)
 {
 	@autoreleasepool {
 		/*
@@ -2748,18 +2857,23 @@ static void draw_encode(const GfxDraw *d)
 					break;
 				}
 			}
-		int water = g_rt ? water_mode(d) : 0;
-		if (water && !water_capture())
-			water = 0;
+		int mode = g_rt ? water_mode(d) : 0;
+		int water = mode > 0 && water_capture(mode) ? mode : 0;
+
+		if (water == WATER_OCEAN)
+			water = GFX_WATER_REFLECTION;
 		if (!begin_pass()) {
 			gfx_prof_skip(GFX_SKIP_NO_TARGET);
-			return;
+			return 0;
 		}
-		id<MTLRenderPipelineState> p = pipeline(d, &water);
+		uint32_t leaf = g_pbr_hashing ? pbr_fixed_leaf(d) : 0;
+		if ((leaf & PBR_REEDS) && pbr_draw_reeds(d))
+			return 1;
+		id<MTLRenderPipelineState> p = pipeline(d, &water, !!leaf);
 		if (!p) {
 			/* still building, or failed */
 			gfx_prof_skip(GFX_SKIP_PIPELINE);
-			return;
+			return 0;
 		}
 		if (g_bound.pipe != p)
 			[g_enc setRenderPipelineState:p], g_bound.pipe = p;
@@ -2833,7 +2947,7 @@ static void draw_encode(const GfxDraw *d)
 				      NULL;
 		if (rec)
 			rec->ub = [buf retain], rec->uoff = off;
-		Glow *gl = glow_new(d, p, ds, water);
+		Glow *gl = glow_new(d, p, ds, water || mode < 0);
 		if (gl)
 			gl->ub = [buf retain], gl->uoff = off;
 		for (int s = 0; s < GFX_NSTREAMS; ++s) {
@@ -2867,6 +2981,9 @@ static void draw_encode(const GfxDraw *d)
 					gl->vb[s] = [g_dummy retain];
 			}
 		}
+		GfxSampler door_sampler = { 0 };
+		int door = 0;
+
 		for (int i = 0; i < 8; ++i) {
 			GfxTex *t = d->tex[i];
 			int wanted = d->fs.prog || i < d->fs.nstages ?
@@ -2910,6 +3027,16 @@ static void draw_encode(const GfxDraw *d)
 					sk.max_aniso = 16, sk.max_level = 0,
 					view = t->mipview;
 			}
+			if (g_pbr_hashing && i == 0 && t->pbr_hash &&
+			    view == t->view && t != g_rt) {
+				id<MTLTexture> art = pbr_fixed_albedo(d, &sk);
+
+				if (art) {
+					view = art;
+					door_sampler = sk;
+					door = 1;
+				}
+			}
 			if (g_bound.tex[i] != view)
 				[g_enc setFragmentTexture:view
 						  atIndex:(NSUInteger)i],
@@ -2941,7 +3068,9 @@ static void draw_encode(const GfxDraw *d)
 					t->use == GFX_USE_SAMPLE ? NULL : t;
 		}
 
-		if (water)
+		if (water == GFX_WATER_REFLECTION)
+			reflection_bind(d, mode == WATER_OCEAN);
+		else if (water)
 			water_bind();
 		uint32_t n = vertex_count(d->prim, d->count);
 		MTLPrimitiveType mp = metal_prim(d->prim);
@@ -3024,11 +3153,12 @@ static void draw_encode(const GfxDraw *d)
 				gl->ib = [buf retain], gl->ioff = off,
 				gl->itype =
 					(uint8_t)(d->index_size == 2 ? 2 : 4);
-		} else
+		} else if (!door || !pbr_door(d, door_sampler))
 			[g_enc drawPrimitives:mp
 				  vertexStart:d->vertex_start
 				  vertexCount:n];
 	}
+	return 1;
 }
 
 /* --- clears --- */
@@ -4458,6 +4588,8 @@ static struct {
 	id<MTLTexture>
 		w_from; /* the target they were copied from, and the frame */
 	uint64_t w_serial;
+	enum { WAVE_NONE, WAVE_SHARED, WAVE_TINTED } wave;
+	id<MTLTexture> wave_color;
 } g_fx;
 
 /* Ease a toward b by k. The first time, take b. */
@@ -4757,6 +4889,9 @@ static void gt_add(int slot, id<MTLCommandBuffer> d)
  */
 static void gt_count(id<MTLCommandBuffer> cb, int apart)
 {
+#ifdef XI_STUDIO
+	studio_time(cb);
+#endif
 	if (!gfx_tracing || !cb)
 		return;
 	int slot = g_frame;
@@ -5016,6 +5151,9 @@ static void ts_order(uint32_t *order, const MTLCounterResultTimestamp *t,
  */
 static void ts_frame_end(id<MTLCommandBuffer> c)
 {
+#ifdef XI_STUDIO
+	studio_time(c);
+#endif
 	uint32_t n = g_ts_n, dropped = g_ts_dropped, nst = g_ts_nst;
 	g_ts_n = 0;
 	g_ts_nst = 0;
@@ -6604,10 +6742,8 @@ void gfx_trace_dump(const char *path)
 
 /* --- water --- */
 /*
- * The game's water draws (GfxDraw.water, from its water models) come after the
- * scene is done. So they have its camera and light (water_scene) and can be
- * drawn over a copy of what is behind them (water_capture, once a frame at the
- * first water draw).
+ * The water draws use the camera and light from water_scene. Each draw
+ * samples a copy of the scene behind the water.
  */
 static void water_scene(const GfxScene *s, const float *vinv, const FxU *u,
 			id<MTLTexture> ct)
@@ -6641,9 +6777,12 @@ static void water_scene(const GfxScene *s, const float *vinv, const FxU *u,
 	g_fx.wu_serial = g_serial;
 }
 
+static void pbr_track_water(const GfxDraw *d);
+static int reflect_surface(const GfxDraw *d);
+
 /*
- * How a draw is drawn as water (GfxFsKey.water). 0 draws it as the game did. If
- * it blends by alpha, draw it over the scene behind. Else only soften its edge.
+ * A negative mode draws the original tint for the shoreline pass.
+ * Keep that additive tint out of the bloom replay.
  */
 static int water_mode(const GfxDraw *d)
 {
@@ -6652,6 +6791,13 @@ static int water_mode(const GfxDraw *d)
 	 * The game draws water before the world ends (gfx_scene_done, where
 	 * water_scene sets them), so a frame's water uses the frame before.
 	 */
+	if (d->water) {
+		pbr_track_water(d);
+		int reflection = g_fxs.water > 0 ? reflect_surface(d) : 0;
+
+		if (reflection)
+			return reflection;
+	}
 	if (!d->water || g_fxs.fx == 0.0f || g_fxs.water <= 0.0f ||
 	    !g_fx.wu_serial || g_fx.wu_serial + 1 < g_serial || d->vs.rhw ||
 	    d->vs.prog || d->fs.prog || !d->pipe.blend || g_rt_face ||
@@ -6667,15 +6813,32 @@ static int water_mode(const GfxDraw *d)
  * Copy the target and its depth before the frame's first water draw into it.
  * Returns 0 if it cannot.
  */
-static int water_capture(void)
+static int water_capture(int mode)
 {
 	id<MTLTexture> ct = rt_target(), depth = depth_attachment();
 	if (!depth || depth.width != ct.width || depth.height != ct.height ||
-	    ct.sampleCount != 1 || ct.width != (NSUInteger)g_fx.wu.size[0] ||
-	    ct.height != (NSUInteger)g_fx.wu.size[1])
+	    ct.sampleCount != 1 || depth.sampleCount != 1)
 		return 0;
-	if (g_fx.w_serial == g_serial && g_fx.w_from == ct)
+	if (mode != GFX_WATER_REFLECTION && mode != WATER_OCEAN &&
+	    (ct.width != (NSUInteger)g_fx.wu.size[0] ||
+	     ct.height != (NSUInteger)g_fx.wu.size[1]))
+		return 0;
+	/* Selbina draws a subtractive tint before its upper wave. */
+	if (g_fx.w_serial == g_serial && g_fx.w_from == ct) {
+		if (mode != WATER_OCEAN || g_fx.wave != WAVE_NONE)
+			return 1;
+		/* The legacy waves still need the original color and depth. */
+		if (!fx_tex(&g_fx.wave_color, ct.pixelFormat, ct.width,
+			    ct.height))
+			return 0;
+		flush_pass();
+		id<MTLBlitCommandEncoder> copy = blit_enc(cmd());
+
+		[copy copyFromTexture:ct toTexture:g_fx.wave_color];
+		[copy endEncoding];
+		g_fx.wave = WAVE_TINTED;
 		return 1;
+	}
 	if (!fx_tex(&g_fx.wcol, ct.pixelFormat, ct.width, ct.height) ||
 	    !fx_tex(&g_fx.wdep, depth.pixelFormat, ct.width, ct.height))
 		return 0;
@@ -6699,6 +6862,7 @@ static int water_capture(void)
 		      levelCount:1];
 	[b endEncoding];
 	g_fx.w_from = ct, g_fx.w_serial = g_serial;
+	g_fx.wave = mode == WATER_OCEAN ? WAVE_SHARED : WAVE_NONE;
 	return 1;
 }
 
@@ -6713,6 +6877,7 @@ static void water_bind(void)
  * The finished scene anti-aliased with FXAA (g_fxs.aa), within its viewport,
  * before the interface is drawn.
  */
+#include "gfx_pbr_metal.inc"
 #include "gfx_gi_msl.h"
 #include "gfx_ao_msl.h"
 
@@ -6729,57 +6894,86 @@ static void water_bind(void)
  * 64-pixel screen tiles once a frame (lamps_bin). A pixel uses its tile's
  * lamps. Each keeps the game's color and attenuation, but fades to nothing at
  * its range by (1 - (d/r)^4)^2 instead of cutting off, so there are no circles
- * on the ground. LU: viewport, tiles across and down, strength.
+ * on the ground. For night materials, convert each light's color before
+ * falloff. Raising the falloff to a power would shrink the lit area.
+ * Diffuse and specular share the tile list and the same shadow sample.
+ * Match the fire colors in lamps_frame and ease off for broad lights.
+ * Magical lights can span a whole room.
  */
-#define LAMP_MSL                                                                                                                                                                                                                        \
-	"struct LL { float4 pos, col, att, amb; };\n"                                                                                                                                                                                   \
-	"struct LU { float4 vp; float4 t; float4 k; };\n" /* k: the zone's cubes are there, a lamp's size (soft), taps */ /* the lamp's shadow at P: the cube face its direction falls in, the point pushed toward the lamp a little */ \
-	"static bool lamp_z(float m, float s) { return ((uint(m) >> (uint(s) - 1u)) & 1u) != 0u; }\n"                                                                                                                                   \
-	"static float lamp_shadow(depth2d_array<float> SM, depth2d_array<float> ZM, constant float4x4* M, uint s, float3 P,\n"                                                                                                          \
-	"                         float3 Lp, float3 N, bool zone, float ls, int nt) {\n"                                                                                                                                                \
-	"  constexpr sampler c(coord::normalized, filter::linear, address::clamp_to_edge, compare_func::less_equal);\n"                                                                                                                 \
-	"  float3 d = P - Lp, a = abs(d);\n"                                                                                                                                                                                            \
-	"  uint f = a.x >= a.y && a.x >= a.z ? (d.x > 0.0 ? 0u : 1u) : a.y >= a.z ? (d.y > 0.0 ? 2u : 3u) : (d.z > 0.0 ? 4u : 5u);\n"                                                                                                   \
-	"  float dl = length(d);\n"                                                                                                                                                                                                     \
-	"  float4 h = M[s * 6u + f] * float4(P - d * (0.08 / max(dl, 0.5)) * min(dl, 2.0) + N * 0.06, 1.0);\n"                                                                                                                          \
-	"  if (h.w <= 1e-4) return 1.0;\n"                                                                                                                                                                                              \
-	"  float2 uv = float2(h.x / h.w * 0.5 + 0.5, 0.5 - h.y / h.w * 0.5);\n"                                                                                                                                                         \
-	"  float z = h.z / h.w;\n"                                                                                                                                                                                                      \
-	"  if (ls <= 0.0) {\n"                                                                                                                                                                                                          \
-	"    float v = SM.sample_compare(c, uv, s * 6u + f, z);\n"                                                                                                                                                                      \
-	"    return zone ? min(v, ZM.sample_compare(c, uv, s * 6u + f, z)) : v;\n"                                                                                                                                                      \
+#define LAMP_MSL                                                                                                                                                                        \
+	"struct LL { float4 pos, col, att, amb; };\n"                                                                                                                                   \
+	"struct LU { float4 vp; float4 t; float4 k; };\n" /* k holds the zone mask, lamp size, tap count and PBR switch. */                                                             \
+	"static bool lamp_z(float m, float s) { return ((uint(m) >> (uint(s) - 1u)) & 1u) != 0u; }\n"                                                                                   \
+	"static float lamp_shadow(depth2d_array<float> SM, depth2d_array<float> ZM, constant float4x4* M, uint s, float3 P,\n"                                                          \
+	"                         float3 Lp, float3 N, bool zone, float ls, int nt) {\n"                                                                                                \
+	"  constexpr sampler c(coord::normalized, filter::linear, address::clamp_to_edge, compare_func::less_equal);\n"                                                                 \
+	"  float3 d = P - Lp, a = abs(d);\n"                                                                                                                                            \
+	"  uint f = a.x >= a.y && a.x >= a.z ? (d.x > 0.0 ? 0u : 1u) : a.y >= a.z ? (d.y > 0.0 ? 2u : 3u) : (d.z > 0.0 ? 4u : 5u);\n"                                                   \
+	"  float dl = length(d);\n"                                                                                                                                                     \
+	"  float4 h = M[s * 6u + f] * float4(P - d * (0.08 / max(dl, 0.5)) * min(dl, 2.0) + N * 0.06, 1.0);\n"                                                                          \
+	"  if (h.w <= 1e-4) return 1.0;\n"                                                                                                                                              \
+	"  float2 uv = float2(h.x / h.w * 0.5 + 0.5, 0.5 - h.y / h.w * 0.5);\n"                                                                                                         \
+	"  float z = h.z / h.w;\n"                                                                                                                                                      \
+	"  if (ls <= 0.0) {\n"                                                                                                                                                          \
+	"    float v = SM.sample_compare(c, uv, s * 6u + f, z);\n"                                                                                                                      \
+	"    return zone ? min(v, ZM.sample_compare(c, uv, s * 6u + f, z)) : v;\n"                                                                                                      \
 	"  }\n" /* soft (lamp_size): a disc as wide as the lamp seen from here, a face spanning twice the distance, one to six \
-     * texels */                                                                                                        \
-	"  float tx = 1.0 / float(SM.get_width()), r = clamp(ls / (4.0 * max(dl, 0.3)), tx, 6.0 * tx);\n"                                                                                                                               \
-	"  float2 a0 = sh_turn(P);\n"                                                                                                                                                                                                   \
-	"  float v = 0.0;\n"                                                                                                                                                                                                            \
-	"  for (int i = 0; i < nt; ++i) {\n"                                                                                                                                                                                            \
-	"    float2 q = uv + sh_vogel(i, nt, a0) * r;\n"                                                                                                                                                                                \
-	"    float w = SM.sample_compare(c, q, s * 6u + f, z);\n"                                                                                                                                                                       \
-	"    v += zone ? min(w, ZM.sample_compare(c, q, s * 6u + f, z)) : w;\n"                                                                                                                                                         \
-	"  }\n"                                                                                                                                                                                                                         \
-	"  return v / float(nt);\n"                                                                                                                                                                                                     \
-	"}\n"                                                                                                                                                                                                                           \
-	"static void lamp_light(constant LU& U, const device LL* LS, const device ushort* TL, float2 fp, float3 P, float3 N,\n"                                                                                                         \
-	"                       thread float3& dif, thread float3& amb, depth2d_array<float> SM, depth2d_array<float> ZM,\n"                                                                                                            \
-	"                       constant float4x4* SMM,\n"                                                                                                                                                                              \
-	"                       float3 Ps, bool soft) {\n"                                                                                                                                                                              \
-	"  int2 t = int2((fp - U.vp.xy) / 64.0);\n"                                                                                                                                                                                     \
-	"  if (any(t < 0) || t.x >= int(U.t.x) || t.y >= int(U.t.y)) return;\n"                                                                                                                                                         \
-	"  const device ushort* L = TL + (uint(t.y) * uint(U.t.x) + uint(t.x)) * 32u;\n"                                                                                                                                                \
-	"  uint n = L[0];\n"                                                                                                                                                                                                            \
-	"  for (uint k = 0; k < n; ++k) {\n"                                                                                                                                                                                            \
-	"    LL l = LS[L[1 + k]];\n"                                                                                                                                                                                                    \
-	"    float3 v = l.pos.xyz - P;\n"                                                                                                                                                                                               \
-	"    float d = length(v), q = d / l.pos.w;\n"                                                                                                                                                                                   \
-	"    if (q >= 1.0) continue;\n"                                                                                                                                                                                                 \
-	"    float w = saturate(1.0 - q * q * q * q);\n"                                                                                                                                                                                \
-	"    float at = w * w / max(l.att.x + l.att.y * d + l.att.z * d * d, 1e-3);\n"                                                                                                                                                  \
-	"    amb += l.amb.rgb * at;\n"                                                                                                                                                                                                  \
-	"    float sh = l.att.w > 0.5 && U.t.z > 0.5 ? lamp_shadow(SM, ZM, SMM, uint(l.att.w) - 1u, Ps, l.pos.xyz, N, lamp_z(U.k.x, l.att.w), soft ? U.k.y : 0.0, int(U.k.z)) : 1.0;\n"                                                 \
-	"    dif += l.col.rgb * at * sh * max(dot(N, v / max(d, 1e-4)), 0.0);\n"                                                                                                                                                        \
-	"    if (U.t.w > 0.5 && l.att.w > 0.5) amb += float3(1.0 - sh, sh, 0.0) * 4.0 * w;\n" /* scene_lamp_debug: red shadowed, green lit */                                                                                           \
-	"  }\n"                                                                                                                                                                                                                         \
+     * texels */                                                        \
+	"  float tx = 1.0 / float(SM.get_width()), r = clamp(ls / (4.0 * max(dl, 0.3)), tx, 6.0 * tx);\n"                                                                               \
+	"  float2 a0 = sh_turn(P);\n"                                                                                                                                                   \
+	"  float v = 0.0;\n"                                                                                                                                                            \
+	"  for (int i = 0; i < nt; ++i) {\n"                                                                                                                                            \
+	"    float2 q = uv + sh_vogel(i, nt, a0) * r;\n"                                                                                                                                \
+	"    float w = SM.sample_compare(c, q, s * 6u + f, z);\n"                                                                                                                       \
+	"    v += zone ? min(w, ZM.sample_compare(c, q, s * 6u + f, z)) : w;\n"                                                                                                         \
+	"  }\n"                                                                                                                                                                         \
+	"  return v / float(nt);\n"                                                                                                                                                     \
+	"}\n"                                                                                                                                                                           \
+	"struct LampLobes {\n"                                                                                                                                                          \
+	"  float3 diffuse, specular;\n"                                                                                                                                                 \
+	"  float fire;\n"                                                                                                                                                               \
+	"};\n"                                                                                                                                                                          \
+	"static LampLobes lamp_light(constant LU& U,\n"                                                                                                                                 \
+	"                       const device LL* LS,\n"                                                                                                                                 \
+	"                       const device ushort* TL,\n"                                                                                                                             \
+	"                       float2 fp, float3 P, float3 N,\n"                                                                                                                       \
+	"                       thread float3& dif, thread float3& amb, depth2d_array<float> SM, depth2d_array<float> ZM,\n"                                                            \
+	"                       constant float4x4* SMM,\n"                                                                                                                              \
+	"                       float3 Ps, bool soft, float3 V = 0.,\n"                                                                                                                 \
+	"                       float a2 = 0., float3 f0 = 0.) {\n"                                                                                                                     \
+	"  LampLobes out = {};\n"                                                                                                                                                       \
+	"  int2 t = int2((fp - U.vp.xy) / 64.0);\n"                                                                                                                                     \
+	"  if (any(t < 0) || t.x >= int(U.t.x) || t.y >= int(U.t.y)) return out;\n"                                                                                                     \
+	"  const device ushort* L = TL + (uint(t.y) * uint(U.t.x) + uint(t.x)) * 32u;\n"                                                                                                \
+	"  uint n = L[0];\n"                                                                                                                                                            \
+	"  for (uint k = 0; k < n; ++k) {\n"                                                                                                                                            \
+	"    LL l = LS[L[1 + k]];\n"                                                                                                                                                    \
+	"    float3 v = l.pos.xyz - P;\n"                                                                                                                                               \
+	"    float d = length(v), q = d / l.pos.w;\n"                                                                                                                                   \
+	"    if (q >= 1.0) continue;\n"                                                                                                                                                 \
+	"    float w = saturate(1.0 - q * q * q * q);\n"                                                                                                                                \
+	"    float at = w * w / max(l.att.x + l.att.y * d + l.att.z * d * d, 1e-3);\n"                                                                                                  \
+	"    amb += l.amb.rgb * at;\n"                                                                                                                                                  \
+	"    float sh = l.att.w > 0.5 && U.t.z > 0.5 ? lamp_shadow(SM, ZM, SMM, uint(l.att.w) - 1u, Ps, l.pos.xyz, N, lamp_z(U.k.x, l.att.w), soft ? U.k.y : 0.0, int(U.k.z)) : 1.0;\n" \
+	"    float3 Ld = v / max(d, 1e-4);\n"                                                                                                                                           \
+	"    float nl = max(dot(N, Ld), 0.);\n"                                                                                                                                         \
+	"    dif += l.col.rgb * at * sh * nl;\n"                                                                                                                                        \
+	"    if (a2 > 0.) {\n"                                                                                                                                                          \
+	"      float fire = smoothstep(.05, .35, l.col.r - 1.5 * l.col.b);\n"                                                                                                           \
+	"      out.fire = max(out.fire, fire * w * saturate(7. / l.pos.w));\n"                                                                                                          \
+	"      if (nl <= 0. || sh <= 0.) continue;\n"                                                                                                                                   \
+	"      float3 tint = pow(max(l.col.rgb, 0.), float3(1.8));\n"                                                                                                                   \
+	"      float gain = 4.5 * at / ((1. + .87 * at) * max(1., l.col.r));\n"                                                                                                         \
+	"      float3 flux = tint * (sh * gain);\n"                                                                                                                                     \
+	"      out.diffuse += flux * nl;\n"                                                                                                                                             \
+	"      float3 H = normalize(V + Ld);\n"                                                                                                                                         \
+	"      float3 F = f0 + (1. - f0) * pow(1. - saturate(dot(V, H)), 5.);\n"                                                                                                        \
+	"      float w2 = clamp(a2 + .003 / max(.0625, d * d), .002, 1.);\n"                                                                                                            \
+	"      out.specular += flux * F * spec_ggx(N, V, Ld, w2, 1.);\n"                                                                                                                \
+	"    }\n"                                                                                                                                                                       \
+	"    if (U.t.w > 0.5 && l.att.w > 0.5) amb += float3(1.0 - sh, sh, 0.0) * 4.0 * w;\n" /* scene_lamp_debug: red shadowed, green lit */                                           \
+	"  }\n"                                                                                                                                                                         \
+	"  return out;\n"                                                                                                                                                               \
 	"}\n"
 
 /*
@@ -6820,7 +7014,9 @@ static void water_bind(void)
  * more as the surface turns from the light. Otherwise long grazing faces shade
  * themselves in stripes. The two near cascades take four compares a texel
  * apart, the rest one; each is the hardware's 2x2 filter. k_soft 0
- * takes one everywhere. Returns 1 lit, 0 in shadow, with strength applied.
+ * takes one everywhere. A blocker search can miss a narrow contact shadow
+ * between samples. Check the center in the nearest PBR cascade before
+ * declaring the surface fully lit. Returns 1 lit, 0 in shadow.
  */
 #define SHADOW_MSL                                                                                                                                                                                         \
 	"struct SH { float4x4 m[4]; float4 cas[4]; float4 cbox[4]; float4 dir; float4 cam; float4 info; float4x4 cm[4];\n"                                                                                 \
@@ -6858,7 +7054,7 @@ static void water_bind(void)
 	"  return float2(q.x * r.x - q.y * r.y, q.x * r.y + q.y * r.x);\n"                                                                                                                                 \
 	"}\n"                                                                                                                                                                                              \
 	"static float sh_pcss(depth2d_array<float> t, sampler cs, float4x4 M, uint l, float2 uv, float z, float tx, float tl,\n"                                                                           \
-	"                     int nb, int nf, float2 rot, float nl) {\n"                                                                                                                                   \
+	"                     int nb, int nf, float2 rot, float nl, bool contact = false) {\n"                                                                                                             \
 	"  constexpr sampler ps(coord::normalized, filter::nearest, address::clamp_to_edge);\n"                                                                                                            \
 	"  float wpt = 2.0 * tx / length(float3(M[0][0], M[1][0], M[2][0]));\n"                                                                                                                            \
 	"  float wpd = 1.0 / length(float3(M[0][2], M[1][2], M[2][2]));\n"                                                                                                                                 \
@@ -6870,7 +7066,7 @@ static void water_bind(void)
 	"    float4 b = select(float4(0.0), float4(1.0), d < zs);\n"                                                                                                                                       \
 	"    sum += dot(d, b), n += b.x + b.y + b.z + b.w;\n"                                                                                                                                              \
 	"  }\n"                                                                                                                                                                                            \
-	"  if (n == 0.0) return 1.0;\n"                                                                                                                                                                    \
+	"  if (n == 0.0) return contact ? t.sample_compare(cs, uv, l, z) : 1.0;\n"                                                                                                                         \
 	"  float pen = clamp((z - sum / n) * wpd * tl / wpt, 0.5, 12.0);\n"                                                                                                                                \
 	"  float zb = z - min(pen * wpt * sl, 0.5) / wpd;\n"                                                                                                                                               \
 	"  if (n == 4.0 * float(nb) && pen < 1.5) return t.sample_compare(cs, uv, l, zb);\n"                                                                                                               \
@@ -6909,7 +7105,7 @@ static void water_bind(void)
 	"  float v;\n"                                                                                                                                                                                     \
 	"  if (k_soft == 2 && soft && S.pk.x > 0.0) {\n" /* soft: all the taps in the nearest cascade, half in the next, a quarter beyond */                                                               \
 	"    int k = c == 0u ? 1 : c == 1u ? 2 : 4;\n"                                                                                                                                                     \
-	"    v = sh_pcss(zm, cs, S.m[c], c, uv, h.z, S.info.w, S.pk.x, max(int(S.pk.y) / k, 1), max(int(S.pk.z) / k, 4), sh_turn(wp), nl);\n"                                                              \
+	"    v = sh_pcss(zm, cs, S.m[c], c, uv, h.z, S.info.w, S.pk.x, max(int(S.pk.y) / k, 1), max(int(S.pk.z) / k, 4), sh_turn(wp), nl, k_pbr && c == 0u);\n"                                            \
 	"  } else\n"                                                                                                                                                                                       \
 	"    v = k_soft == 0 ? zm.sample_compare(cs, uv, c, h.z)\n" /* shadow_soft_q 0: hard */                                                                                                            \
 	"      : soft && S.ctx.z > 1.01 && c < 2u ? sh_cpcf(zm, cs, uv, c, h.z, S.info.w * S.ctx.z) : sh_pcf(zm, cs, uv, c, h.z, S.info.w);\n" /* the moon's wider */                                      \
@@ -6947,9 +7143,16 @@ static void water_bind(void)
 	"  return 1.0;\n"                                                                                                                                                                                  \
 	"}\n"
 
+#include "gfx_marsh_msl.h"
+
+#include "gfx_canopy_metal.inc"
+
 static const char WORLD_MSL[] =
 	"#include <metal_stdlib>\n"
+	"constant bool k_canopy [[function_constant(12)]];\n"
+	"constant bool k_simple [[function_constant(13)]];\n"
 	"using namespace metal;\n"
+	"constant bool k_pbr [[function_constant(11)]];\n"
 	"constant bool k_pixel [[function_constant(0)]];\n"
 	"constant bool k_atest [[function_constant(1)]];\n"
 	"constant bool k_shadow [[function_constant(2)]];\n"
@@ -6961,15 +7164,116 @@ static const char WORLD_MSL[] =
 	"constant int k_probe [[function_constant(8)]];\n"
 	"constant bool k_charsh [[function_constant(9)]];\n"
 	"constant bool k_band [[function_constant(10)]];\n" SHADOW_MSL SPEC_MSL
-		LAMP_MSL GI_MSL AO_MSL
+		LAMP_MSL GI_MSL AO_MSL PBR_TYPES_MSL PBR_WATER_GLSL PBR_END_MSL
+			PBR_MSL PBR_LEAF_MSL MARSH_NOISE_MSL
+	"static float bank_noise(float3 p, float3 w) {\n"
+	"  float3 q = .81*p+.586*p.yzx;\n"
+	"  float3 r = .81*p.yzx-.586*p;\n"
+	"  return dot(w.zxy,float3(mud(float2(q.x,r.x)),\n"
+	"                          mud(float2(q.y,r.y)),\n"
+	"                          mud(float2(q.z,r.z))));\n"
+	"}\n"
+	"static float3 bank_soil(float3 p, float3 n, float3 base) {\n"
+	"  float3 w = n*n;\n"
+	"  w *= w;\n"
+	"  w /= max(1.e-5,w.x+w.y+w.z);\n"
+	"  float px = max(length(dfdx(p)),length(dfdy(p)));\n"
+	"  float patch = bank_noise(p*3.7,w);\n"
+	"  float cell = bank_noise(p.zxy*12.+patch,w.zxy);\n"
+	"  float grit = bank_noise(p*34.+cell,w);\n"
+	"  float grain = bank_noise(p.yzx*82.+grit,w.yzx);\n"
+	"  float relief = .52*(cell-.5);\n"
+	"  relief += .74*(grit-.5)*(1.-smoothstep(.014,.045,px));\n"
+	"  relief += .91*(grain-.5)*(1.-smoothstep(.005,.018,px));\n"
+	"  float tuft = smoothstep(.34,.70,patch+.45*(cell-.5));\n"
+	"  float3 tint = mix(float3(.99,.86,.81),float3(.98,1.04,.91),tuft);\n"
+	"  return base*tint*(.98+relief);\n"
+	"}\n"
+	/* Carry the grain across separate patches of the same trunk. */
+	"static float bark_noise(texture2d<float> noise, float3 p) {\n"
+	"  constexpr sampler linear(address::repeat, filter::linear);\n"
+	"  float3 i = floor(p), f = smoothstep(0.,1.,fract(p));\n"
+	"  float2 q = i.xy + float2(31.,17.)*fmod(i.z,256.) + f.xy;\n"
+	"  float2 slices = noise.sample(linear,(q+.5)/256.,level(0)).rg;\n"
+	"  return mix(slices.x,slices.y,f.z);\n"
+	"}\n"
+	"static float bark_relief(texture2d<float> orig, texture2d<float> noise,\n"
+	"                         sampler s, constant PM& M, float2 uv, float3 pos,\n"
+	"                         thread float3& N) {\n"
+	"  float2 size = float2(orig.get_width(),orig.get_height());\n"
+	"  float3 p = pos*42.;\n"
+	"  float px = max(length(dfdx(p)),length(dfdy(p)));\n"
+	"  float fade = 1.-smoothstep(.8,2.6,px);\n"
+	"  fade *= 1.-smoothstep(18.,30.,distance(M.camera.xyz,pos));\n"
+	"  float2 a0 = select((fract(uv)-M.bark.xy)*size,2.,M.bark.xy == 0.);\n"
+	"  float2 a1 = select((M.bark.zw-fract(uv))*size,2.,M.bark.zw == 1.);\n"
+	"  float2 margin = min(a0,a1);\n"
+	"  fade *= smoothstep(0.,1.6,min(margin.x,margin.y));\n"
+	"  float2 lo = M.bark.xy+.5/size, hi = M.bark.zw-.5/size;\n"
+	"  float2 f = fract(uv);\n"
+	"  float3 Y = float3(.25,.65,.1);\n"
+	"  float l = dot(Y,orig.sample(s,clamp(f,lo,hi),level(0)).rgb);\n"
+	"  float avg = 0.;\n"
+	"  for (int j=0; j<4; ++j) {\n"
+	"    float2 step = j<2 ? float2(1.5,0.) : float2(0.,1.5);\n"
+	"    float2 q = clamp(f + ((j&1) ? step : -step)/size,lo,hi);\n"
+	"    avg += .25*dot(Y,orig.sample(s,q,level(0)).rgb);\n"
+	"  }\n"
+	"  float grain = clamp((l-avg)/max(.17,avg),-.45,.45);\n"
+	"  bool pale = (M.flags & 1048576u);\n"
+	"  bool palm = (M.flags & 2097152u);\n"
+	"  float close = 1.-smoothstep(.22,.84,px);\n"
+	"  float fine = 1.-smoothstep(.05,.29,px);\n"
+	"  float3 q = p*(pale ? float3(.082,.32,.082) : float3(.33,.057,.33));\n"
+	"  float3x3 spin = float3x3(float3(.36,.48,-.80),\n"
+	"                            float3(-.80,.60,0.),float3(.48,.64,.60));\n"
+	"  float3 pores = spin*p;\n"
+	"  float rough = bark_noise(noise,pores*1.62)-.5;\n"
+	"  float grit = bark_noise(noise,pores.yzx*5.7)-.5;\n"
+	"  float w = bark_noise(noise,spin*q*.72)+.35*bark_noise(noise,q*3.)+.14*rough;\n"
+	"  q += w*(pale ? float3(.14,.13,.22) : float3(.78,.13,-.59));\n"
+	"  float gap = bark_noise(noise,spin*q);\n"
+	"  float vein = bark_noise(noise,spin*(q*float3(3.7,2.2,3.7)));\n"
+	"  float grain2 = bark_noise(noise,spin*(q*float3(7.6,4.1,7.6))+vein*.55);\n"
+	"  float r = gap + .32*(vein-.5) + .12*rough;\n"
+	"  float seam = smoothstep(.51,.66,r);\n"
+	"  float ridge = smoothstep(.34,.50,r) - seam;\n"
+	"  float split2 = (vein-.5)*.74 + .25*(grain2-.5);\n"
+	"  float crack = 1.-smoothstep(.018,.092,abs(split2));\n"
+	"  float scales = sin(p.y*.97+6.*w);\n"
+	"  float flake = smoothstep(.68,.93,bark_noise(noise,q*float3(.82,7.,.82)+.6*w));\n"
+	"  float fissure = .21*ridge - .47*seam;\n"
+	"  float small = .43*(grain2-.5) - .39*crack - .23*flake;\n"
+	"  float detail = .18*grain + .18 + fissure;\n"
+	"  detail += close*(small+.28*rough) + fine*(.51*grit+.085*scales);\n"
+	"  if (pale) {\n"
+	"    float split = bark_noise(noise,q*1.3);\n"
+	"    float scar = smoothstep(.53,.73,vein+.16*rough);\n"
+	"    scar *= smoothstep(.48,.61,split);\n"
+	"    detail = .34*grain+.16 + .12*(gap-.5) - .23*seam;\n"
+	"    detail += close*(.23*rough-.57*scar+.22*(grain2-.5));\n"
+	"    detail += fine*.48*grit;\n"
+	"  } else if (palm) {\n"
+	"    detail = .35*grain + .12 + .58*fissure +\n"
+	"             close*(.49*(grain2-.5)+.24*rough) + fine*.38*grit;\n"
+	"  }\n"
+	"  float h = fade*(.19*grain+.56*detail);\n"
+	"  float3 a = dfdx(pos), b = dfdy(pos);\n"
+	"  float3 u = cross(b,N), v = cross(N,a);\n"
+	"  float det = dot(a,u);\n"
+	"  float3 grad = u*dfdx(h)+v*dfdy(h);\n"
+	"  float3 slope = grad*sign(det)*.012/max(1.e-9,abs(det));\n"
+	"  N = normalize(N-slope*rsqrt(1.+dot(slope,slope)*1.6));\n"
+	"  return fade*clamp(detail+.17,-.64,.79);\n"
+	"}\n"
 	"struct WF { float4x4 vp; float4 params; };\n" /* params: alpha reference 0..255, the pixel-centre fixup */
 	"struct WL { float4 pos, diffuse, ambient, att; };\n"
 	"struct WI { float4x4 world, world_inv; float4 sun_dir, sun_col, sun2_dir, sun2_col, ambient, fog, fog_col; int4 light; };\n"
-	"struct WD { uint inst, flags; };\n"
+	"struct WD { uint inst, flags, moss, style; float4 eye; };\n"
 	"struct VI { float3 pos [[attribute(0)]]; float3 nrm [[attribute(1)]]; float4 col [[attribute(2)]]; float2 uv [[attribute(3)]]; };\n"
 	"struct VO { float4 pos [[position]]; float2 uv; float4 col; float3 sun; float3 wpos; float3 nrm; float z;\n"
 	"            float4 fog [[flat]]; float3 fog_col [[flat]]; uint inst [[flat]]; float4 gi;\n"
-	"            float4 aop; float3 amb; float3 lmp; };\n"
+	"            float4 aop; float3 amb; float3 lmp; float2 blade; };\n"
 	/*
 	 * D3D's fixed function with COLORVERTEX: the vertex color is the
 	 * diffuse and ambient reflectance, no specular. saturate(vc * (ambient
@@ -7011,7 +7315,93 @@ static const char WORLD_MSL[] =
 	"  amb = vc * a;\n"
 	"  return vc * a + vc * d;\n"
 	"}\n"
-	"vertex VO world_vs(VI v [[stage_in]], constant WF& F [[buffer(1)]], constant WI* I [[buffer(2)]],\n"
+	"static float3 canopy_bend(float3 p, float4 offset, float4x4 W,\n"
+	"                          constant WD& D, bool casting) {\n"
+	"  float fade = 1.-smoothstep(10.,18.,distance(p,D.eye.xyz));\n"
+	"  float phase = dot(W[3].xyz,float3(.7,.08,.33));\n"
+	"  float gust = casting ? 0. : sin(phase-D.eye.w*1.4);\n"
+	"  float3 wind = float3(.115,.014,.06)*gust*offset.w;\n"
+	"  return p + fade*((W*float4(offset.xyz,0.)).xyz + wind);\n"
+	"}\n"
+	"static float2 canopy_vertex(uint id, thread float3& p, thread float3& n,\n"
+	"                          thread float3& tint, float3 seed,\n"
+	"                          constant WD& D, bool casting) {\n"
+	"  float d = distance(D.eye.xyz, p);\n"
+	"  float fade = 1. - smoothstep(6.,12.,d);\n"
+	"  float angle = seed.x * 6.283185;\n"
+	"  float3 dir = float3(cos(angle),0.,sin(angle));\n"
+	"  float3 side = float3(-dir.z,0.,dir.x);\n"
+	"  float3 down = float3(0.,1.,0.);\n"
+	"  float phase = dot(p,float3(1.7,.8,1.1)) - D.eye.w*1.4;\n"
+	"  float gust = casting ? 0. : sin(phase) + .35*sin(phase*2.6+angle);\n"
+	"  float3 wind = float3(.09,0.,.05)*gust;\n"
+	"  if (D.moss) ++id;\n"
+	"  uint part = id / 9u;\n"
+	"  uint k = clamp(id % 9u,1u,7u)-1u;\n"
+	"  float t = float(k / 2u) / 3.;\n"
+	"  float edge = (k & 1u) ? 1. : -1.;\n"
+	"  float width = k < 2 ? .08 : k < 4 ? 1. : k < 6 ? .72 : 0.;\n"
+	"  if (D.moss) {\n"
+	"    float len = (.105+.275*seed.y*seed.y) * smoothstep(.12,1.8,d);\n"
+	"    float curl = .075*sin(7.*t + seed.z*6.28);\n"
+	"    float3 axis = dir*(.24+curl-.15*t) + down*(1.+.16*t);\n"
+	"    float tuft = (1.-t)*(.008+.028*seed.z);\n"
+	"    p += fade*len*(axis*t + side*(tuft*edge+curl*t) + wind*t*t);\n"
+	"    n = normalize(dir*(.94+t) + side*width*edge*.55 - down*.29);\n"
+	"    tint *= .91 + .43*t + .38*seed.z;\n"
+	"    return -1.;\n"
+	"  }\n"
+	"  float length = (.32 + .31*seed.y) * fade * smoothstep(.25,1.45,d);\n"
+	"  float slope = seed.z*1.45 - 1.;\n"
+	"  float3 axis = dir*.82 + down*slope;\n"
+	"  float3 curve = wind + down*.33;\n"
+	"  float s = part == 0u ? t : .25 + float(part)*.15;\n"
+	"  p += length*s*(axis + curve*s);\n"
+	"  if (part == 0u) {\n"
+	"    p += length*side*edge*(.023-.019*t);\n"
+	"    n = normalize(dir*(slope+.66*t) - down*.82 + side*edge*.65);\n"
+	"    tint *= float3(.76,.57,.42);\n"
+	"    return -1.;\n"
+	"  }\n"
+	"  float hand = (part & 1u) ? 1. : -1.;\n"
+	"  float fan = part == 5u ? 0. : hand*(.95-.12*s);\n"
+	"  float3 shoot = normalize(axis + curve*s + side*fan);\n"
+	"  float3 across = normalize(cross(shoot,down));\n"
+	"  float tilt = sin(angle*3. + float(part)*1.79);\n"
+	"  across = normalize(across + down*tilt*.74);\n"
+	"  float3 leaf = shoot + down*(.58*t-.39) + wind*t;\n"
+	"  float blade = length*(.29+.07*tilt);\n"
+	"  width = k < 2 ? .48 : k < 4 ? 1.15 : k < 6 ? 1.08 : 0.;\n"
+	"  p += blade*(leaf*t + across*width*edge*.235);\n"
+	"  float3 face = cross(shoot+down*(1.16*t-.39),across);\n"
+	"  n = normalize(face + across*width*edge*.52);\n"
+	"  tint *= (.76 + .26*t + .15*tilt) * float3(1.,.96,.83);\n"
+	"  return float2(width*edge,t);\n"
+	"}\n"
+	"static float leaf_margin(float2 uv) {\n"
+	"  float q = uv.y*(1.24-.24*uv.y);\n"
+	"  float tip = sin(3.14159*q);\n"
+	"  float tooth = .024*sin(uv.y*93.+uv.x);\n"
+	"  return .055 + .89*tip + tooth - abs(uv.x);\n"
+	"}\n"
+	"static float3 blade_tint(float2 uv, float3 rgb) {\n"
+	"  float x = abs(uv.x);\n"
+	"  float line = uv.y - x*(.22+.08*x);\n"
+	"  float phase = line*49. + .7*sin(uv.y*18.);\n"
+	"  float fade = 1.-smoothstep(.6,2.8,fwidth(phase));\n"
+	"  float mid = exp(-x*34.);\n"
+	"  float rib = smoothstep(.73,1.,cos(phase));\n"
+	"  float body = mud(uv*float2(7.,18.))-.5;\n"
+	"  float fine = mud(uv*float2(23.,64.))-.5;\n"
+	"  float tone = .94 + .23*body + .11*uv.x + .085*x;\n"
+	"  tone += fade*(.29*mid + .12*rib + .16*fine);\n"
+	"  float grey = dot(rgb,float3(.24,.61,.15));\n"
+	"  return mix(rgb,float3(grey),.14)*tone;\n"
+	"}\n"
+	"vertex VO world_vs(VI v [[stage_in]], uint id [[vertex_id]],\n"
+	"                   uint root [[instance_id]],\n"
+	"                   const device float4* bends [[buffer(5), function_constant(k_atest)]],\n"
+	"                   constant WF& F [[buffer(1)]], constant WI* I [[buffer(2)]],\n"
 	"                   constant WL* L [[buffer(3)]], constant WD& D [[buffer(4)]],\n"
 	"                   constant SH& S [[buffer(6), function_constant(k_shadow)]],\n"
 	"                   constant GU& G [[buffer(8), function_constant(k_gi)]],\n"
@@ -7024,6 +7414,15 @@ static const char WORLD_MSL[] =
 	"  float3 n = (float4(v.nrm, 0.0) * in.world_inv).xyz;\n"
 	"  if (D.flags & 32u) n = normalize(n);\n"
 	"  VO o;\n"
+	"  if (k_atest && D.style)\n"
+	"    wp.xyz = canopy_bend(wp.xyz,bends[k_canopy ? root : id],in.world,D,false);\n"
+	"  o.blade = -1.;\n"
+	"  if (k_canopy) {\n"
+	"    float3 pos = wp.xyz, tint = v.col.rgb;\n"
+	"    o.blade = canopy_vertex(id,pos,n,tint,v.nrm,D,false);\n"
+	"    wp.xyz = pos;\n"
+	"    v.col.rgb = tint;\n"
+	"  }\n"
 	/* Join rotated terrain tiles on the world grid, as in WORLD_GLSL. */
 	"  float3 grid = round(wp.xyz);\n"
 	"  wp.xyz = select(wp.xyz, grid, abs(wp.xyz - grid) < 0.0005);\n"
@@ -7066,17 +7465,88 @@ static const char WORLD_MSL[] =
 	"                         const device ushort* TL [[buffer(13), function_constant(k_lamps)]],\n"
 	"                         constant LU& LUc [[buffer(14), function_constant(k_lamps)]],\n"
 	"                         depth2d_array<float> lsm [[texture(7), function_constant(k_lamps)]],\n"
-	"                         depth2d_array<float> zlsm [[texture(8), function_constant(k_lamps)]],\n"
+	"                         depth2d_array<float> zlsm [[texture(8), function_constant(k_lamps)]],\n" PBR_TEXTURES_MSL
+	"    constant Sky& dome [[buffer(17), function_constant(k_pbr)]],\n"
+	"    texture2d<float> grain [[texture(12), function_constant(k_pbr)]],\n"
 	"                         constant float4x4* lsmm [[buffer(15), function_constant(k_lamps)]]) {\n"
 	"  float3 c = i.col.rgb, sun = i.sun, amb = i.amb, lmp = i.lmp;\n"
 	"  float shv = 1.0;\n"
 	"  float3 N = (D.flags & 32u) ? normalize(i.nrm) : i.nrm;\n"
+	/* Steps and doors can share vertex normals across sharp edges. */
+	"  bool door = k_pbr && !k_atest && (D.style & 4096u);\n"
+	"  float face_weight = k_pbr && k_pixel && !k_atest ? M.emission.w : 0.;\n"
+	"  if (door || face_weight > 0.) {\n"
+	"    float3 face = cross(dfdx(i.wpos), dfdy(i.wpos));\n"
+	"    if (dot(face, face) > 1e-20) {\n"
+	"      if (dot(face, M.camera.xyz - i.wpos) < 0.) face = -face;\n"
+	"      face = normalize(face);\n"
+	/* Both sides of a door can share the bevel's texture coordinates. */
+	"      if (door && (M.flags & (1u << 23)) && (M.flags & 2048u) &&\n"
+	"          face.y < -.2 && face.y > -.8 &&\n"
+	"          orm.sample(s, i.uv, level(0.)).a < .5)\n"
+	"        face = normalize(float3(face.x, 0., face.z));\n"
+	"      if (door || dot(N, N) < 1e-12) N = face;\n"
+	"      else {\n"
+	"        float3 n = mix(normalize(N), face, face_weight);\n"
+	"        N = dot(n, n) < 1e-12 ? face : normalize(n);\n"
+	"      }\n"
+	"    }\n"
+	"  }\n"
+	"  float3 geom = N;\n"
+	"  bool use_pbr = k_pbr && k_pixel && (M.flags & 1u);\n"
+	"  float bark = 0.;\n"
+	"  bool thin = false;\n"
+	"  if (use_pbr && (M.flags & (65536u|131072u|262144u|524288u))) {\n"
+	"    float2 f = fract(i.uv);\n"
+	"    if ((M.flags & 524288u) && all(f >= M.bark.xy) && all(f < M.bark.zw)) {\n"
+	"      use_pbr = false;\n"
+	"      if (i.z < 30. && grain.get_width() > 1)\n"
+	"        bark = bark_relief(orig,grain,s,M,i.uv,i.wpos,N);\n"
+	"    } else if (!(M.flags & 16u)) {\n"
+	"      use_pbr = k_atest && (M.flags & (65536u|131072u|262144u)) &&\n"
+	"                all(i.uv >= M.canopy.xy) && all(i.uv < M.canopy.zw);\n"
+	"      thin = use_pbr && (M.flags & 8192u) && !(M.flags & (1024u|2048u));\n"
+	"      if (thin) use_pbr = false;\n"
+	"    }\n"
+	"  }\n"
+	"  if (k_simple) use_pbr = false;\n"
+	"  float pbr_ao = 1.0;\n"
+	"  float3 pbr_lamp = 0.0;\n"
+	"  float lamp_mix = 0.;\n"
+	"  LampLobes lobes = {};\n"
+	"  Surface r = {};\n"
+	"  if (use_pbr) {\n"
+	"    float3 tint = (M.flags & 128u) ? i.col.rgb : float3(1.0);\n"
+	"    r = pbr_surface(M, i.wpos, normalize(N), i.uv, tint, t, s, nm, orm, orig, false, false, k_atest, k_spec ? SPc.k.w : 0.15, k_shadow ? S.dir.xyz : float3(0));\n"
+	/* Keep the game's MODULATE2X on diffuse color in linear light. */
+	"    if (door) r.base = saturate(2.0 * r.base);\n"
+	"    if ((M.flags & 512u) && !r.water) use_pbr = false;\n"
+	"    else N = r.n;\n"
+	"  }\n"
+	"  float4 tx = t.sample(s, i.uv);\n"
+	"  if (use_pbr) tx.a = r.alpha;\n"
+	"  if (k_atest && (thin || (use_pbr && (M.flags & 8192u) &&\n"
+	"      (M.flags & 24u) == 24u)))\n"
+	"    tx.a = leaf_alpha(orig, s, i.uv, tx.a);\n"
+	"  float alpha = saturate(4.0 * tx.a * i.col.a);\n"
+	"  if (k_atest && !(alpha * 255.0 > F.params.x)) discard_fragment();\n"
+	"  if (k_canopy && (tx.a < .38 ||\n"
+	"      (i.blade.y >= 0. && leaf_margin(i.blade) < 0.))) discard_fragment();\n"
 	"  float4 g = i.gi;\n"
 	"  if (k_gi && k_pixel && G.org.x > 0.5) { g = gi_at(G, PS, gir, gid, i.wpos, normalize(N)); g.rgb *= G.k.x; }\n"
 	"  if (k_pixel) c = lit(i.wpos, N, i.col.rgb, I[i.inst], L, k_shadow ? S.dir.xyz : float3(0.0), g, sun, amb, lmp);\n"
+	"  if (use_pbr) pbr_lamp = lmp / max(i.col.rgb, 0.01);\n"
 	"  if (k_lamps && k_pixel) {\n"
 	"    float3 ld = float3(0.0), la = float3(0.0);\n"
-	"    lamp_light(LUc, LS, TL, i.pos.xy, i.wpos, normalize(N), ld, la, lsm, zlsm, lsmm, i.wpos, true);\n"
+	"    if (use_pbr && !k_atest && !r.water && LUc.t.w < .5 && LUc.k.w > .5)\n"
+	"      lamp_mix = 1. - smoothstep(.46, .72, pbr_day(I[i.inst].ambient.rgb));\n"
+	"    lobes = lamp_light(LUc, LS, TL, i.pos.xy, i.wpos, normalize(N),\n"
+	"                       ld, la, lsm, zlsm, lsmm, i.wpos, true,\n"
+	"                       r.v, lamp_mix > 0. ? r.a2 : 0., r.f0);\n"
+	"    lamp_mix *= lobes.fire;\n"
+	"    if (lamp_mix > 0.)\n"
+	"      lobes.diffuse += pow(max(la, 0.), float3(1.6)) * 2.4;\n"
+	"    pbr_lamp += ld + la;\n"
 	"    c += i.col.rgb * (ld + la);\n" /* (on the vertex colour, as lit() lights) */
 	"    lmp += i.col.rgb * (ld + la);\n"
 	"    amb += i.col.rgb * la;\n"
@@ -7084,6 +7554,7 @@ static const char WORLD_MSL[] =
 	"  if (k_ao) {\n" /* the occlusion takes from the ambient alone; scene_ao_debug 1 shows it */
 	"    float ao = pow(ao_at(A, aot, i.aop), A.k.x);\n"
 	"    if (A.k.z > 0.5) return float4(float3(ao), 1.0);\n"
+	"    pbr_ao = ao;\n"
 	"    c -= amb * (1.0 - ao);\n"
 	"  }\n"
 	"  if (k_gi && G.k.z > 0.5)\n" /* scene_gi_debug: 1 the bounce light on the vertex colour, 2 the ambient's factor, 3 the bounce x 8 */
@@ -7093,27 +7564,103 @@ static const char WORLD_MSL[] =
 	"    uint k = 0;\n"
 	"    while (k < 3 && d > S.cas[k].x) ++k;\n"
 	"    float3 tint = k == 0 ? float3(1.0, 0.55, 0.55) : k == 1 ? float3(0.55, 1.0, 0.55) : k == 2 ? float3(0.55, 0.55, 1.0) : float3(1.0, 1.0, 0.55);\n"
-	"    float nl = dot(normalize(N), S.dir.xyz);\n"
-	"    return float4(nl > 0.0 ? tint * (0.2 + 0.8 * shadow(S, zm, cm, ct, cs, i.wpos, normalize(N), true)) : float3(0.05), 1.0);\n"
+	"    float nl = dot(normalize(i.nrm), S.dir.xyz);\n"
+	"    return float4(nl > 0.0 ? tint * (0.2 + 0.8 * shadow(S, zm, cm, ct, cs, i.wpos, normalize(i.nrm), true)) : float3(0.05), 1.0);\n"
 	"  }\n"
 	"  if (k_shadow) {\n"
-	"    if (any(sun > 0.0)) {\n"
-	"      shv = shadow(S, zm, cm, ct, cs, i.wpos, normalize(N), true);\n"
+	"    bool leaf = thin || (use_pbr && (M.flags & 8192u));\n"
+	"    if (any(sun > 0.0) || leaf) {\n"
+	"      float3 bias = normalize(geom);\n"
+	"      if (leaf && dot(bias, S.dir.xyz) < 0.0) bias = -bias;\n"
+	"      shv = shadow(S, zm, cm, ct, cs, i.wpos, bias, true);\n"
 	"      float3 Y = float3(0.2126, 0.7152, 0.0722);\n" /* where the lamps outshine the sun or moon, its shadow fades out */
 	"      shv = mix(shv, 1.0, saturate(S.ctx.w * dot(lmp, Y) / max(dot(sun, Y), 1e-4)));\n"
 	"      sun *= shv;\n"
 	"    }\n"
 	"    c = saturate(c + sun);\n"
 	"  } else if (k_pixel || k_ao) c = saturate(c + sun);\n"
-	"  float4 tx = t.sample(s, i.uv);\n"
+	"  if (thin) {\n"
+	"    constant WI& wi = I[i.inst];\n"
+	"    float3 L = k_shadow ? S.dir.xyz : wi.sun_dir.xyz;\n"
+	"    float nl = dot(normalize(N),L);\n"
+	"    float back = saturate(-nl);\n"
+	"    float3 V = normalize(M.camera.xyz-i.wpos);\n"
+	"    float through = saturate(-dot(V,L));\n"
+	"    float wrap = .23*(1.-abs(nl)) + back*(.38+.41*through);\n"
+	"    float3 sunlit = wi.sun2_dir.w > 0. && dot(wi.sun2_dir.xyz,L) >\n"
+	"        dot(wi.sun_dir.xyz,L) ? wi.sun2_col.rgb : wi.sun_col.rgb;\n"
+	"    float leaves = smoothstep(-.01,.045,tx.g-tx.b);\n"
+	"    float3 light = sunlit*shv*wrap*float3(1.14,1.05,.65);\n"
+	"    float translucence = (M.flags & 131072u) ? .32 : .76;\n"
+	"    if (wi.sun_dir.w > 0. || wi.sun2_dir.w > 0.)\n"
+	"      c += i.col.rgb*light*mix(.35,1.,leaves)*translucence;\n"
+	"    c += amb*leaves*float3(.20,.23,.15);\n"
+	"  }\n"
 	"  float3 rgb = 2.0 * tx.rgb * c;\n"
 	"  if (F.params.w == 0.0) {\n"
 	"    float3 hi = max(rgb - 0.75, 0.0);\n"
 	"    rgb = min(rgb, 0.75) + hi / (1.0 + 4.0 * hi);\n"
 	"  }\n"
-	"  float4 o = float4(rgb, saturate(4.0 * tx.a * i.col.a));\n"
-	"  if (k_atest && !(o.a * 255.0 > F.params.x)) discard_fragment();\n"
-	"  if (k_spec && k_shadow) {\n" /* the sun's (or moon's) highlight, where it reaches, and the lamps' */
+	"  float4 o = float4(rgb, alpha);\n" PBR_WORLD_MSL
+	"  o.rgb *= 1.+bark;\n"
+	"  if (k_canopy && i.blade.y >= 0.)\n"
+	"    o.rgb = blade_tint(i.blade,o.rgb);\n"
+	"  if (k_atest && (thin || use_pbr) && (M.flags & 262144u) &&\n"
+	"      all(i.uv >= M.canopy.xy) && all(i.uv < M.canopy.zw)) {\n"
+	"    float2 leaf = (i.uv-M.canopy.xy)/(M.canopy.zw-M.canopy.xy);\n"
+	"    float x = 2.*fract(leaf.x*2.)-1.;\n"
+	"    float d = abs(x);\n"
+	"    float path = leaf.y + .12*d + .04*d*d;\n"
+	"    float variation = mud(float2(leaf.x*6.,path*21.));\n"
+	"    float phase = path*191. + 2.5*variation + sin(path*32.);\n"
+	"    float fade = 1.-smoothstep(.55,2.6,fwidth(phase));\n"
+	"    float mid = exp(-d*42.);\n"
+	"    float vein = smoothstep(.52,1.,cos(phase));\n"
+	"    float small = sin(phase*3. + .5*variation);\n"
+	"    float fine = mud(float2(leaf.x*42.,path*220.));\n"
+	"    float light = mud(i.wpos.xz*2.7 + i.wpos.y*1.38);\n"
+	"    float green = smoothstep(.006,.04,tx.g-max(tx.r,tx.b));\n"
+	"    float relief = .19*vein + .29*(fine-.5) + .075*sin(phase);\n"
+	"    relief += .075*small*(1.-smoothstep(.3,.95,fwidth(phase)));\n"
+	"    float folds = .27*(variation-.5) + .18*d + .09*x;\n"
+	"    float3 rib = float3(.67,.56,.24)*mid;\n"
+	"    float3 tissue = float3(.15,.13,.02) + .25*light + folds;\n"
+	"    o.rgb *= 1.+green*(tissue + fade*(rib+relief));\n"
+	"    o.rgb += float3(.105,.112,.043)*green*mid*fade;\n"
+	"  }\n"
+	"  if (k_atest && (thin || use_pbr) && (M.flags & 65536u) && i.z < 9. &&\n"
+	"      all(i.uv >= M.canopy.xy) && all(i.uv < M.canopy.zw)) {\n"
+	"    float2 p = i.uv*float2(orig.get_width(),orig.get_height());\n"
+	"    float px = max(length(dfdx(p)),length(dfdy(p)));\n"
+	"    float fade = (1.-smoothstep(3.,9.,i.z))*(1.-smoothstep(.3,1.,px));\n"
+	"    float3 Y = float3(.25,.65,.1);\n"
+	"    float3 low = orig.sample(s,i.uv,level(1)).rgb;\n"
+	"    float sharp = clamp(dot(tx.rgb-low,Y),-.18,.18);\n"
+	"    float cells = mud(p*1.9) + .66*mud(p*4.5);\n"
+	"    float line = sin(p.x*6. + p.y*4. + 9.*mud(p*.45));\n"
+	"    float grain = .30*(cells-.83)+.049*line+sharp*.65;\n"
+	"    o.rgb *= 1.+fade*(grain+.045);\n"
+	"  }\n"
+	"  if (k_atest && (thin || use_pbr) && (M.flags & 131072u) && i.z < 13. &&\n"
+	"      all(i.uv >= M.canopy.xy) && all(i.uv < M.canopy.zw)) {\n"
+	"    float2 p = i.uv*float2(orig.get_width(),orig.get_height());\n"
+	"    float px = max(length(dfdx(p)),length(dfdy(p)));\n"
+	"    float fade = (1.-smoothstep(5.,13.,i.z))*(1.-smoothstep(.55,1.5,px));\n"
+	"    float tuft = mud(p*float2(.28,.055));\n"
+	"    float bend = mud(p*float2(.71,.16))+.5*tuft;\n"
+	"    float2 q = p*float2(1.88,.19)+bend;\n"
+	"    float fiber = mud(q);\n"
+	"    float curl = mud(q*2.3+fiber*1.2);\n"
+	"    float grain = mud(p*float2(5.1,2.5)+curl*2.);\n"
+	"    float fine = 1.-smoothstep(.15,.65,px);\n"
+	"    float edge = .46*fiber + .26*curl + .14*grain - .21;\n"
+	"    if (tx.a < fade*edge) discard_fragment();\n"
+	"    float coat = .34*(tuft-.5)+.72*(fiber-.5);\n"
+	"    coat += fine*(.68*(curl-.5)+.72*(grain-.5));\n"
+	"    float3 tint = float3(.07,.09,.04)+coat*.89;\n"
+	"    o.rgb *= 1.+fade*tint;\n"
+	"  }\n"
+	"  if (!use_pbr && !thin && k_spec && k_shadow) {\n" /* the sun's (or moon's) highlight, where it reaches, and the lamps' */
 	"    constant WI& in = I[i.inst];\n"
 	"    float3 Nn = normalize(N), V = normalize(S.cam.xyz - i.wpos);\n"
 	"    float wet = SPc.k.z, lum = dot(tx.rgb, float3(0.299, 0.587, 0.114));\n"
@@ -7136,6 +7683,27 @@ static const char WORLD_MSL[] =
 	"    if (SPc.pad.x > 0.0) o.rgb += sp * (SPc.k.x * occ);\n" /* an HDR scene: past white, the tonemap's to roll off */
 	"    else o.rgb = 1.0 - (1.0 - o.rgb) * exp(-sp * (SPc.k.x * occ));\n" /* (a soft shoulder: toward white, never flat white) */
 	"  }\n"
+	"  if (k_pbr && (M.flags & 32768u) && i.z < 30.) {\n"
+	"    float dry = smoothstep(.015,.24,M.camera.w-i.wpos.y);\n"
+	"    float fade = 1.-smoothstep(10.,30.,i.z);\n"
+	"    float3 soil = bank_soil(i.wpos,i.nrm,o.rgb);\n"
+	"    o.rgb = mix(o.rgb,soil,dry*fade);\n"
+	"  }\n"
+#ifdef XI_STUDIO
+	"  uint mode = D.flags >> 28;\n"
+	"  if (mode == 1) return float4(normalize(N)*.5+.5,1.);\n"
+	"  if (mode == 2) return float4(float3(use_pbr ? r.rough : 1.),1.);\n"
+	"  if (mode == 3) return float4(float3(i.z/(10.+i.z)),1.);\n"
+	"  if (mode == 4) return float4(float3(shv),1.);\n"
+	"  if (mode == 5) return float4(g.rgb*3.,1.);\n"
+	"  if (mode == 6) return float4(k_pbr && (M.flags & 1u) ?\n"
+	"    float3(.1,.8,.55) : float3(.15,.16,.2),1.);\n"
+	"  if (mode == 7) return float4(tx.rgb,1.);\n"
+	"  if (mode == 8) {\n"
+	"    uint v = (D.flags >> 6) & 0x3fffffu;\n"
+	"    return float4(float3(v&255u,(v>>8)&255u,v>>16)/255.,1.);\n"
+	"  }\n"
+#endif
 	"  if (i.fog.z > 0.0) o.rgb = mix(i.fog_col, o.rgb, saturate((i.fog.y - i.z) / max(i.fog.y - i.fog.x, 1e-6)));\n"
 	"  return o;\n"
 	"}\n"
@@ -7143,10 +7711,47 @@ static const char WORLD_MSL[] =
 	 * The zone into a shadow cascade: depth only, or alpha tested as the
 	 * walk tests it (MODULATE4X, GREATER 0x60).
 	 */
-	"struct SVO { float4 pos [[position]]; float2 uv; float a; };\n"
+	"struct SVO { float4 pos [[position]]; float2 uv; float a; float2 blade; };\n"
+	/* The static zone shadow persists across frames. Use the rest pose. */
+	"vertex SVO canopy_shadow(VI v [[stage_in]], uint id [[vertex_id]],\n"
+	"                         uint root [[instance_id]],\n"
+	"                         const device float4* bends [[buffer(5)]],\n"
+	"                         constant float4x4& M [[buffer(1)]],\n"
+	"                         const device float4x4* W [[buffer(2)]],\n"
+	"                         constant WD& D [[buffer(4)]]) {\n"
+	"  float3 p = (W[D.inst]*float4(v.pos,1.)).xyz;\n"
+	"  float3 n = 0., tint = v.col.rgb;\n"
+	"  p = canopy_bend(p,bends[root],W[D.inst],D,true);\n"
+	"  SVO o;\n"
+	"  o.blade = canopy_vertex(id,p,n,tint,v.nrm,D,true);\n"
+	"  o.pos = M * float4(p,1.);\n"
+	"  o.uv = v.uv;\n"
+	"  o.a = v.col.a;\n"
+	"  return o;\n"
+	"}\n"
+	"vertex SVO sheet_shadow(VI v [[stage_in]], constant float4x4& M [[buffer(1)]],\n"
+	"                        uint id [[vertex_id]],\n"
+	"                        const device float4* bends [[buffer(5)]],\n"
+	"                        const device float4x4* W [[buffer(2)]],\n"
+	"                        constant WD& D [[buffer(4)]]) {\n"
+	"  float3 p = (W[D.inst]*float4(v.pos,1.)).xyz;\n"
+	"  SVO o;\n"
+	"  o.blade = -1.;\n"
+	"  o.pos = M * float4(canopy_bend(p,bends[id],W[D.inst],D,true),1.);\n"
+	"  o.uv = v.uv;\n"
+	"  o.a = v.col.a;\n"
+	"  return o;\n"
+	"}\n"
+	"fragment void canopy_depth(SVO i [[stage_in]], texture2d<float> t [[texture(0)]],\n"
+	"                           sampler s [[sampler(0)]]) {\n"
+	"  if (i.blade.y >= 0. && leaf_margin(i.blade) < 0.) discard_fragment();\n"
+	"  float a = t.sample(s,i.uv,level(0)).a;\n"
+	"  if (a < .38 || a*i.a*4.*255. <= 96.) discard_fragment();\n"
+	"}\n"
 	"vertex SVO zshadow_vs(VI v [[stage_in]], constant float4x4& M [[buffer(1)]], const device float4x4* W [[buffer(2)]],\n"
 	"                      constant uint& inst [[buffer(4)]]) {\n"
 	"  SVO o;\n"
+	"  o.blade = -1.;\n"
 	"  o.pos = M * (W[inst] * float4(v.pos, 1.0));\n"
 	"  o.uv = v.uv;\n"
 	"  o.a = v.col.a;\n"
@@ -7164,7 +7769,7 @@ typedef struct ScenePipe {
 static struct {
 	int tried;
 	id<MTLLibrary> lib;
-	MTLVertexDescriptor *vd;
+	MTLVertexDescriptor *vd, *canopy;
 	ScenePipe pipe[128];
 	uint32_t npipe;
 	id<MTLDepthStencilState> ds[2]; /* opaque (depth written), blended */
@@ -7214,6 +7819,7 @@ static struct {
 	uint32_t size;
 	id<MTLSamplerState> cmp;
 	id<MTLDepthStencilState> ds;
+	id<MTLRenderPipelineState> canopy, sheet;
 	id<MTLRenderPipelineState> zone[2],
 		chars; /* depth alone, alpha tested; the characters' */
 	int tried;
@@ -7347,7 +7953,8 @@ static void shadow_items_add(const GfxCharFrame *cf, uint32_t from)
 			g_serial;
 		ShItem *o = &g_shd.items[g_shd.nitems++];
 		o->vb = [it->vb->b retain], o->uv = [it->uv->b retain],
-		o->ib = [it->ib->b retain], o->tex = [it->tex->view retain];
+		o->ib = [it->ib->b retain],
+		o->tex = [pbr_shadow_texture(it->tex, 0) retain];
 		o->samp = sampler(&it->samp);
 		o->index_size = it->index_size, o->first = it->first,
 		o->count = it->count, o->prim = it->prim;
@@ -7425,13 +8032,20 @@ static ScenePipe *scene_pipe_find(ScenePipe *v, uint32_t n, uint64_t key)
 	return NULL;
 }
 
+/* A per-instance vertex layout must never stand in for a per-vertex one. */
+#define WK_CANOPY (1ull << 63)
+/* Only a full shader can stand in for both material paths. */
+#define WK_SIMPLE (1ull << 62)
+
 /*
- * key's pipeline when ready, else the ready one sharing the most key bits
- * among those equal to key's in same.
+ * Both keys have five effect bits after the fixed draw state. A fallback
+ * may drop effects, but it cannot use resources the draw did not bind.
  */
 static id<MTLRenderPipelineState> scene_pipe_near(ScenePipe *v, uint32_t n,
-						  uint64_t key, uint64_t same)
+						  uint64_t key, int fixed)
 {
+	uint64_t same = ((1ull << fixed) - 1) | WK_CANOPY;
+	uint64_t unbound = ((31ull << fixed) | WK_SIMPLE) & ~key;
 	void *best = NULL;
 	int score = -1;
 
@@ -7439,7 +8053,8 @@ static id<MTLRenderPipelineState> scene_pipe_near(ScenePipe *v, uint32_t n,
 		void *p = atomic_load(&v[i].p);
 		int sc;
 
-		if (!p || p == PIPE_FAILED || ((v[i].key ^ key) & same))
+		if (!p || p == PIPE_FAILED || ((v[i].key ^ key) & same) ||
+		    (v[i].key & unbound))
 			continue;
 		if (v[i].key == key)
 			return (id<MTLRenderPipelineState>)p;
@@ -7560,6 +8175,10 @@ static int world_init(void)
 	vd.attributes[3].offset = 28, vd.attributes[3].bufferIndex = 0;
 	vd.layouts[0].stride = 36;
 	g_world.vd = vd;
+	g_world.canopy = [vd copy];
+	g_world.canopy.layouts[0].stepFunction =
+		MTLVertexStepFunctionPerInstance;
+	g_world.canopy.layouts[0].stepRate = 1;
 	for (int i = 0; i < 2; ++i) {
 		MTLDepthStencilDescriptor *d =
 			[[MTLDepthStencilDescriptor alloc] init];
@@ -7619,11 +8238,34 @@ static struct {
 	uint64_t zc_serial;
 } g_lamps;
 
+static void lamp_zone_reset(void)
+{
+	/* The collected items borrow buffers from the current zone. */
+	g_lamps.nzi = g_lamps.nzw = 0;
+	memset(g_lamps.z_at, 0, sizeof g_lamps.z_at);
+}
+
 void gfx_lamps(const GfxWorldLight *l, uint32_t n)
 {
 	n = n > 256 ? 256 : n;
 	if (n)
 		memcpy(g_lamps.l, l, n * sizeof *l);
+	if (g_pbr.on) {
+		pbr_zone();
+		for (uint32_t i = 0; i < g_pbr.cfg.nlights && n < 256; i++) {
+			const struct GfxPbrZoneLight *src =
+				&g_pbr.cfg.lights[i];
+			GfxWorldLight *o = &g_lamps.l[n++];
+
+			*o = (GfxWorldLight){ .att = { 1, 0.14f, 0.045f } };
+			memcpy(o->pos, src->pos, 12);
+			o->pos[3] = src->range;
+			memcpy(o->diffuse, src->col, 12);
+			for (int j = 0; j < 3; j++)
+				o->ambient[j] = src->col[j] * 0.14f;
+			o->diffuse[3] = o->ambient[3] = 1;
+		}
+	}
 	g_lamps.n = n, g_lamps.set = g_serial;
 }
 
@@ -7757,6 +8399,8 @@ static int lamps_bind(id<MTLRenderCommandEncoder> e, const float *view,
 	g_lamps.lu[9] = fmaxf(g_fxs.lamp_size, 0.0f) *
 			fmaxf(g_fxs.shadow_softness, 0.0f);
 	g_lamps.lu[10] = g_fxs.shadow_soft_q >= 1.5f ? 8.0f : 4.0f;
+	/* Hand-placed lights carry their own ambient fill. */
+	g_lamps.lu[11] = g_pbr.lamps && !g_pbr.cfg.nlights;
 	[e setFragmentBytes:g_lamps.lu length:sizeof g_lamps.lu atIndex:14];
 	static id<MTLTexture> dummy, zdummy;
 	if (!zdummy) {
@@ -7897,6 +8541,14 @@ static void world_start(ScenePipe *e)
 		[fc setConstantValue:&bo type:MTLDataTypeBool atIndex:4];
 		[fc setConstantValue:&bsp type:MTLDataTypeBool atIndex:5];
 		[fc setConstantValue:&bl type:MTLDataTypeBool atIndex:6];
+		bool pbr = g_pbr.on;
+
+		[fc setConstantValue:&pbr type:MTLDataTypeBool atIndex:11];
+		bool canopy = (k & WK_CANOPY) != 0;
+		bool simple = (k & WK_SIMPLE) != 0;
+
+		[fc setConstantValue:&canopy type:MTLDataTypeBool atIndex:12];
+		[fc setConstantValue:&simple type:MTLDataTypeBool atIndex:13];
 		sh_constants(fc, (int32_t)(k >> 29), 7);
 		NSError *err = nil;
 		id<MTLFunction> vf = [g_world.lib
@@ -7912,7 +8564,7 @@ static void world_start(ScenePipe *e)
 			[[MTLRenderPipelineDescriptor alloc] init];
 		pd.vertexFunction = vf;
 		pd.fragmentFunction = ff;
-		pd.vertexDescriptor = g_world.vd;
+		pd.vertexDescriptor = canopy ? g_world.canopy : g_world.vd;
 		MTLRenderPipelineColorAttachmentDescriptor *c =
 			pd.colorAttachments[0];
 		c.pixelFormat = WK_COLOR(k);
@@ -7949,14 +8601,13 @@ static id<MTLRenderPipelineState> world_pipe(uint64_t key, int record)
 		if (record)
 			scene_pipe_record(0, key);
 	}
-	return scene_pipe_near(g_world.pipe, g_world.npipe, key,
-			       (1ull << 24) - 1);
+	return scene_pipe_near(g_world.pipe, g_world.npipe, key, 24);
 }
 
 static id<MTLRenderPipelineState>
 world_pipeline(int pixel, int atest, int blend, int shadow, int gi, int ao,
 	       int spec, int lamps, MTLPixelFormat color, MTLPixelFormat depth,
-	       MTLPixelFormat stencil)
+	       MTLPixelFormat stencil, uint64_t variant)
 {
 	int32_t sv = shadow ? sh_variant(0) : 0;
 	uint64_t key = (uint64_t)pixel | (uint64_t)atest << 1 |
@@ -7967,7 +8618,7 @@ world_pipeline(int pixel, int atest, int blend, int shadow, int gi, int ao,
 		       (uint64_t)ao << 26 | (uint64_t)spec << 27 |
 		       (uint64_t)lamps << 28 | (uint64_t)sv << 29;
 
-	return world_pipe(key, 1);
+	return world_pipe(key | variant, variant != WK_CANOPY);
 }
 
 static void mat_mul(float *out, const float *a,
@@ -8040,6 +8691,102 @@ void gfx_set_weather(int weather)
 	g_weather = weather;
 }
 
+#include "gfx_cloud_metal.inc"
+#include "gfx_water_surface.h"
+#include "gfx_ocean.h"
+
+static int pond_ready(GfxTex *color);
+
+/* A negative result leaves the native tint for the shoreline pass. */
+static int reflect_surface(const GfxDraw *d)
+{
+	const GfxWorldFrame *f = &g_pbr.frame;
+	uint32_t vp[6];
+
+	if (!g_pbr.reflect || !g_pbr.have_view || !pbr_have_sky() ||
+	    !cloud_valid() || g_pbr.zone_at != g_serial ||
+	    g_pbr.zone_target != g_rt || f->mode != 2 || g_rt_face ||
+	    g_rt_level || memcmp(d->vp, f->vp, sizeof(d->vp)))
+		return 0;
+	attach_vp(f->vp, vp);
+	if (vp[0] || vp[1] || vp[2] != rt_target().width ||
+	    vp[3] != rt_target().height || f->proj[11] != -1)
+		return 0;
+	int ocean = !gfx_water_tint(d);
+
+	if (ocean && (!g_pbr.ocean || !d->tex[0] || d->count > 16384 ||
+		      (g_pbr.zone != 248 && g_pbr.zone != 249) ||
+		      g_pbr.zone != gfx_pbr_pack_get_zone()))
+		return 0;
+	size_t n = (d->count + 2) * 36;
+	const uint8_t *v = pbr_stream(d, 0, n);
+
+	if (!v)
+		return 0;
+	if (ocean) {
+		GfxTex *t = d->tex[0];
+
+		for (int i = 1; i < 8; i++)
+			if (d->tex[i])
+				return 0;
+		if (!gfx_ocean_surface(d, g_pbr.zone, t->pbr_hash, t->w, t->h,
+				       f->view, v, n))
+			return 0;
+		return WATER_OCEAN;
+	}
+	if (!gfx_water_surface(d, g_pbr.iv, v, n))
+		return 0;
+	if (pond_ready(g_rt) &&
+	    gfx_pbr_water_matches(&g_pbr.surface, d->prim, d->count, v, n))
+		return -1;
+	return GFX_WATER_REFLECTION;
+}
+
+struct reflection_uniform {
+	float iv[16], view[16], proj[16], settings[4], offset[4];
+	float sun[4], light[4];
+};
+
+static void reflection_set(id<MTLRenderCommandEncoder> e, int blend,
+			   id<MTLTexture> behind, id<MTLTexture> depth)
+{
+	const GfxWorldFrame *f = &g_pbr.frame;
+	struct reflection_uniform u = { 0 };
+
+	memcpy(u.iv, g_pbr.iv, sizeof(u.iv));
+	memcpy(u.view, f->view, sizeof(u.view));
+	memcpy(u.proj, f->proj, sizeof(u.proj));
+	u.settings[0] = g_pbr.time;
+	u.settings[1] = blend;
+	/* Overcast skies can still have a directional light. */
+	if (blend < 0 && (g_weather == 0 || g_weather == 1)) {
+		memcpy(u.sun, g_pbr.exterior.sun_dir, sizeof(u.sun));
+		memcpy(u.light, g_pbr.exterior.sun_col, sizeof(u.light));
+	}
+	memcpy(u.settings + 2, f->vp + 4, 8);
+	u.offset[0] = f->pixel[0] * .5f;
+	u.offset[1] = f->pixel[1] * .5f;
+	if (g_pbr.zone_target->virt && g_up.mode == 2) {
+		u.offset[0] += g_up.jit[0] / depth.width;
+		u.offset[1] += g_up.jit[1] / depth.height;
+	}
+	[e setFragmentTexture:behind atIndex:8];
+	[e setFragmentTexture:depth atIndex:9];
+	[e setFragmentTexture:g_cloud.faces atIndex:10];
+	[e setFragmentBytes:&u length:sizeof(u) atIndex:5];
+}
+
+static void reflection_bind(const GfxDraw *d, int ocean)
+{
+	int blend = ocean ? -1 : d->pipe.dst == 2;
+	id<MTLTexture> color =
+		ocean && g_fx.wave == WAVE_TINTED ? g_fx.wave_color : g_fx.wcol;
+
+	reflection_set(g_enc, blend, color, g_fx.wdep);
+}
+
+#include "gfx_water_metal.inc"
+
 /*
  * Keep a zone batch's opaque items and world matrices for lamp_zone_cubes at
  * the frame's end. A frame draws the zone in several batches.
@@ -8066,6 +8813,8 @@ static struct {
  */
 static void zone_light(const GfxWorldFrame *f)
 {
+	const GfxWorldInst *exterior = NULL;
+
 	if (g_zl.at != g_serial) {
 		g_zl.n = 0;
 		g_zl.best = 0;
@@ -8089,6 +8838,14 @@ static void zone_light(const GfxWorldFrame *f)
 		}
 		if (++g_zl.count[k] > g_zl.count[g_zl.best])
 			g_zl.best = k;
+		if (k == g_zl.best)
+			exterior = w;
+	}
+	if (exterior && (g_pbr.doors || g_pbr.reflect) && g_pbr_hashing) {
+		g_pbr.exterior = *exterior;
+		memcpy(&g_pbr.frame, f, offsetof(GfxWorldFrame, inst));
+		g_pbr.zone_at = g_serial;
+		g_pbr.zone_target = g_rt;
 	}
 	if (g_zl.n) {
 		g_zl.l = g_zl.seen[g_zl.best];
@@ -8238,7 +8995,10 @@ static void lamp_zone_cubes(id<MTLCommandBuffer> cb)
 				[e setRenderPipelineState:g_shd.zone[at]],
 					cur = at;
 			if (at) {
-				[e setFragmentTexture:it->tex->view atIndex:0];
+				[e setFragmentTexture:pbr_shadow_texture(
+							      it->tex,
+							      it->mesh_hash)
+					      atIndex:0];
 				[e setFragmentSamplerState:sampler(&it->samp)
 						   atIndex:0];
 			}
@@ -8257,29 +9017,41 @@ static void lamp_zone_cubes(id<MTLCommandBuffer> cb)
 			g_lamps.z_at[todo[i]] = g_serial;
 }
 
-static int world_draw(const GfxWorldFrame *f);
+static int world_draw(const GfxWorldFrame *f, int door);
 
 int gfx_world_draw(const GfxWorldFrame *f)
 {
 	gfx_cpu_enter(GFX_CPU_WORLD);
-	int drew = world_draw(f);
+	int drew = world_draw(f, 0);
 
 	gfx_cpu_leave(GFX_CPU_WORLD);
 	return drew;
 }
 
-static int world_draw(const GfxWorldFrame *f)
+static int world_draw(const GfxWorldFrame *f, int door)
 {
 	if (!g_dev || !f->nitem || !world_init())
 		return 0;
 	uint64_t t0 = gfx_profiling ? gfx_now_ns() : 0;
 	int drew = 0;
 	@autoreleasepool {
+		GfxWorldFrame replaced;
+
+		if (g_pbr.on && !door) {
+			pbr_zone();
+			pbr_pump();
+			g_pbr.have_view = gfx_mat_inverse(g_pbr.iv, f->view);
+			replaced = *f;
+			pbr_world(&replaced, NULL);
+			f = &replaced;
+			if (!f->nitem)
+				return 1;
+		}
 		/*
 		 * Timed: its own render pass (one extra load and store of the
 		 * target, only while timing).
 		 */
-		int timed = gfx_pass_timing_on();
+		int timed = !door && gfx_pass_timing_on();
 		if (timed)
 			end_pass(), g_pass_next = GFX_PASS_WORLD;
 		if (!begin_pass()) {
@@ -8314,7 +9086,11 @@ static int world_draw(const GfxWorldFrame *f)
 		memcpy(ring((size_t)nl * sizeof(GfxWorldLight), 256, &lb, &lo),
 		       lights, (size_t)nl * sizeof(GfxWorldLight));
 		[g_enc setVertexBuffer:fb offset:fo atIndex:1];
+		/* Alpha-tested draws share the optional bend stream. */
+		[g_enc setVertexBuffer:fb offset:fo atIndex:5];
 		[g_enc setFragmentBuffer:fb offset:fo atIndex:1];
+		if (g_pbr.on)
+			cloud_bind();
 		[g_enc setVertexBuffer:ib offset:io atIndex:2];
 		[g_enc setFragmentBuffer:ib offset:io atIndex:2];
 		[g_enc setVertexBuffer:lb offset:lo atIndex:3];
@@ -8334,31 +9110,26 @@ static int world_draw(const GfxWorldFrame *f)
 		 */
 		GfxWorldFrame fa = *f;
 		attach_vp(f->vp, fa.vp);
-		ao_note(&fa, depth);
+		if (!door)
+			ao_note(&fa, depth);
 		int ao = ao_bind(g_enc);
 		if (gfx_tracing && (ao || isnan(gfx_trace.scene.ao_bound)))
 			gfx_trace.scene.ao_bound = (float)ao;
 		int spec = spec_bind(g_enc, shadow && pixel);
-		zone_light(f);
+		if (!door)
+			zone_light(f);
 		int lamps = pixel && lamps_bind(g_enc, f->view, f->proj, fa.vp);
 		float lod_bias = rt_upscaled() ? g_up.bias : 0.0f;
-		if (lamps)
+		if (lamps && !door)
 			lamp_zone_collect(f);
 		id<MTLRenderPipelineState> cur = nil;
 		id<MTLDepthStencilState> curds = nil;
 		int cull = -1, bias = INT_MIN;
 		for (uint32_t i = 0; i < f->nitem; ++i) {
 			const GfxWorldItem *it = &f->item[i];
-			if (!it->vb || !it->tex || !it->count)
+			if ((!it->vb && !door) || !it->tex || !it->count)
 				continue;
 			int blend = (it->flags & GFX_WORLD_BLEND) != 0;
-			id<MTLRenderPipelineState> p = world_pipeline(
-				pixel, (it->flags & GFX_WORLD_ATEST) != 0,
-				blend, shadow, gi, ao, spec, lamps, cf, df, sf);
-			if (!p)
-				continue;
-			if (p != cur)
-				[g_enc setRenderPipelineState:p], cur = p;
 			id<MTLDepthStencilState> ds = g_world.ds[blend];
 			if (ds != curds)
 				[g_enc setDepthStencilState:ds], curds = ds;
@@ -8376,16 +9147,22 @@ static int world_draw(const GfxWorldFrame *f)
 					 slopeScale:-(float)zb * 0.5f
 					      clamp:0],
 					bias = zb;
-			[g_enc setVertexBuffer:it->vb->b offset:0 atIndex:0];
-			it->vb->used = g_serial;
-			struct {
-				uint32_t inst, flags;
-			} dc = { it->inst, it->flags };
-			[g_enc setVertexBytes:&dc length:sizeof dc atIndex:4];
-			[g_enc setFragmentBytes:&dc length:sizeof dc atIndex:4];
+			struct world_draw_state dc = { .inst = it->inst,
+						       .flags = it->flags };
+			if (door)
+				dc.style = PBR_FIXED_ALBEDO;
+#ifdef XI_STUDIO
+			/* The low six bits belong to GFX_WORLD_*. */
+			if (studio_debug)
+				dc.flags |= studio_debug << 28 | (i + 1) << 6;
+			if (studio_pick == i + 1)
+				studio_hit = *it;
+#endif
+			struct canopy_mesh *mesh = NULL;
 			GfxSampler sk = it->samp;
-			sk.addr_u = sk.addr_v = sk.addr_w =
-				(it->flags & GFX_WORLD_CLAMP) ? 3 : 1;
+			if (!door)
+				sk.addr_u = sk.addr_v = sk.addr_w =
+					(it->flags & GFX_WORLD_CLAMP) ? 3 : 1;
 			if (g_fxs.fx != 0.0f && g_fxs.aniso > 1.0f &&
 			    it->tex->levels > 1 && it->tex->levels < 32 &&
 			    sk.min >= 2 &&
@@ -8394,7 +9171,23 @@ static int world_draw(const GfxWorldFrame *f)
 				sk.max_aniso = (uint8_t)(g_fxs.aniso > 16.0f ?
 								 16.0f :
 								 g_fxs.aniso);
-			[g_enc setFragmentTexture:it->tex->view atIndex:0];
+			const struct GfxPbrMatParams *m = NULL;
+			int simple = 0;
+
+			if (g_pbr.on)
+				m = pbr_bind(it->tex, it->mesh_hash, !blend, 0,
+					     &sk, &simple);
+			else
+				[g_enc setFragmentTexture:it->tex->view
+						  atIndex:0];
+			id<MTLRenderPipelineState> p = world_pipeline(
+				pixel, (it->flags & GFX_WORLD_ATEST) != 0,
+				blend, shadow, gi, ao, spec, lamps, cf, df, sf,
+				pixel && simple ? WK_SIMPLE : 0);
+			if (!p)
+				continue;
+			if (p != cur)
+				[g_enc setRenderPipelineState:p], cur = p;
 			[g_enc setFragmentSamplerState:it->tex->levels > 1 ?
 							       sampler_bias(
 								       &sk,
@@ -8402,24 +9195,121 @@ static int world_draw(const GfxWorldFrame *f)
 							       sampler(&sk)
 					       atIndex:0];
 			it->tex->used = g_serial;
-			uint32_t n = vertex_count(it->prim, it->count);
-			[g_enc drawPrimitives:
-					it->prim == GFX_TRIANGLESTRIP ?
-						MTLPrimitiveTypeTriangleStrip :
-						MTLPrimitiveTypeTriangle
-				  vertexStart:it->first
-				  vertexCount:n];
+			if (!door && pixel && m && g_pbr.have_view)
+				mesh = canopy_prepare(it,
+						      f->inst[it->inst].world,
+						      m, g_pbr.iv + 12);
+			if (mesh && mesh->vb)
+				canopy_state(&dc, m, g_pbr.iv + 12);
+			[g_enc setVertexBytes:&dc length:sizeof dc atIndex:4];
+			[g_enc setFragmentBytes:&dc length:sizeof dc atIndex:4];
+			if (mesh && mesh->vb) {
+				canopy_sheet(g_enc, mesh);
+			} else {
+				if (!door) {
+					[g_enc setVertexBuffer:it->vb->b
+							offset:0
+						       atIndex:0];
+					it->vb->used = g_serial;
+				}
+				[g_enc drawPrimitives:
+						it->prim == GFX_TRIANGLESTRIP ?
+							MTLPrimitiveTypeTriangleStrip :
+							MTLPrimitiveTypeTriangle
+					  vertexStart:it->first
+					  vertexCount:vertex_count(it->prim,
+								   it->count)];
+			}
 			++drew;
+			if (!mesh || !mesh->roots)
+				continue;
+			/* Light the narrow strips per vertex. */
+			p = world_pipeline(0, 1, 0, shadow, 0, 0, 0, 0, cf, df,
+					   sf, WK_CANOPY);
+			if (!p)
+				continue;
+			cur = p;
+			cull = 0;
+			[g_enc setRenderPipelineState:p];
+			[g_enc setCullMode:MTLCullModeNone];
+			if (!mesh->vb) {
+				canopy_state(&dc, m, g_pbr.iv + 12);
+				[g_enc setVertexBytes:&dc
+					       length:sizeof dc
+					      atIndex:4];
+			}
+			drew += canopy_draw(g_enc, it, &dc, mesh,
+					    f->inst[it->inst].world,
+					    f->view_proj);
 		}
 		/* the game's next draw does not find what g_bound says */
 		bound_forget();
-		g_cmd_draws += drew;
+		if (!door)
+			g_cmd_draws += drew;
 		if (timed)
 			end_pass();
 	}
-	if (gfx_profiling)
+	if (!door && gfx_profiling)
 		g_prof.draw_ns += gfx_now_ns() - t0, g_prof.draws += drew;
 	return drew > 0;
+}
+
+/*
+ * Some animated doors use the zone vertex format. Recover the moving
+ * transform from the game's world-view matrix and shade it in place.
+ * Other fixed draws retain their original pipeline.
+ */
+static int pbr_door(const GfxDraw *d, GfxSampler sk)
+{
+	const GfxStage *st = &d->fs.st[0];
+
+	if (!g_pbr.doors || g_pbr.zone_at != g_serial ||
+	    g_pbr.zone_target != g_rt || !g_pbr.have_view || g_rt_face ||
+	    g_rt_level || !depth_attachment() || g_pbr.frame.mode != 2 ||
+	    d->u.stride[0] != 36 || d->vertex_start || d->u.vofs ||
+	    d->indices || d->ibuf || st->cop != 5 || st->ca1 != 2 ||
+	    st->ca2 != 1 || d->vs.ttf[0] || d->vs.tci[0] || d->vs.specular ||
+	    !d->vs.lighting || d->scissor[2] || d->depth.stencil ||
+	    !d->depth.zenable || d->depth.zfunc != 4 || d->fill != 3 ||
+	    d->pipe.write_mask != 15 || d->count > 16384 ||
+	    (d->prim != GFX_TRIANGLELIST && d->prim != GFX_TRIANGLESTRIP) ||
+	    memcmp(d->vp, g_pbr.frame.vp, sizeof(d->vp)) ||
+	    !pbr_element(d, GFX_R_POSITION, GFX_FLOAT3, 0) ||
+	    !pbr_element(d, GFX_R_NORMAL, GFX_FLOAT3, 12) ||
+	    !pbr_element(d, GFX_R_DIFFUSE, GFX_D3DCOLOR, 24) ||
+	    !pbr_element(d, GFX_R_TEXCOORD0, GFX_FLOAT2, 28))
+		return 0;
+	GfxWorldItem item = { .tex = d->tex[0],
+			      .prim = d->prim,
+			      .count = d->count,
+			      .flags = GFX_WORLD_NORMALIZE,
+			      .samp = sk };
+	GfxWorldInst inst = g_pbr.exterior;
+	GfxWorldFrame f = g_pbr.frame;
+	float clip[16];
+
+	if (!pbr_stream(d, 0, 36 * vertex_count(d->prim, d->count)))
+		return 0;
+	gfx_mat_mul(clip, d->u.wv, f.proj);
+	for (int i = 0; i < 16; i++)
+		if (fabsf(clip[i] - d->u.wvp[i]) > 0.001f)
+			return 0;
+	gfx_mat_mul(inst.world, d->u.wv, g_pbr.iv);
+	if (!gfx_mat_inverse(inst.world_inv, inst.world))
+		return 0;
+	for (int i = 0; i < GFX_WORLD_LIGHTS; i++)
+		inst.light[i] = -1;
+	if (d->cull == 2)
+		item.flags |= GFX_WORLD_MIRRORED;
+	if (d->cull == 1)
+		item.flags |= GFX_WORLD_TWOSIDED;
+	f.zbias_opaque = d->zbias;
+	f.inst = &inst;
+	f.item = &item;
+	f.ninst = f.nitem = 1;
+	/* The fixed draw already bound stream zero and recorded the caster. */
+	world_draw(&f, 1);
+	return 1;
 }
 
 /* --- the scene renderer's characters (gfx_chars_draw, gfx.h) --- */
@@ -8433,6 +9323,7 @@ static int world_draw(const GfxWorldFrame *f)
 static const char CHARS_MSL[] =
 	"#include <metal_stdlib>\n"
 	"using namespace metal;\n"
+	"constant bool k_pbr [[function_constant(9)]];\n"
 	"constant bool k_shadow [[function_constant(0)]];\n"
 	"constant bool k_gi [[function_constant(1)]];\n"
 	"constant bool k_ao [[function_constant(2)]];\n"
@@ -8442,14 +9333,17 @@ static const char CHARS_MSL[] =
 	"constant int k_probe [[function_constant(6)]];\n"
 	"constant bool k_charsh [[function_constant(7)]];\n"
 	"constant bool k_band [[function_constant(8)]];\n" SHADOW_MSL SPEC_MSL
-		LAMP_MSL GI_MSL AO_MSL
+		LAMP_MSL GI_MSL AO_MSL PBR_TYPES_MSL PBR_WATER_GLSL
+			PBR_END_MSL PBR_MSL
 	"struct CF { float4 params; };\n" /* alpha reference 0..255, the pixel-centre fixup */
 	"struct CL { float4 pos, dir, diffuse, ambient, att; };\n"
 	"struct CS { float4x4 wvp, world; CL light[4]; float4 ambient, md, ma, me, tf, fog, fog_col; };\n"
+	"struct CE { float4x4 wv, tm; float4 kind; };\n"
 	"struct CD { uint palette, state, mirror, pad; };\n"
 	"struct CVI { float4 a [[attribute(0)]]; float4 b [[attribute(1)]]; float4 na [[attribute(2)]]; float4 nb [[attribute(3)]];\n"
 	"             uint bones [[attribute(4)]]; uint mir [[attribute(5)]]; float2 uv [[attribute(6)]]; };\n"
 	"struct CVO { float4 pos [[position]]; float2 uv; float4 col; float3 sun; float3 wp; float3 wn; float z; float3 lmd [[flat]];\n"
+	"             float4 gi; float4 env;\n"
 	"             float3 lma [[flat]];\n"
 	"             float4 tf [[flat]]; float4 fog [[flat]]; float3 fog_col [[flat]]; float4 aop; float3 camb; };\n"
 	"constant float3 SIGN[4] = { float3(1.0), float3(-1.0, 1.0, 1.0), float3(1.0, -1.0, 1.0), float3(1.0, 1.0, -1.0) };\n"
@@ -8470,6 +9364,7 @@ static const char CHARS_MSL[] =
 	"  return (MA * a + MB * b).xyz;\n"
 	"}\n"
 	"vertex CVO char_vs(CVI v [[stage_in]], constant CF& F [[buffer(2)]], const device float4x4* P [[buffer(3)]],\n"
+	"                   constant CE& ev [[buffer(16), function_constant(k_pbr)]],\n"
 	"                   constant CS* S [[buffer(4)]], constant CD& D [[buffer(5)]],\n"
 	"                   constant SH& H [[buffer(6), function_constant(k_shadow)]],\n"
 	"                   constant GU& G [[buffer(8), function_constant(k_gi)]],\n"
@@ -8487,8 +9382,15 @@ static const char CHARS_MSL[] =
 	"  o.pos.x += o.pos.w * F.params.y;\n"
 	"  o.pos.y -= o.pos.w * F.params.z;\n"
 	"  o.uv = v.uv;\n"
+	"  o.env = float4(0);\n"
+	"  if (k_pbr && ev.kind.x > 0.0) {\n"
+	"    float3 ne = normalize((ev.wv * float4(n, 0.0)).xyz);\n"
+	"    float3 ec = ev.kind.x > 1.5 ? reflect(normalize((ev.wv * float4(p, 1.0)).xyz), ne) : ne;\n"
+	"    o.env = float4((ev.tm * float4(ec, 1.0)).xyz, ev.kind.y);\n"
+	"  }\n"
+	"  o.gi = float4(0, 0, 0, 1);\n"
 	"  float3 amb = s.ambient.rgb, dif = float3(0.0), sun = float3(0.0);\n"
-	"  if (k_gi) { float4 g = gi_at(G, PS, gir, gid, wp, wn); amb = amb * g.a + g.rgb * G.k.x; }\n" /* the bounce light */
+	"  if (k_gi) { float4 g = gi_at(G, PS, gir, gid, wp, wn); amb = amb * g.a + g.rgb * G.k.x; o.gi = float4(g.rgb * G.k.x, g.a); }\n" /* the bounce light */
 	"  for (int k = 0; k < 4; ++k) {\n"
 	"    CL l = s.light[k];\n"
 	"    if (l.dir.w == 0.0 || (k_lamps && l.dir.w > 1.5)) continue;\n" /* (point lights: the lamps, per pixel: char_fs) */
@@ -8518,6 +9420,11 @@ static const char CHARS_MSL[] =
 	"  return o;\n"
 	"}\n"
 	"fragment float4 char_fs(CVO i [[stage_in]], constant CF& F [[buffer(2)]], texture2d<float> t [[texture(0)]],\n"
+	"    constant CS* states [[buffer(4), function_constant(k_pbr)]],\n"
+	"    constant CD& draw [[buffer(5), function_constant(k_pbr)]],\n"
+	"    texture2d<float> et [[texture(12), function_constant(k_pbr)]],\n"
+	"    texturecube<float> cube [[texture(13), function_constant(k_pbr)]],\n"
+	"    sampler es [[sampler(2), function_constant(k_pbr)]],\n"
 	"                        sampler sm [[sampler(0)]], constant SH& H [[buffer(6), function_constant(k_shadow)]],\n"
 	"                        depth2d_array<float> zm [[texture(1), function_constant(k_shadow)]],\n"
 	"                        depth2d_array<float> cm [[texture(2), function_constant(k_shadow)]],\n"
@@ -8531,13 +9438,27 @@ static const char CHARS_MSL[] =
 	"                        const device ushort* TL [[buffer(13), function_constant(k_lamps)]],\n"
 	"                        constant LU& LUc [[buffer(14), function_constant(k_lamps)]],\n"
 	"                        depth2d_array<float> lsm [[texture(7), function_constant(k_lamps)]],\n"
-	"                        depth2d_array<float> zlsm [[texture(8), function_constant(k_lamps)]],\n"
+	"                        depth2d_array<float> zlsm [[texture(8), function_constant(k_lamps)]],\n" PBR_TEXTURES_MSL
 	"                        constant float4x4* lsmm [[buffer(15), function_constant(k_lamps)]]) {\n"
 	"  float4 tx = t.sample(sm, i.uv);\n"
+	"  bool use_pbr = k_pbr && (M.flags & 1u);\n"
+	"  float pbr_ao = 1.0, env_weight = 0.0;\n"
+	"  float4 evc = float4(0);\n"
+	"  bool env = k_pbr && i.env.w > 0.0;\n"
+	"  Surface r = {};\n"
+	"  if (use_pbr) {\n"
+	"    float3 tint = env ? float3(1.0) : 2.0 * i.tf.rgb;\n"
+	"    r = pbr_surface(M, i.wp, normalize(i.wn), i.uv, tint, t, sm, nm, orm, orig, true, env, false, k_spec ? SPc.k.w : 0.15, float3(0));\n"
+	"    tx.a = r.alpha;\n"
+	"  }\n"
+	"  if (env) {\n"
+	"    evc = i.env.w > 1.5 ? cube.sample(es, i.env.xyz) : et.sample(es, i.env.xy);\n"
+	"    env_weight = saturate(2.0 * tx.a * i.tf.a);\n"
+	"  }\n"
 	"  float3 col = i.col.rgb, lmp = float3(0.0);\n"
 	"  if (k_lamps) {\n"
 	"    float3 ld = float3(0.0), la = float3(0.0);\n"
-	"    lamp_light(LUc, LS, TL, i.pos.xy, i.wp, normalize(i.wn), ld, la, lsm, zlsm, lsmm, k_shadow ? i.wp + LG.xyz : i.wp, false);\n"
+	"    lamp_light(LUc, LS, TL, i.pos.xy, i.wp, use_pbr ? r.n : normalize(i.wn), ld, la, lsm, zlsm, lsmm, k_shadow ? i.wp + LG.xyz : i.wp, false);\n"
 	"    lmp = i.lmd * ld + i.lma * la;\n"
 	"    col += lmp;\n"
 	"  }\n"
@@ -8545,6 +9466,7 @@ static const char CHARS_MSL[] =
 	"  if (k_ao) {\n"
 	"    float ao = pow(ao_at(A, aot, i.aop), A.k.y);\n"
 	"    if (A.k.z > 0.5) return float4(float3(ao), 1.0);\n"
+	"    pbr_ao = ao;\n"
 	"    col -= i.camb * (1.0 - ao);\n"
 	"    if (!k_shadow) col = saturate(col);\n"
 	"  }\n"
@@ -8560,8 +9482,12 @@ static const char CHARS_MSL[] =
 	"  }\n"
 	"  float3 c = saturate(2.0 * saturate(2.0 * tx.rgb * col) * i.tf.rgb);\n" /* MODULATE2X, then MODULATE2X by the factor */
 	"  float a = saturate(4.0 * saturate(2.0 * tx.a * i.tf.a) * i.tf.a);\n" /* MODULATE2X, then MODULATE4X */
-	"  if (!(a * 255.0 > F.params.x)) discard_fragment();\n"
-	"  if (k_spec && k_shadow) {\n" /* the sun's highlight: its colour from what it lit here (its diffuse over N.L) */
+	"  if (env) {\n"
+	"    c = saturate(saturate(2.0 * tx.rgb * col) + env_weight * evc.rgb);\n"
+	"    a = saturate(env_weight + evc.a);\n"
+	"  }\n"
+	"  if (!(a * 255.0 > F.params.x)) discard_fragment();\n" PBR_CHAR_MSL
+	"  if (!use_pbr && k_spec && k_shadow) {\n" /* the sun's highlight: its colour from what it lit here (its diffuse over N.L) */
 	"    float3 Nn = normalize(i.wn), V = normalize(H.cam.xyz - i.wp), Ls = H.dir.xyz;\n"
 	"    float3 tc = saturate(2.0 * tx.rgb * i.tf.rgb);\n"
 	"    float lum = dot(tc, float3(0.299, 0.587, 0.114));\n"
@@ -8658,6 +9584,9 @@ static void chars_start(ScenePipe *e)
 		[fc setConstantValue:&bo type:MTLDataTypeBool atIndex:2];
 		[fc setConstantValue:&bsp type:MTLDataTypeBool atIndex:3];
 		[fc setConstantValue:&bl type:MTLDataTypeBool atIndex:4];
+		bool pbr = g_pbr.on;
+
+		[fc setConstantValue:&pbr type:MTLDataTypeBool atIndex:9];
 		sh_constants(fc, (int32_t)(k >> 26), 5);
 		NSError *err = nil;
 		id<MTLFunction> vf = [g_chars.lib newFunctionWithName:@"char_vs"
@@ -8696,8 +9625,7 @@ static id<MTLRenderPipelineState> chars_pipe(uint64_t key, int record)
 		if (record)
 			scene_pipe_record(1, key);
 	}
-	return scene_pipe_near(g_chars.pipe, g_chars.npipe, key,
-			       (1ull << 21) - 1);
+	return scene_pipe_near(g_chars.pipe, g_chars.npipe, key, 21);
 }
 
 static id<MTLRenderPipelineState> chars_pipeline(int shadow, int gi, int ao,
@@ -8718,8 +9646,8 @@ static id<MTLRenderPipelineState> chars_pipeline(int shadow, int gi, int ao,
 
 int gfx_chars_env(void)
 {
-	return 0;
-} /* (its environment-mapped meshes the game's) */
+	return g_pbr.on;
+}
 static int chars_draw(const GfxCharFrame *f);
 
 int gfx_chars_draw(const GfxCharFrame *f)
@@ -8738,6 +9666,14 @@ static int chars_draw(const GfxCharFrame *f)
 	uint64_t t0 = gfx_profiling ? gfx_now_ns() : 0;
 	int drew = 0;
 	@autoreleasepool {
+		GfxCharFrame replaced;
+
+		if (g_pbr.on) {
+			pbr_pump();
+			replaced = *f;
+			pbr_chars(&replaced);
+			f = &replaced;
+		}
 		int timed = gfx_pass_timing_on();
 		if (timed)
 			end_pass(), g_pass_next = GFX_PASS_CHARS;
@@ -8776,6 +9712,8 @@ static int chars_draw(const GfxCharFrame *f)
 		[g_enc setVertexBytes:cf length:sizeof cf atIndex:2];
 		[g_enc setFragmentBytes:cf length:sizeof cf atIndex:2];
 		[g_enc setVertexBuffer:pb offset:po atIndex:3];
+		if (g_pbr.on)
+			[g_enc setFragmentBuffer:sb offset:so atIndex:4];
 		[g_enc setVertexBuffer:sb offset:so atIndex:4];
 		if (g_shd.on)
 			shadow_bind(g_enc);
@@ -8803,12 +9741,22 @@ static int chars_draw(const GfxCharFrame *f)
 						 length:sizeof lg
 						atIndex:7];
 			}
-			[g_enc setFragmentTexture:it->tex->view atIndex:0];
+			GfxSampler sk = it->samp;
+
+			if (g_pbr.on) {
+				pbr_bind(it->tex, 0, 1, 1, &sk, NULL);
+				pbr_env(f, it);
+				[g_enc setFragmentBytes:dc
+						 length:sizeof dc
+						atIndex:5];
+			} else {
+				[g_enc setFragmentTexture:it->tex->view
+						  atIndex:0];
+			}
 			[g_enc setFragmentSamplerState:
 					it->tex->levels > 1 && rt_upscaled() ?
-						sampler_bias(&it->samp,
-							     g_up.bias) :
-						sampler(&it->samp)
+						sampler_bias(&sk, g_up.bias) :
+						sampler(&sk)
 					       atIndex:0];
 			it->tex->used = g_serial;
 			uint32_t n = vertex_count(it->prim, it->count);
@@ -8894,6 +9842,14 @@ static int shadow_init(uint32_t size)
 		g_shd.zone[1] = shadow_pipeline(g_world.lib, @"zshadow_vs",
 						@"zshadow_fs", g_world.vd,
 						MTLPixelFormatDepth32Float, 0);
+		if (g_pbr_hashing) {
+			g_shd.sheet = shadow_pipeline(
+				g_world.lib, @"sheet_shadow", @"zshadow_fs",
+				g_world.vd, MTLPixelFormatDepth32Float, 0);
+			g_shd.canopy = shadow_pipeline(
+				g_world.lib, @"canopy_shadow", @"canopy_depth",
+				g_world.canopy, MTLPixelFormatDepth32Float, 0);
+		}
 		g_shd.chars = shadow_pipeline(g_chars.lib, @"cshadow_vs",
 					      @"cshadow_fs", g_chars.vd,
 					      MTLPixelFormatDepth16Unorm, 1);
@@ -8987,6 +9943,27 @@ static uint32_t shadow_zone(id<MTLCommandBuffer> cb, const GfxShadowFrame *f,
 	[e setDepthClipMode:MTLDepthClipModeClamp];
 	[e setDepthBias:0 slopeScale:2.0f clamp:0.0f];
 	uint32_t drawn = 0;
+	GfxShadowFrame mapped;
+
+	if (g_pbr.on) {
+		GfxGiZone z = { .world = f->world,
+				.nworld = f->nworld,
+				.item = f->item,
+				.nitem = f->nitem };
+
+		if (n && first < z.nitem) {
+			z.item += first;
+			z.nitem = n < z.nitem - first ? n : z.nitem - first;
+		}
+		pbr_world(NULL, &z);
+		mapped = *f;
+		mapped.world = z.world;
+		mapped.nworld = z.nworld;
+		mapped.item = z.item;
+		mapped.nitem = z.nitem;
+		first = n = 0;
+		f = &mapped;
+	}
 	if (f->nitem && f->nworld) {
 		id<MTLBuffer> wb;
 		NSUInteger wo;
@@ -9004,24 +9981,63 @@ static uint32_t shadow_zone(id<MTLCommandBuffer> cb, const GfxShadowFrame *f,
 			if (!it->vb || !it->count || it->inst >= f->nworld)
 				continue;
 			int at = (it->flags & GFX_WORLD_ATEST) && it->tex;
-			if (at != cur)
-				[e setRenderPipelineState:g_shd.zone[at]],
-					cur = at;
+			struct canopy_mesh *mesh = NULL;
+			struct world_draw_state dc = { .inst = it->inst,
+						       .flags = it->flags };
+
 			if (at) {
-				[e setFragmentTexture:it->tex->view atIndex:0];
+				[e setFragmentTexture:pbr_shadow_texture(
+							      it->tex,
+							      it->mesh_hash)
+					      atIndex:0];
 				[e setFragmentSamplerState:sampler(&it->samp)
 						   atIndex:0];
 				it->tex->used = g_serial;
+				if (g_pbr.on && c < 2 && g_shd.sheet &&
+				    g_fxs.scene >= 1.5f) {
+					struct metal_material *m = pbr_resolve(
+						it->tex, it->mesh_hash);
+
+					if (m)
+						mesh = canopy_prepare(
+							it,
+							f->world +
+								16 * it->inst,
+							&m->params, f->cam);
+					if (mesh)
+						canopy_state(&dc, &m->params,
+							     f->cam);
+				}
 			}
-			[e setVertexBuffer:it->vb->b offset:0 atIndex:0];
-			it->vb->used = g_serial;
-			[e setVertexBytes:&it->inst length:4 atIndex:4];
-			[e drawPrimitives:it->prim == GFX_TRIANGLESTRIP ?
-						  MTLPrimitiveTypeTriangleStrip :
-						  MTLPrimitiveTypeTriangle
-				vertexStart:it->first
-				vertexCount:vertex_count(it->prim, it->count)];
+			[e setVertexBytes:&dc length:sizeof dc atIndex:4];
+			if (mesh && mesh->vb) {
+				[e setRenderPipelineState:g_shd.sheet];
+				canopy_sheet(e, mesh);
+				cur = -1;
+			} else {
+				if (at != cur)
+					[e setRenderPipelineState:g_shd.zone[at]],
+						cur = at;
+				[e setVertexBuffer:it->vb->b
+					    offset:0
+					   atIndex:0];
+				it->vb->used = g_serial;
+				[e drawPrimitives:
+						it->prim == GFX_TRIANGLESTRIP ?
+							MTLPrimitiveTypeTriangleStrip :
+							MTLPrimitiveTypeTriangle
+					vertexStart:it->first
+					vertexCount:vertex_count(it->prim,
+								 it->count)];
+			}
 			++drawn;
+			if (mesh && mesh->roots && g_shd.canopy) {
+				[e setRenderPipelineState:g_shd.canopy];
+				drawn += canopy_draw(e, it, &dc, mesh,
+						     f->world + 16 * it->inst,
+						     f->c[c].lmat);
+				cur = -1;
+			}
 		}
 	}
 	[e endEncoding];
@@ -9432,6 +10448,19 @@ static void shadow_begin(const GfxShadowFrame *f)
 		return;
 	uint64_t t0 = gfx_profiling ? gfx_now_ns() : 0;
 	@autoreleasepool {
+		GfxShadowFrame mapped;
+		GfxCharFrame chars;
+
+		if (g_pbr.on) {
+			pbr_zone();
+			mapped = *f;
+			if (f->chars) {
+				chars = *f->chars;
+				pbr_chars(&chars);
+				mapped.chars = &chars;
+			}
+			f = &mapped;
+		}
 		if (!shadow_init(f->size))
 			return;
 		ShU *u = &g_shd.u;
@@ -9677,8 +10706,7 @@ static const char POST_MSL[] =
 	"vertex PV post_vs(uint vid [[vertex_id]]) {\n"
 	"  float2 p = float2((vid << 1) & 2, vid & 2);\n"
 	"  PV o; o.pos = float4(p * float2(2.0, -2.0) + float2(-1.0, 1.0), 0.0, 1.0); o.uv = p; return o;\n"
-	"}\n"
-	"struct PU {\n"
+	"}\n" MARSH_MSL "struct PU {\n"
 	"  float4 vp;    // the scene's viewport in its target, pixels\n"
 	"  float4 src;   // the texture read: width, height, 1 / width, 1 / height\n"
 	"  float4 bloom; // threshold, knee, glow weight, strength\n"
@@ -9813,28 +10841,35 @@ static const char POST_MSL[] =
 	"              t0.sample(s, uv + float2(-t.x, t.y)).rgb + t0.sample(s, uv + float2(t.x, t.y)).rgb) * 0.25;\n"
 	"  return float4(b, a);\n"
 	"}\n"
-	"// --- the modern fog (fog_modern): light scattered by the air between the eye and each point, and the point's light dimmed\n"
-	"// by it - not a fade to grey. Thick as the game's fog says (its end the far limit, where little is left to see) and\n"
-	"// thinning with height; its colour the game's fog colour, bluer away from the sun and warm toward it (the air's forward\n"
-	"// scattering); the lamps' light scattered round them (halos in mist). Over the scene by its own alpha: the colour times\n"
-	"// what gets through, plus what is scattered in\n"
-	"struct FU {\n"
+	/* Both fog paths use the scene depth for aerial perspective. */
+	PBR_TYPES_MSL PBR_SKY_GLSL PBR_END_MSL "struct FU {\n"
 	"  float4x4 ivp; // the scene's clip space to the world round the camera (the view's turn alone)\n"
-	"  float4 cam;   // the camera, world; w: how far the fog goes (beyond: the sky)\n"
+	"  float4 cam;\n"
 	"  float4 sun;   // toward the sun (or moon), world; w: the forward lobe's g\n"
 	"  float4 sunc;  // its scattered colour (0 with the shafts on: theirs)\n"
-	"  float4 airc;  // the air's own colour (the game's fog colour, cooled)\n"
+	"  float4 airc;  // zone fog colour and reciprocal fog range\n"
 	"  float4 p;     // density at the camera's height, its falloff with height, the lamps' halo strength, the 8-bit dither\n"
 	"  float4 vp;    // the scene's viewport in its target\n"
 	"  float4 lt;    // the lamps' tiles: origin x, y, tiles across, down (0: no lamps)\n"
 	"  float4 dbg;   // x: fog_debug; y: how far above the game's light its lantern hangs (the halo's centre)\n"
 	"};\n"
 	"struct FL { float4 pos, col, att, amb; };\n"
-	"// optical depth along t in [0, d] of dir from the camera: density p.x at the camera's height, falling as exp(-k * rise)\n"
-	"static float fog_tau(constant FU& u, float3 dir, float d) {\n"
-	"  float rise = -dir.y * d * u.p.y;\n" /* (y down: up is -y) */
+	/* The integral of exponential height fog, with Y down. */
+	"static float fog_tau(float2 p, float3 dir, float d) {\n"
+	"  float rise = max(-dir.y * d * p.y, -20.0);\n"
 	"  float f = abs(rise) < 1e-3 ? 1.0 - 0.5 * rise : (1.0 - exp(-rise)) / rise;\n"
-	"  return u.p.x * d * f;\n"
+	"  return p.x * d * f;\n"
+	"}\n"
+	"static float fog_phase(float g, float mu) {\n"
+	"  float d = max(1.0 + g * g - 2.0 * g * mu, 1e-4);\n"
+	"  return min(0.25 * (1.0 - g * g) / pow(d, 1.5), 1.0);\n"
+	"}\n"
+	/* Diffuse skylight gives way to the zone's horizon colour. */
+	"static float3 fog_air(float4 air, float mu, float d) {\n"
+	"  float3 sky = luma(air.rgb) * float3(0.88, 0.97, 1.18);\n"
+	"  float ray = 0.75 * (1.0 + mu * mu);\n"
+	"  float3 mid = mix(air.rgb, sky, 0.3) * ray;\n"
+	"  return mix(mid, air.rgb, smoothstep(0.5, 2.0, d * air.w));\n"
 	"}\n"
 	"// a point light's light scattered toward the eye along the ray inside its reach: the integral of 1 / r^2 in closed form\n"
 	"static float fog_lamp(float3 Lp, float range, float3 dir, float d) {\n"
@@ -9849,17 +10884,20 @@ static const char POST_MSL[] =
 	"                         const device FL* LS [[buffer(1)]], const device ushort* TL [[buffer(2)]]) {\n"
 	"  float2 fp = in.pos.xy;\n"
 	"  float d0 = dt.read(uint2(fp));\n"
-	"  if (d0 >= 0.99999) return float4(0.0);\n" /* the sky: the game's own, with its own haze */
 	"  float2 n = float2((fp.x - u.vp.x) / u.vp.z * 2.0 - 1.0, 1.0 - (fp.y - u.vp.y) / u.vp.w * 2.0);\n"
+	"  if (d0 >= 0.99999) {\n"
+	"    if (u.dbg.z <= 0.0) return float4(0.0);\n"
+	"    float4 ws = u.ivp * float4(n, 0.5, 1.0);\n"
+	"    return float4(pbr_eval_sky(normalize(ws.xyz / ws.w), u.sun.xyz, u.dbg.w), 1.0);\n"
+	"  }\n"
 	"  float4 w = u.ivp * float4(n, d0, 1.0);\n"
 	"  float3 v = w.xyz / w.w;\n"
-	"  float l = length(v), d = min(l, u.cam.w);\n"
-	"  float3 dir = v / max(l, 1e-4);\n"
-	"  float T = exp(-fog_tau(u, dir, d));\n"
-	"  float g = u.sun.w, mu = dot(dir, u.sun.xyz);\n"
-	"  float mie = min(0.25 * (1.0 - g * g) / pow(max(1.0 + g * g - 2.0 * g * mu, 1e-4), 1.5), 1.0); /* (held to 1, as the shafts) */\n"
-	"  float ray = 0.75 * (1.0 + mu * mu);\n" /* (Rayleigh: a little more toward and away from the sun than across) */
-	"  float3 I = (u.airc.rgb * ray + u.sunc.rgb * mie) * (1.0 - T);\n"
+	"  float d = length(v);\n"
+	"  float3 dir = v / max(d, 1e-4);\n"
+	"  float T = exp(-fog_tau(u.p.xy, dir, d));\n"
+	"  float mu = dot(dir, u.sun.xyz);\n"
+	"  float3 sun = u.sunc.rgb * fog_phase(u.sun.w, mu);\n"
+	"  float3 I = (fog_air(u.airc, mu, d) + sun) * (1.0 - T);\n"
 	"  if (u.lt.z > 0.0 && u.p.z > 0.0) {\n" /* the lamps in this tile: their light scattered in the mist round them */
 	"    int2 tq = int2((fp - u.lt.xy) / 64.0);\n"
 	"    if (all(tq >= 0) && tq.x < int(u.lt.z) && tq.y < int(u.lt.w)) {\n"
@@ -9868,7 +10906,9 @@ static const char POST_MSL[] =
 	"      for (uint k = 0; k < uint(L[0]); ++k) {\n"
 	"        FL lm = LS[L[1 + k]];\n"
 	"        float3 Lp = lm.pos.xyz - u.cam.xyz - float3(0.0, u.dbg.y, 0.0);\n"
-	"        I += lm.col.rgb * (sig * fog_lamp(Lp, lm.pos.w, dir, d) * exp(-fog_tau(u, dir, max(dot(Lp, dir), 0.0))));\n"
+	"        float t = clamp(dot(Lp, dir), 0.0, d);\n"
+	"        float Tlamp = exp(-fog_tau(u.p.xy, dir, t));\n"
+	"        I += lm.col.rgb * (sig * fog_lamp(Lp, lm.pos.w, dir, d) * Tlamp);\n"
 	"      }\n"
 	"    }\n"
 	"  }\n"
@@ -9876,11 +10916,9 @@ static const char POST_MSL[] =
 	"  float a = 1.0 - T;\n"
 	"  if (a < 1e-4 && all(I < 1e-4)) return float4(0.0);\n"
 	"  float r = fract(sin(dot(fp, float2(12.9898, 78.233))) * 43758.5453) - 0.5;\n"
-	"  return float4(max(I / max(a, 1e-4) + r * u.p.w / max(a, 1e-4), 0.0), a);\n" /* over: I / a * a + scene * T; dithered at 8 bits */
+	"  return float4(max(I + r * u.p.w, 0.0), a);\n"
 	"}\n"
-	"// --- sun shafts: the sun's (or moon's) light scattered toward the eye along each view ray, where the scene renderer's\n"
-	"// shadow cascades say it reaches; at half or quarter size, over frames, then onto the scene by depth\n"
-	"constant float SU_BAYER[16] = { 0, 8, 2, 10, 12, 4, 14, 6, 3, 11, 1, 9, 15, 7, 13, 5 };\n"
+	/* The sun and moon share the zone's shadow cascades. */
 	"struct SU {\n"
 	"  float4x4 ivp;  // the scene's clip space to the world round the camera (the view's turn alone: no translation)\n"
 	"  float4x4 pvp;  // the world round last frame's camera to last frame's clip space\n"
@@ -9902,7 +10940,7 @@ static const char POST_MSL[] =
 	"  float4 fv;\n"
 	"  float4 wind;\n"
 	"  float4 lt;\n"
-	"  float4 fs;     // x: how much of the air's sky light a sun shadow takes away (fog_shade)\n"
+	"  float4 fs;     // shadow strength, PBR sky, time, sky density\n"
 	"};\n"
 	"struct SL { float4 pos, col, att, amb; };\n"
 	"// low, smooth noise for the ground fog: value noise, two octaves, 0..1\n"
@@ -9916,32 +10954,21 @@ static const char POST_MSL[] =
 	"  float3 q = (x + u.wind.xyz) * u.fv.w;\n"
 	"  return 0.65 * su_vnoise(q) + 0.35 * su_vnoise(q * 2.7 + 13.1);\n"
 	"}\n"
-	"// optical depth from the camera along dir for d, the smooth density alone (closed form; the volume's comp)\n"
-	"static float su_tau(constant SU& u, float3 dir, float d) {\n"
-	"  float rise = -dir.y * d * u.p.y;\n"
-	"  float f = abs(rise) < 1e-3 ? 1.0 - 0.5 * rise : (1.0 - exp(-rise)) / rise;\n"
-	"  return u.p.x * d * f;\n"
-	"}\n"
-	"static float su_lamp(float3 Lp, float range, float3 dir, float d) {\n"
-	"  float tc = dot(Lp, dir), h2 = max(dot(Lp, Lp) - tc * tc, 0.0), r2 = range * range;\n"
-	"  if (h2 >= r2) return 0.0;\n"
-	"  float w = sqrt(r2 - h2), a = max(tc - w, 0.0), b = min(tc + w, d);\n"
-	"  if (b <= a) return 0.0;\n"
-	"  float h = sqrt(max(h2, 0.09));\n"
-	"  return (atan((b - tc) / h) - atan((a - tc) / h)) / h;\n"
-	"}\n"
 	"static float3 su_dir(constant SU& u, float2 fp, float d, thread float& dist) {\n"
 	"  float2 n = float2((fp.x - u.vp.x) / u.vp.z * 2.0 - 1.0, 1.0 - (fp.y - u.vp.y) / u.vp.w * 2.0);\n"
 	"  bool sky = d >= 0.99999;\n"
 	"  float4 w = u.ivp * float4(n, sky ? 0.5 : d, 1.0);\n"
 	"  float3 v = w.xyz / w.w;\n"
 	"  float l = length(v);\n"
-	"  dist = sky ? u.cam.w : min(l, u.cam.w);\n"
+	"  dist = sky ? u.cam.w : l;\n"
+	"  if (u.wind.w < 0.5) dist = min(dist, u.cam.w);\n"
 	"  return v / max(l, 1e-4);\n"
 	"}\n"
-	"// the ray to the surface (or as far as the rays go): steps spread as the square of their order, the first by this pixel's jitter (a 4x4 Bayer\n"
-	"// order turned a golden ratio each frame); the light in-scattered, each step lit where the cascades see the sun\n"
-	"struct SMO { float4 c [[color(0)]]; float t [[color(1)]]; };\n" /* the in-scatter and distance; what gets through */
+	/*
+	 * Filter local light in RGB and the fraction of lit air in alpha.
+	 * A pixel between rays still gets its own sky or surface opacity.
+	 */
+	"struct SMO { float4 c [[color(0)]]; float2 td [[color(1)]]; };\n"
 	"fragment SMO shaft_march(PV in [[stage_in]], constant SU& u [[buffer(0)]], depth2d<float> dt [[texture(0)]],\n"
 	"                            depth2d_array<float> sm [[texture(1)]], const device SL* LS [[buffer(1)]],\n"
 	"                            const device ushort* TL [[buffer(2)]]) {\n"
@@ -9956,17 +10983,16 @@ static const char POST_MSL[] =
 	"  // this texel's jitter: interleaved gradient noise (near blue), turned a golden ratio each frame\n"
 	"  float j = fract(fract(52.9829189 * fract(dot(lp, float2(0.06711056, 0.00583715)))) + u.p.w);\n"
 	"  int n = int(u.p.z);\n"
-	"  float g = u.sunc.w, mu = dot(dir, u.sun.xyz);\n"
-	"  // the forward lobe held to 1 (at g 0.6 it is 2.5 looking into the sun: the low sun washed the whole view out)\n"
-	"  float ph = min(0.25 * (1.0 - g * g) / pow(max(1.0 + g * g - 2.0 * g * mu, 1e-4), 1.5), 1.0);\n"
-	"  float ray = 0.75 * (1.0 + mu * mu);\n"
-	"  float T = 1.0, L = 0.0, ls = 0.0, lin = 0.0, llast = 1.0; float3 A = 0.0;\n"
+	"  float T = 1.0, L = 0.0, ls = 0.0, lin = 0.0, llast = 1.0;\n"
+	"  float reach = min(dist, u.cam.w), t0 = 0.0;\n"
+	"  float2 p = float2(sky ? u.fs.w : u.p.x, u.p.y);\n"
 	"  for (int i = 0; i < n; ++i) {\n"
-	"    // steps closer together near the camera (t grows as the square): beams through trunks and arches are near\n"
-	"    float f = (float(i) + j) / float(n), t = dist * f * f, seg = 2.0 * dist * f / float(n);\n"
+	/* Jitter the shadow sample within each fixed interval. */
+	"    float f = float(i + 1) / float(n);\n"
+	"    float t1 = reach * f * f, t = mix(t0, t1, j);\n"
 	"    float3 x = u.cam.xyz + dir * t;\n"
-	"    float hf = exp(clamp(u.p.y * (x.y - u.cam.y), -10.0, 3.0)); // y down: above the camera thinner\n"
-	"    float rho = u.p.x * hf;\n"
+	"    float nextT = exp(-fog_tau(p, dir, t1));\n"
+	"    t0 = t1;\n"
 
 	"    float lit = 1.0, inr = 0.0;\n"
 	"    for (int c = 0; c < 4; ++c) {\n"
@@ -9977,16 +11003,14 @@ static const char POST_MSL[] =
 	"      break;\n"
 	"    }\n"
 	"    ls += lit, lin += inr, llast = lit;\n"
-	"    float a = rho * seg;\n"
-	"    L += T * a * lit;\n"
-	"    if (vol && !sky) A += T * a * (1.0 - u.fs.x * (1.0 - lit));\n" /* the air's own light: the sky's, less in the sun's shadow */
-	"    T *= exp(-a);\n"
+	"    L += (T - nextT) * lit;\n"
+	"    T = nextT;\n"
 	"  }\n"
-	"  SMO r; r.t = sky ? 1.0 : T;\n"
+	"  SMO r; r.td = float2(1.0, dist);\n"
 	"  if (u.hist.z < 0.0) { r.c = float4(ls / float(n), lin / float(n), 0.0, dist); return r; } // shafts_debug < 0: lit fraction, in-map fraction\n"
-	"  float3 o = u.sunc.rgb * (L * ph);\n"
+	"  float lit = T < 0.99999 ? saturate(L / (1.0 - T)) : 1.0;\n"
+	"  float3 o = 0.0;\n"
 	"  if (vol && !sky) {\n"
-	"    o += u.airc.rgb * (A * ray);\n"
 	"    if (u.fv.z > 0.0) {\n" /* the ground mist: a layer some 1.5 units deep over the surface this ray ends on (the ground taken as */
 	"      // level there), in drifting patches; its depth along the ray in closed form, lit as the surface is: in the\n"
 	"      // sun's shadow by the sky alone (else a patch drifting over washes the shadows out, and they pulse)\n"
@@ -10003,8 +11027,12 @@ static const char POST_MSL[] =
 	"      float tm = u.fv.z * 0.12 * smoothstep(0.75, 0.95, up) * edge * smoothstep(0.3, 0.65, su_ground(u, P)) * (H / sl) * (1.0 - exp(-dist * sl / H));\n"
 	"      float am = 1.0 - exp(-tm);\n"
 	"      float sky_k = mix(1.0, 0.35 + 0.65 * llast, saturate(u.sun.w));\n"
-	"      o += (u.airc.rgb * (ray * sky_k) + u.sunc.rgb * (ph * llast)) * (T * am);\n"
-	"      T *= 1.0 - am;\n"
+	"      float mu = dot(dir, u.sun.xyz);\n"
+	"      float ph = fog_phase(u.sunc.w, mu);\n"
+	"      float3 air = fog_air(u.airc, mu, dist) * sky_k;\n"
+	"      float Ta = dist > reach ? exp(-fog_tau(p, dir, dist)) : T;\n"
+	"      o += (air + u.sunc.rgb * (ph * llast)) * (Ta * am);\n"
+	"      r.td.x = 1.0 - am;\n"
 	"    }\n"
 	"    if (u.lt.z > 0.0 && u.fv.x > 0.0) {\n" /* the lamps in this pixel's tile: their light in the mist round them */
 	"      int2 tq = int2((fp - u.lt.xy) / 64.0);\n"
@@ -10013,13 +11041,16 @@ static const char POST_MSL[] =
 	"        for (uint k = 0; k < uint(LT[0]); ++k) {\n"
 	"          SL lm = LS[LT[1 + k]];\n"
 	"          float3 Lp = lm.pos.xyz - u.cam.xyz - float3(0.0, u.fv.y, 0.0);\n"
-	"          o += lm.col.rgb * (u.fv.x * su_lamp(Lp, lm.pos.w, dir, dist) * exp(-su_tau(u, dir, max(dot(Lp, dir), 0.0))));\n"
+	"          float t = clamp(dot(Lp, dir), 0.0, dist);\n"
+	"          float Tlamp = exp(-fog_tau(u.p.xy, dir, t));\n"
+	"          float a = fog_lamp(Lp, lm.pos.w, dir, dist);\n"
+	"          o += lm.col.rgb * (u.fv.x * a * Tlamp);\n"
 	"        }\n"
 	"      }\n"
 	"    }\n"
 	"  }\n"
-	"  r.c = float4(select(float3(0.0), o, isfinite(o)), dist);\n"
-	"  r.t = sky ? 1.0 : T;\n"
+	"  float4 light = float4(o, lit);\n"
+	"  r.c = select(float4(0.0), light, isfinite(light));\n"
 	"  return r;\n"
 	"}\n"
 	"// over frames: this frame's march and last frame's result where this texel's point was then, clamped to this frame's\n"
@@ -10029,46 +11060,70 @@ static const char POST_MSL[] =
 	"  int2 p = int2(in.pos.xy), hi = int2(u.lo.xy) - 1;\n"
 	"  float4 c = cur.read(uint2(p));\n"
 	"  if (u.hist.x <= 0.0) return c;\n"
-	"  float3 mn = c.rgb, mx = c.rgb;\n"
+	"  float4 mn = c, mx = c;\n"
 	"  for (int k = 0; k < 9; ++k) {\n"
 	"    if (k == 4) continue;\n"
-	"    float3 v = cur.read(uint2(clamp(p + int2(k % 3 - 1, k / 3 - 1), int2(0), hi))).rgb;\n"
+	"    int2 q = clamp(p + int2(k % 3 - 1, k / 3 - 1), int2(0), hi);\n"
+	"    float4 v = cur.read(uint2(q));\n"
 	"    mn = min(mn, v), mx = max(mx, v);\n"
 	"  }\n"
 	"  float2 fp = u.vp.xy + (float2(p) + 0.5) * (u.vp.zw * u.lo.zw);\n"
 	"  float dist;\n"
 	"  float3 dir = su_dir(u, fp, dt.read(uint2(clamp(fp, u.vp.xy, u.vp.xy + u.vp.zw - 1.0))), dist);\n"
-	"  float4 pc = u.pvp * float4(u.cam.xyz + dir * c.a - u.pcam.xyz, 1.0);\n"
+	"  float4 pc = u.pvp * float4(u.cam.xyz + dir * dist - u.pcam.xyz, 1.0);\n"
 	"  if (pc.w <= 1e-4) return c;\n"
 	"  float2 uv = float2(pc.x / pc.w * 0.5 + 0.5, 0.5 - pc.y / pc.w * 0.5);\n"
 	"  if (any(uv < 0.0) || any(uv > 1.0)) return c;\n"
-	"  float3 h = clamp(hist.sample(s, uv).rgb, mn, mx);\n"
-	"  return float4(mix(c.rgb, h, u.hist.y), c.a);\n"
+	"  float4 h = clamp(hist.sample(s, uv), mn, mx);\n"
+	"  return mix(c, h, u.hist.y);\n"
 	"}\n"
-	"// onto the scene (screen-blended): the four small texels round each pixel, weighted by how near they are and how alike\n"
-	"// in distance - a wall's edge takes the wall's shafts, the sky beside it the sky's\n"
+	/* Give more weight to rays that end near this pixel's surface. */
 	"fragment float4 shaft_comp(PV in [[stage_in]], constant SU& u [[buffer(0)]], texture2d<float> ft [[texture(0)]],\n"
 	"                           depth2d<float> dt [[texture(1)]], texture2d<float> tt [[texture(2)]]) {\n"
 	"  float2 fp = in.pos.xy;\n"
 	"  float dist;\n"
-	"  su_dir(u, fp, dt.read(uint2(fp)), dist);\n"
+	"  float d = dt.read(uint2(fp));\n"
+	"  bool vol = u.wind.w > 0.5, sky = d >= 0.99999;\n"
+	"  float3 dir = su_dir(u, fp, d, dist);\n"
 	"  float2 h = (fp - u.vp.xy) * (u.lo.xy / u.vp.zw) - 0.5;\n"
 	"  int2 b = int2(floor(h)), hi = int2(u.lo.xy) - 1;\n"
 	"  float2 fr = h - float2(b);\n"
-	"  float3 sum = 0.0; float ws = 0.0, tsum = 0.0;\n"
+	"  float4 sum = 0.0; float ws = 0.0, mist = 0.0;\n"
 	"  for (int k = 0; k < 4; ++k) {\n"
 	"    int2 o = int2(k & 1, k >> 1);\n"
 	"    uint2 q = uint2(clamp(b + o, int2(0), hi));\n"
 	"    float4 t = ft.read(q);\n"
+	"    float2 td = tt.read(q).rg;\n"
 	"    float w = (o.x ? fr.x : 1.0 - fr.x) * (o.y ? fr.y : 1.0 - fr.y) + 1e-3;\n"
-	"    w *= exp(-abs(t.a - dist) / (0.05 * dist + 0.5));\n"
-	"    sum += t.rgb * w, ws += w;\n"
-	"    if (u.wind.w > 0.5) tsum += tt.read(q).r * w;\n"
+	"    w *= exp(-abs(td.y - dist) / (0.05 * dist + 0.5));\n"
+	"    sum += t * w;\n"
+	"    ws += w, mist += td.x * w;\n"
 	"  }\n"
-	"  float3 c = ws > 1e-6 ? sum / ws : float3(0.0);\n"
+	/* A thin silhouette can miss every tap. Use unshadowed air. */
+	"  float4 light = ws > 1e-6 ? sum / ws : float4(0, 0, 0, 1);\n"
+	"  float3 c = light.rgb;\n"
+	"  float a = 0.0;\n"
+	"  if (u.hist.z >= 0.0) {\n"
+	"    float mu = dot(dir, u.sun.xyz);\n"
+	"    float3 sun = u.sunc.rgb * fog_phase(u.sunc.w, mu);\n"
+	"    float2 p = float2(sky ? u.fs.w : u.p.x, u.p.y);\n"
+	"    float T = exp(-fog_tau(p, dir, dist));\n"
+	"    if (sky || !vol) {\n"
+	"      c = sun * (light.a * (1.0 - T));\n"
+	"    } else {\n"
+	/* Shadows end with the march. Haze continues to the surface. */
+	"      float nearT = dist > u.cam.w ? exp(-fog_tau(p, dir, u.cam.w)) : T;\n"
+	"      float shadow = (1.0 - light.a) * (1.0 - nearT);\n"
+	"      c += sun * (1.0 - T - shadow);\n"
+	"      c += fog_air(u.airc, mu, dist) * (1.0 - T - u.fs.x * shadow);\n"
+	"      a = 1.0 - T * (ws > 1e-6 ? saturate(mist / ws) : 1.0);\n"
+	"    }\n"
+	"  }\n"
 	"  if (u.hist.z != 0.0) return float4(saturate(c * abs(u.hist.z)), 1.0); // shafts_debug: the term alone, scaled (no blend)\n"
-	"  if (u.wind.w > 0.5) {\n" /* the fog volume: the scene dimmed by the air, what it scatters added (ONE, 1 - src alpha) */
-	"    float a = dt.read(uint2(fp)) >= 0.99999 ? 0.0 : saturate(1.0 - (ws > 1e-6 ? tsum / ws : 1.0));\n" /* (as marched: the mist's patches too) */
+	"  if (vol) {\n" /* the fog volume: the scene dimmed by the air, what it scatters added (ONE, 1 - src alpha) */
+	"    if (u.fs.y > 0.5 && sky) {\n"
+	"      return float4(pbr_eval_sky(dir, u.sun.xyz, u.fs.z) + max(c, 0.0), 1.0);\n"
+	"    }\n"
 	"    float r = (fract(sin(dot(fp, float2(12.9898, 78.233))) * 43758.5453) - 0.5) * (u.hist.w > 0.0 ? 0.0 : 1.0 / 255.0);\n"
 	"    return float4(max(c + r, 0.0), a);\n"
 	"  }\n"
@@ -10171,9 +11226,10 @@ static struct {
 	 * two
 	 */
 	id<MTLTexture> sh, shist[2];
-	/* what gets through, as marched (the fog volume's) */
+	/* Ground mist transmittance and distance to the surface. */
 	id<MTLTexture> sht;
 	int shist_at; /* which of shist[] the last frame wrote */
+	int sh_volume; /* history includes lamp light and ground mist */
 	uint64_t sh_serial; /* that frame (0: none) */
 	float sh_pvp[16],
 		sh_pcam[3]; /* its view's turn times projection, its camera */
@@ -10251,8 +11307,8 @@ static int post_init(MTLPixelFormat scene_fmt)
 					      MTLPixelFormatRGBA16Float, 0);
 		{
 			/*
-			 * Two targets: in-scatter and distance, and what gets
-			 * through.
+			 * Filter the light over time. Keep transmittance and
+			 * distance from this frame.
 			 */
 			MTLRenderPipelineDescriptor *pd =
 				[[MTLRenderPipelineDescriptor alloc] init];
@@ -10265,7 +11321,7 @@ static int post_init(MTLPixelFormat scene_fmt)
 			pd.colorAttachments[0].pixelFormat =
 				MTLPixelFormatRGBA16Float;
 			pd.colorAttachments[1].pixelFormat =
-				MTLPixelFormatR16Float;
+				MTLPixelFormatRG16Float;
 			NSError *err = nil;
 			g_post.smarch = [made(FX_MADE_PIPELINE, "post")
 				newRenderPipelineStateWithDescriptor:pd
@@ -10374,25 +11430,33 @@ static void post_pass(id<MTLTexture> target, MTLLoadAction load,
 	post_pass_n(target, load, p, vp, u, sizeof *u, t0, t1, t2, pass);
 }
 
-/*
- * The sun shafts (post_shafts). The sun's or moon's light scattered toward the
- * eye along each pixel's ray, where the scene renderer's zone shadow cascades
- * see the light. The haze is as thick as the game's fog says, thinning with
- * height. This gives beams through trees, arches and gaps, and a glow around
- * the sun from the forward lobe.
- *
- * Marched at a third of the scene's size (shafts_q 2: 16 steps) or a fifth (1:
- * 10 steps). Each texel's steps are jittered, and the result carries over
- * frames by where its point was, clamped to its neighbors. It is screen-blended
- * onto the scene through a depth-aware upsample.
- *
- * Needs the scene renderer's shadows (scene 1 or 2, scene_shadows). Without
- * them there is nothing to shade the beams by, so the pass stays off. Likewise
- * indoors (no sun shadows), so nothing leaks through a roof.
- */
-static float fog_sigma(const GfxScene *s);
 static float fog_ref(void);
-static float fog_at_cam(float sigma, float cam_y);
+
+static float fog_range(const GfxScene *s)
+{
+	float end = s->fog[1] > 1.0f ? s->fog[1] : 600.0f;
+
+	return fminf(fmaxf(end, 20.0f), 3000.0f);
+}
+
+/*
+ * At the zone's fog distance a level ray keeps half the surface light.
+ * Indoors the air carries only dust. Return a separate density for sky
+ * rays to account for the longer path beyond the shadow maps.
+ */
+static float fog_uniforms(const GfxScene *s, float y, float air[4], float p[4])
+{
+	float thin = fmaxf(g_fxs.fog_thin, 0.0f);
+	float e = fminf(fmaxf(thin * (y - fog_ref()), -3.0f), 3.0f);
+	float range = fog_range(s);
+	float density = fmaxf(g_fxs.fog_density, 0.0f) * expf(e) / range;
+
+	memcpy(air, s->fogcolor, 3 * sizeof(float));
+	air[3] = 1.0f / range;
+	p[0] = density * (g_fixed_light ? 0.48f : logf(2.0f));
+	p[1] = thin;
+	return density * 3.2f;
+}
 
 /*
  * Whether the fog is the shafts' volume this frame (fog_modern, fog_volume, and
@@ -10406,6 +11470,10 @@ static int fog_volume_on(void)
 	       g_shd.u.info[2] > 0.0f;
 }
 
+/*
+ * March through the zone's shadow maps at reduced resolution. Filter
+ * the light over time, then apply the haze at each pixel's own depth.
+ */
 static void post_shafts(GfxTex *color, const GfxScene *s, id<MTLTexture> depth,
 			float vx, float vy, float vw, float vh)
 {
@@ -10426,14 +11494,15 @@ static void post_shafts(GfxTex *color, const GfxScene *s, id<MTLTexture> depth,
 	int q = g_fxs.shafts_q >= 1.5f ? 2 : 1, div = q == 2 ? 3 : 5;
 	NSUInteger lw = (NSUInteger)(vw / div), lh = (NSUInteger)(vh / div);
 	lw = lw ? lw : 1, lh = lh ? lh : 1;
+	if (g_post.sh.width != lw || g_post.sh.height != lh)
+		g_post.sh_serial = 0;
 	if (!post_tex(&g_post.sh, lw, lh, MTLPixelFormatRGBA16Float) ||
-	    !post_tex(&g_post.sht, lw, lh, MTLPixelFormatR16Float) ||
+	    !post_tex(&g_post.sht, lw, lh, MTLPixelFormatRG16Float) ||
 	    !post_tex(&g_post.shist[0], lw, lh, MTLPixelFormatRGBA16Float) ||
 	    !post_tex(&g_post.shist[1], lw, lh, MTLPixelFormatRGBA16Float))
 		return;
 	memcpy(u.m, g_shd.u.m, sizeof u.m),
 		memcpy(u.cas, g_shd.u.cas, sizeof u.cas);
-	/* The haze: as thick as the game's fog, thicker the nearer its end. */
 	float fog_end = s->fog[1] > 1.0f ? s->fog[1] : 1000.0f;
 	fog_end = fminf(fmaxf(fog_end, 30.0f), 3000.0f);
 	memcpy(u.cam, g_shd.u.cam, 12);
@@ -10463,38 +11532,28 @@ static void post_shafts(GfxTex *color, const GfxScene *s, id<MTLTexture> depth,
 	for (int c = 0; c < 3; ++c)
 		u.sunc[c] = fmaxf(sc[c], 0.0f) * k;
 	u.sunc[3] = fminf(fmaxf(g_fxs.shafts_g, 0.0f), 0.95f);
-	u.p[0] = fmaxf(g_fxs.shafts_density, 0.0f) * 2.0f / fog_end,
-	u.p[1] = 0.02f, u.p[2] = q == 2 ? 16.0f : 10.0f;
-	if (g_fxs.fog_modern >
-	    0.0f) /* one air: the modern fog's density and falloff */
-		u.p[0] = fog_at_cam(fog_sigma(s), u.cam[1]) *
-			 fmaxf(g_fxs.shafts_density, 0.0f),
-		u.p[1] = fmaxf(g_fxs.fog_thin, 0.0f);
 	int vol = fog_volume_on();
+	float shafts = fmaxf(g_fxs.shafts_density, 0.0f);
+
+	u.p[2] = q == 2 ? 16.0f : 10.0f;
+	if (g_fxs.fog_modern > 0.0f) {
+		u.fs[3] = fog_uniforms(s, u.cam[1], u.airc, u.p) * shafts;
+		if (!vol)
+			u.p[0] *= shafts;
+	} else {
+		u.fs[3] = u.p[0] = shafts * 2.0f / fog_end;
+		u.p[1] = 0.02f;
+	}
 	/* with the shafts off, the march is the fog volume alone */
 	int tag = g_fxs.post_shafts > 0.0f ? GFX_PASS_POST_SHAFTS :
 					     GFX_PASS_POST_FOG;
 	if (vol) {
-		/*
-		 * The fog volume: the air's own light, the ground fog's drift
-		 * and the lamps. With the shafts off, the sun's in-scatter is
-		 * the fog's. It reaches the fog's far limit, not the shafts'
-		 * reach.
-		 */
-		float fc[3] = { s->fogcolor[0], s->fogcolor[1],
-				s->fogcolor[2] };
-		float lum = 0.2126f * fc[0] + 0.7152f * fc[1] + 0.0722f * fc[2];
-		static const float cool[3] = { 0.88f, 0.97f, 1.18f };
-		for (int c = 0; c < 3; ++c)
-			u.airc[c] = fmaxf(fc[c] * 0.7f + lum * cool[c] * 0.3f,
-					  0.0f);
 		if (g_fxs.post_shafts <= 0.0f)
 			for (int c = 0; c < 3; ++c)
 				u.sunc[c] = fmaxf(sc[c], 0.0f) *
 					    g_shd.u.info[2] *
 					    (0.15f + 0.6f * low * low);
-		u.p[0] = fog_at_cam(fog_sigma(s), u.cam[1]);
-		u.cam[3] = fog_end * 1.5f;
+		u.cam[3] = fog_range(s) * 1.5f;
 		u.fv[0] = fmaxf(g_fxs.fog_lamps, 0.0f) * 0.05f,
 		u.fv[1] = g_fxs.fog_lamp_lift;
 		/*
@@ -10526,6 +11585,8 @@ static void post_shafts(GfxTex *color, const GfxScene *s, id<MTLTexture> depth,
 			     4096.0);
 		u.wind[0] = (float)drift, u.wind[1] = 0.0f,
 		u.wind[2] = (float)(drift * 0.6), u.wind[3] = 1.0f;
+		u.fs[1] = g_pbr.global && !g_fixed_light;
+		u.fs[2] = g_pbr.time;
 		u.fs[0] = fminf(fmaxf(g_fxs.fog_shade, 0.0f), 1.0f) *
 			  fminf(fmaxf(g_shd.u.info[2], 0.0f),
 				1.0f); /* (as strong as the shadows) */
@@ -10546,6 +11607,7 @@ static void post_shafts(GfxTex *color, const GfxScene *s, id<MTLTexture> depth,
 	      jy = u.cam[1] - g_post.sh_pcam[1],
 	      jz = u.cam[2] - g_post.sh_pcam[2];
 	int have = g_post.sh_serial && g_post.sh_serial + 1 == g_serial &&
+		   g_post.sh_volume == vol &&
 		   jx * jx + jy * jy + jz * jz < 25.0f && !cam_cut();
 	memcpy(u.pvp, g_post.sh_pvp, 64), memcpy(u.pcam, g_post.sh_pcam, 12);
 	u.hist[0] = have && g_fxs.shafts_debug >= 0.0f ? 1.0f : 0.0f,
@@ -10594,17 +11656,15 @@ static void post_shafts(GfxTex *color, const GfxScene *s, id<MTLTexture> depth,
 					g_post.scomp,
 		    (MTLViewport){ vx, vy, vw, vh, 0, 1 }, &u, sizeof u, out,
 		    depth, g_post.sht, tag);
-	g_post.shist_at ^= 1, g_post.sh_serial = g_serial;
+	g_post.shist_at ^= 1;
+	g_post.sh_volume = vol;
+	g_post.sh_serial = g_fxs.shafts_debug < 0.0f ? 0 : g_serial;
 	memcpy(g_post.sh_pvp, VP, 64), memcpy(g_post.sh_pcam, u.cam, 12);
 }
 
 /*
- * The modern fog (fog_modern, FOG_MSL above), over the finished scene before
- * the shafts, depth of field and bloom. Density comes from the game's fog end
- * times fog_density, leaving about 4% of a point's light there so the edge of
- * the draw distance stays hidden. It thins with height by fog_thin. Indoors (a
- * zone with fixed light) it is a light dust. While it is on, the scene
- * renderer's own draws leave the game's fog off (scene.c).
+ * Without a shadow volume, apply the same aerial perspective directly
+ * over the finished scene before shafts, depth of field and bloom.
  */
 typedef struct {
 	float ivp[16];
@@ -10631,29 +11691,227 @@ static float fog_ref(void)
 	return set ? ref : 0.0f;
 }
 
-/*
- * The haze's density at the camera's height, from its density at the fixed
- * height and its thinning upward.
- */
-static float fog_at_cam(float sigma, float cam_y)
+struct marsh_uniform {
+	float ivp[16], vp[16], rect[4], eye[4], time, bed, lawn;
+	uint16_t near_side, far_side;
+	float sun[4], tint[4]; /* world direction, direct share, light tint */
+};
+
+static void grass_light(struct marsh_uniform *u, const GfxScene *s,
+			const float *iv)
 {
-	float e =
-		fminf(fmaxf(g_fxs.fog_thin * (cam_y - fog_ref()), -3.0f), 3.0f);
-	return sigma * expf(e);
+	const float *ambient, *sun = scene_sun(s, &ambient);
+	float direct, sky;
+
+	if (!sun)
+		return;
+	if (zone_lit()) {
+		memcpy(u->sun, g_zl.l.dir, 3 * sizeof(float));
+	} else {
+		for (int i = 0; i < 3; i++)
+			u->sun[i] = s->sun_dir[0] * iv[i] +
+				    s->sun_dir[1] * iv[4 + i] +
+				    s->sun_dir[2] * iv[8 + i];
+	}
+	gfx_normalize3(u->sun);
+	direct = .3f * sun[0] + .6f * sun[1] + .1f * sun[2];
+	sky = .3f * ambient[0] + .6f * ambient[1] + .1f * ambient[2];
+	if (direct <= 0 || u->sun[1] >= 0)
+		return;
+	u->sun[3] =
+		direct / fmaxf(direct + sky, .12f) * fminf(-u->sun[1] * 8, 1);
+	/* The soil sample already includes the zone's light. */
+	for (int i = 0; i < 3; i++)
+		u->tint[i] = .7f + .3f * fminf(sun[i] / direct, 2);
 }
 
-static float fog_sigma(const GfxScene *s)
+static id<MTLRenderPipelineState> grass_pipeline(MTLPixelFormat fmt,
+						 MTLPixelFormat depth)
 {
-	float fog_end = s->fog[1] > 1.0f ? s->fog[1] : 600.0f;
-	fog_end = fminf(fmaxf(fog_end, 20.0f), 3000.0f);
-	float k = fmaxf(g_fxs.fog_density, 0.0f) * 3.2f /
-		  fog_end; /* exp(-3.2): 4% */
-	(void)s;
-	/*
-	 * GfxScene.indoors waits for the sun to be seen moving, too slow for
-	 * this
-	 */
-	return k * (g_fixed_light ? 0.15f : 1.0f);
+	int shadow = depth == MTLPixelFormatInvalid;
+	MTLRenderPipelineDescriptor *pd =
+		[[MTLRenderPipelineDescriptor alloc] init];
+	id<MTLFunction> vs = [g_post.lib
+		newFunctionWithName:shadow ? @"bank_shadow_vs" : @"bank_vs"];
+	id<MTLFunction> fs = [g_post.lib
+		newFunctionWithName:shadow ? @"bank_shadow_fs" : @"bank_fs"];
+	NSError *err = nil;
+	id<MTLRenderPipelineState> pipe;
+	MTLRenderPipelineColorAttachmentDescriptor *ca = pd.colorAttachments[0];
+
+	pd.vertexFunction = vs;
+	pd.fragmentFunction = fs;
+	ca.pixelFormat = fmt;
+	ca.blendingEnabled = YES;
+	ca.sourceRGBBlendFactor = shadow ? MTLBlendFactorZero :
+					   MTLBlendFactorSourceAlpha;
+	ca.destinationRGBBlendFactor = MTLBlendFactorOneMinusSourceAlpha;
+	ca.writeMask = MTLColorWriteMaskRed | MTLColorWriteMaskGreen |
+		       MTLColorWriteMaskBlue;
+	pd.depthAttachmentPixelFormat = depth;
+	if (format_has_stencil(depth))
+		pd.stencilAttachmentPixelFormat = depth;
+	pipe = [made(FX_MADE_PIPELINE, "grass")
+		newRenderPipelineStateWithDescriptor:pd
+					       error:&err];
+	if (!pipe)
+		fprintf(stderr, "[recomp] gfx: grass failed: %s\n",
+			[[err localizedDescription] UTF8String]);
+	[vs release];
+	[fs release];
+	[pd release];
+	return pipe;
+}
+
+static void bank_grass(id<MTLTexture> ct, id<MTLTexture> depth,
+		       id<MTLTexture> soil, const struct marsh_uniform *u)
+{
+	const NSUInteger cells =
+		u->near_side * u->near_side + u->far_side * u->far_side;
+	MTLViewport vp = {
+		u->rect[0], u->rect[1], u->rect[2], u->rect[3], 0, 1
+	};
+	const GfxDepthKey key = { .zenable = 1, .zwrite = 1, .zfunc = 4 };
+	MTLRenderPassDescriptor *rp;
+	id<MTLRenderCommandEncoder> e;
+
+	if (g_pbr.grass_depth != depth.pixelFormat) {
+		[g_pbr.grass_pipe release];
+		g_pbr.grass_pipe = nil;
+		g_pbr.grass_depth = depth.pixelFormat;
+	}
+	if (!g_pbr.grass_pipe)
+		g_pbr.grass_pipe =
+			grass_pipeline(ct.pixelFormat, depth.pixelFormat);
+	if (!g_pbr.grass_pipe)
+		return;
+	rp = [MTLRenderPassDescriptor renderPassDescriptor];
+	rp.colorAttachments[0].texture = ct;
+	rp.colorAttachments[0].loadAction = MTLLoadActionLoad;
+	rp.colorAttachments[0].storeAction = MTLStoreActionStore;
+	/* Read the ground depth before blades write to it. */
+	if (!g_pbr.grass_shadow)
+		g_pbr.grass_shadow =
+			grass_pipeline(ct.pixelFormat, MTLPixelFormatInvalid);
+	if (g_pbr.grass_shadow) {
+		e = render_enc(cmd(), rp);
+		[e setRenderPipelineState:g_pbr.grass_shadow];
+		[e setViewport:vp];
+		[e setVertexBytes:u length:sizeof(*u) atIndex:0];
+		[e setVertexTexture:g_pbr.marsh atIndex:0];
+		[e setFragmentBytes:u length:sizeof(*u) atIndex:0];
+		[e setFragmentTexture:depth atIndex:0];
+		[e drawPrimitives:MTLPrimitiveTypeTriangleStrip
+			  vertexStart:0
+			  vertexCount:4
+			instanceCount:cells];
+		[e endEncoding];
+	}
+	rp.depthAttachment.texture = depth;
+	rp.depthAttachment.loadAction = MTLLoadActionLoad;
+	rp.depthAttachment.storeAction = MTLStoreActionStore;
+	if (format_has_stencil(depth.pixelFormat)) {
+		rp.stencilAttachment.texture = depth;
+		rp.stencilAttachment.loadAction = MTLLoadActionLoad;
+		rp.stencilAttachment.storeAction = MTLStoreActionStore;
+	}
+	e = render_enc(cmd(), rp);
+	[e setRenderPipelineState:g_pbr.grass_pipe];
+	[e setDepthStencilState:depth_state(&key)];
+	[e setViewport:vp];
+	[e setVertexBytes:u length:sizeof(*u) atIndex:0];
+	[e setVertexTexture:g_pbr.marsh atIndex:0];
+	[e setVertexTexture:soil atIndex:1];
+	/* Four blades per cell on the two grids in bank_tuft. */
+	[e drawPrimitives:MTLPrimitiveTypeTriangleStrip
+		  vertexStart:0
+		  vertexCount:7
+		instanceCount:4 * cells];
+	[e endEncoding];
+}
+
+static void scene_marsh(GfxTex *color, const GfxScene *s)
+{
+	struct marsh_uniform u = { 0 };
+	int water = g_pbr.cfg.has_marsh_y;
+	float view[16], iv[16];
+	id<MTLTexture> ct = color->tex;
+	id<MTLTexture> depth = color->depth_world ? color->depth_world :
+						    color->depth_seen;
+
+	if (!g_pbr.marsh || g_pbr.zone != gfx_pbr_pack_get_zone() || !depth ||
+	    depth.width != ct.width || depth.height != ct.height ||
+	    depth.sampleCount != 1 || ct.sampleCount != 1 || !s->proj[11] ||
+	    !gfx_mat_inverse(iv, s->view) ||
+	    (water && iv[13] >= g_pbr.cfg.marsh_y))
+		return;
+	memcpy(view, s->view, sizeof(view));
+	view[12] = view[13] = view[14] = 0.0f;
+	gfx_mat_mul(u.vp, view, s->proj);
+	if (!gfx_mat_inverse(u.ivp, u.vp) || !post_init(ct.pixelFormat))
+		return;
+	memcpy(u.eye, iv + 12, 3 * sizeof(float));
+	u.eye[3] = g_pbr.cfg.marsh_y;
+	u.bed = water ? u.eye[3] + .06f : g_pbr.cfg.terrain_y;
+	u.lawn = g_pbr.cfg.short_grass;
+	u.near_side = u.lawn ? 128 : 192;
+	u.far_side = u.lawn ? 96 : 160;
+	u.time = g_pbr.time;
+	for (int i = 0; i < 4; i++)
+		u.rect[i] = s->vp[i];
+	if (u.rect[2] < 16 || u.rect[3] < 16 ||
+	    u.rect[0] + u.rect[2] > ct.width ||
+	    u.rect[1] + u.rect[3] > ct.height) {
+		u.rect[0] = u.rect[1] = 0;
+		u.rect[2] = ct.width;
+		u.rect[3] = ct.height;
+	}
+	if (g_pbr.marsh_src.pixelFormat != ct.pixelFormat)
+		pbr_clear_terrain_pipelines();
+	if (water && !g_pbr.marsh_pipe)
+		g_pbr.marsh_pipe =
+			post_pipeline(@"marsh_comp", ct.pixelFormat, 0);
+	if ((water && !g_pbr.marsh_pipe) ||
+	    !fx_tex(&g_pbr.marsh_src, ct.pixelFormat, ct.width, ct.height))
+		return;
+	flush_pass();
+	id<MTLBlitCommandEncoder> b = blit_enc(cmd());
+
+	[b copyFromTexture:ct
+		     sourceSlice:0
+		     sourceLevel:0
+		       toTexture:g_pbr.marsh_src
+		destinationSlice:0
+		destinationLevel:0
+		      sliceCount:1
+		      levelCount:1];
+	[b endEncoding];
+	/* Reflections need the blades in both the color and depth maps. */
+	if (g_pbr.cfg.ngrass) {
+		grass_light(&u, s, iv);
+		if (!water) {
+			bank_grass(ct, depth, g_pbr.marsh_src, &u);
+			return;
+		}
+		bank_grass(g_pbr.marsh_src, depth, ct, &u);
+	}
+	MTLRenderPassDescriptor *rp =
+		[MTLRenderPassDescriptor renderPassDescriptor];
+
+	rp.colorAttachments[0].texture = ct;
+	rp.colorAttachments[0].loadAction = MTLLoadActionLoad;
+	rp.colorAttachments[0].storeAction = MTLStoreActionStore;
+	id<MTLRenderCommandEncoder> e = render_enc(cmd(), rp);
+
+	[e setRenderPipelineState:g_pbr.marsh_pipe];
+	[e setViewport:(MTLViewport){ u.rect[0], u.rect[1], u.rect[2],
+				      u.rect[3], 0, 1 }];
+	[e setFragmentBytes:&u length:sizeof(u) atIndex:0];
+	[e setFragmentTexture:depth atIndex:0];
+	[e setFragmentTexture:g_pbr.marsh_src atIndex:1];
+	[e setFragmentTexture:g_pbr.marsh atIndex:2];
+	[e drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:3];
+	[e endEncoding];
 }
 
 static void scene_fog(GfxTex *color, const GfxScene *s)
@@ -10670,7 +11928,7 @@ static void scene_fog(GfxTex *color, const GfxScene *s)
 		return;
 	int hdr = ct.pixelFormat == MTLPixelFormatRGBA16Float;
 	if (!pipe[hdr] &&
-	    !(pipe[hdr] = post_pipeline(@"fog_comp", ct.pixelFormat, 3)))
+	    !(pipe[hdr] = post_pipeline(@"fog_comp", ct.pixelFormat, 4)))
 		return;
 	float Vr[16], VP[16], iv[16];
 	memcpy(Vr, s->view, 64);
@@ -10684,9 +11942,7 @@ static void scene_fog(GfxTex *color, const GfxScene *s)
 	      vh = (float)s->vp[3];
 	if (vw < 16 || vh < 16 || vx + vw > ct.width || vy + vh > ct.height)
 		vx = vy = 0, vw = (float)ct.width, vh = (float)ct.height;
-	float fog_end = s->fog[1] > 1.0f ? s->fog[1] : 600.0f;
-	u.cam[0] = iv[12], u.cam[1] = iv[13], u.cam[2] = iv[14],
-	u.cam[3] = fminf(fmaxf(fog_end, 20.0f), 3000.0f) * 1.5f;
+	u.cam[0] = iv[12], u.cam[1] = iv[13], u.cam[2] = iv[14];
 	/*
 	 * Toward the sun or moon in world space: the zone's, or else the
 	 * scene's, which is in camera space.
@@ -10705,16 +11961,7 @@ static void scene_fog(GfxTex *color, const GfxScene *s)
 	for (int j = 0; j < 3; ++j)
 		u.sun[j] = sl > 1e-4f ? sd[j] / sl : 0.0f;
 	u.sun[3] = 0.6f;
-	/*
-	 * The air's color: the game's fog color, a little cooler and brighter
-	 * where the sky lights it. The sun's forward scattering in its own
-	 * color, none with the shafts on (theirs is shadowed).
-	 */
-	float fc[3] = { s->fogcolor[0], s->fogcolor[1], s->fogcolor[2] };
-	float lum = 0.2126f * fc[0] + 0.7152f * fc[1] + 0.0722f * fc[2];
-	static const float cool[3] = { 0.88f, 0.97f, 1.18f };
-	for (int c = 0; c < 3; ++c)
-		u.airc[c] = fmaxf(fc[c] * 0.7f + lum * cool[c] * 0.3f, 0.0f);
+	fog_uniforms(s, u.cam[1], u.airc, u.p);
 	int shafts = g_fxs.post_shafts > 0.0f && g_shd.zmap &&
 		     g_shd.cframe == g_serial && g_shd.u.dir[3] > 0.0f;
 	float up = fmaxf(-u.sun[1], 0.0f), low = 1.0f - up;
@@ -10724,8 +11971,6 @@ static void scene_fog(GfxTex *color, const GfxScene *s)
 		u.sunc[c] = shafts || !zs ? 0.0f :
 					    fmaxf(zs[c], 0.0f) *
 						    (0.15f + 0.6f * low * low);
-	u.p[0] = fog_at_cam(fog_sigma(s), u.cam[1]),
-	u.p[1] = fmaxf(g_fxs.fog_thin, 0.0f),
 	u.p[2] = fmaxf(g_fxs.fog_lamps, 0.0f) *
 		 0.05f; /* (mist round a lamp: its own, not the haze's) */
 	u.p[3] = hdr ? 0.0f : 1.0f / 255.0f;
@@ -10735,6 +11980,8 @@ static void scene_fog(GfxTex *color, const GfxScene *s)
 	if (lamps)
 		u.lt[0] = g_lamps.lu[0], u.lt[1] = g_lamps.lu[1],
 		u.lt[2] = g_lamps.lu[4], u.lt[3] = g_lamps.lu[5];
+	u.dbg[2] = g_pbr.global && !g_fixed_light;
+	u.dbg[3] = g_pbr.time;
 	u.dbg[0] = g_fxs.fog_debug, u.dbg[1] = g_fxs.fog_lamp_lift;
 	flush_pass();
 	MTLRenderPassDescriptor *rp =
@@ -11599,6 +12846,7 @@ static void up_sync(GfxTex *bb)
 				  mode == 3 ? GFX_UP_BILINEAR :
 					      GFX_UP_NONE);
 	g_up.bias = gfx_up_mip_bias();
+	g_up.mip_scale = exp2f(g_up.bias);
 	gfx_up_jitter(g_up.jit);
 	int remade = 0;
 	for (GfxTex *t = g_targets; t; t = t->next_target) {
@@ -12438,9 +13686,19 @@ static void scene_veil(GfxTex *color, const GfxScene *s)
 
 static void scene_done(GfxTex *color, const GfxScene *s);
 
+#ifdef XI_STUDIO_CAPTURE
+static void studio_finish(GfxTex *color, const GfxScene *s);
+#endif
+
 void gfx_scene_done(GfxTex *color, const GfxScene *s)
 {
+	pond_reflections(color);
+	cloud_finish(color);
+	reed_shadows(color);
 	scene_done(color, s);
+#ifdef XI_STUDIO_CAPTURE
+	studio_finish(color, s);
+#endif
 	/* the game's passes from here on are its interface's */
 	g_scene_done_serial = g_serial + 1;
 }
@@ -12482,6 +13740,7 @@ static void scene_done(GfxTex *color, const GfxScene *s)
 	int ahead = up_temporal_ahead(color, s);
 	if (g_fxs.fx != 0.0f)
 		scene_fx(color, s, ahead);
+	scene_marsh(color, s);
 	scene_fog(color, s);
 	luma_mark(color, s);
 	scene_veil(color, s);
@@ -14346,7 +15605,9 @@ void gfx_present(GfxTex *bb)
 			}
 		}
 		fps_tick();
+#ifndef XI_STUDIO
 		fx_reload();
+#endif
 		fx_change_tick();
 		up_sync(bb);
 		frame_end();
@@ -14472,7 +15733,6 @@ int gfx_init(void *window, int vsync)
 			"ffxi.pipeline-cache", DISPATCH_QUEUE_SERIAL);
 		if (!g_sync_pipelines)
 			prewarm_pipelines();
-		scene_pipes_prewarm();
 		MTLRenderPipelineDescriptor *pd =
 			[[MTLRenderPipelineDescriptor alloc] init];
 		id<MTLFunction> vf = [g_util newFunctionWithName:@"present_vs"],
@@ -14506,6 +15766,9 @@ int gfx_init(void *window, int vsync)
 		const char *prof = getenv("FFXI_PROFILE");
 		gfx_profiling = prof && prof[0] && prof[0] != '0';
 		fx_config();
+		metal_pbr_init();
+		/* Scene pipelines specialize their shaders for the active packs. */
+		scene_pipes_prewarm();
 		/* Every cascade can be drawn in one frame here, so roll 3. */
 		gfx_shadow_multi = 1;
 		gfx_fx_default("scene_shadow_roll", 3.0f);
@@ -14614,6 +15877,9 @@ void gfx_shutdown(void)
 		if (g_pipe_file_queue)
 			dispatch_sync(g_pipe_file_queue, ^{
 				      });
+		metal_pbr_shutdown();
+		[g_fx.wave_color release];
+		g_fx.wave_color = nil;
 		while (g_live_tex)
 			gfx_tex_destroy(g_live_tex);
 		while (g_live_buf)
@@ -14640,4 +15906,8 @@ void gfx_shutdown(void)
 	}
 	fprintf(stderr, "[recomp] gfx: Metal given back\n");
 }
+#endif
+
+#if defined(XI_STUDIO_CAPTURE) || defined(XI_STUDIO)
+#include "gfx_studio_metal.inc"
 #endif

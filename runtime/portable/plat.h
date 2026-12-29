@@ -166,6 +166,12 @@ void plat_sleep_us(
 	uint32_t us); /* at least us microseconds, where the system allows less than a millisecond */
 void plat_yield(void);
 
+#if defined(__APPLE__) && !defined(FFXI_IOS)
+/* Short frame and worker waits. Deadline uses rt_monotonic_ns. */
+#define PLAT_GAME_TIMER 1
+void plat_game_sleep_until(uint64_t when);
+#endif
+
 /* A hint to the CPU inside a spin loop: another core is about to write. */
 static inline void plat_pause(void)
 {

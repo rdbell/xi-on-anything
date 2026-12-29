@@ -1,0 +1,83 @@
+<!doctype html>
+<html lang="en">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Vana’diel · Material review</title>
+<style>
+*{box-sizing:border-box}body{margin:auto;max-width:1280px;padding:0 24px 48px;
+background:#111617;color:#ebede9;font:15px/1.5 system-ui,sans-serif}
+h1{font:36px Georgia,serif;margin:36px 0 0}p,small{color:#acbdbc}
+nav{position:sticky;top:0;display:flex;gap:8px;align-items:center;flex-wrap:wrap;
+padding:14px 0;background:#111617;border-bottom:1px solid #485252}
+input,select,button{background:#222b2c;color:inherit;padding:9px 12px;
+border:1px solid #596867;border-radius:5px;font:inherit}
+input{max-width:100%}button{cursor:pointer}button:disabled{opacity:.35}
+output{margin-left:auto}main{display:grid;gap:18px;grid-template-columns:
+repeat(auto-fit,minmax(min(100%,520px),1fr));margin-top:24px}
+article{background:#181b1c;border:1px solid #2f3938;padding:14px;min-width:0}
+img{display:block;max-width:100%;margin:12px auto}
+strong{color:#e5cd95}b{float:right;font-weight:500;color:#b7d9cd}
+code{user-select:all}small{display:block;overflow-wrap:anywhere}
+</style>
+<h1>Vana’diel</h1>
+<p>Material review · Most shared first</p>
+<p>Each strip shows the source sheet, a center crop and the same crop from
+the cooked color map. A single image means the pack contains no replacement.
+Use the hash to record a finish or hold in your recipe file.</p>
+<nav>
+<input id="search" placeholder="Name, hash or material" aria-label="Search">
+<input id="zone" type="number" min="1" max="299" placeholder="Zone"
+aria-label="Zone">
+<select id="status" aria-label="Decision"><option value="">All decisions</option>
+</select>
+<output id="total"></output>
+<button id="prev">Previous</button><button id="next">Next</button>
+</nav>
+<main></main>
+<script>
+const rows=/*ROWS*/;
+const find=id=>document.getElementById(id);
+const grid=document.querySelector('main'), limit=36;
+let start=0;
+for(const value of [...new Set(rows.map(r=>r.decision))].sort()){
+  find('status').add(new Option(value,value));
+}
+function draw(offset=0){
+  const term=find('search').value.trim().toLowerCase();
+  const zone=find('zone').value, status=find('status').value;
+  const matches=rows.filter(r=>
+    (!zone||r.zones.split(' ').includes(zone))&&(!status||r.decision===status)&&
+    [r.names,r.hash,r.class,r.finish].some(s=>s.toLowerCase().includes(term)));
+  start=offset;
+  grid.replaceChildren();
+  for(const r of matches.slice(start,start+limit)){
+    const card=document.createElement('article');
+    function add(tag,value){
+      const item=document.createElement(tag);
+      item.textContent=value;
+      card.append(item);
+      return item;
+    }
+    add('b',[r.decision,r.flags].join(' '));
+    add('strong',r.names);
+    add('small',[r.class,r.alpha,r.finish].filter(Boolean).join(' · '));
+    const image=add('img','');
+    image.src='previews/'+r.hash+'.jpg';
+    image.alt=r.names;
+    add('code',r.hash);
+    add('small',r.uses+' zone(s) · '+r.zones);
+    grid.append(card);
+  }
+  const end=Math.min(matches.length,start+limit);
+  find('total').value=matches.length?
+    (start+1)+'–'+end+' of '+matches.length:'No matches';
+  find('prev').disabled=!start;
+  find('next').disabled=end>=matches.length;
+}
+for(const id of ['search','zone','status'])find(id).oninput=()=>draw();
+function move(step){draw(start+step);window.scrollTo(0,0)}
+find('prev').onclick=()=>move(-limit);
+find('next').onclick=()=>move(limit);
+draw();
+</script>
+</html>

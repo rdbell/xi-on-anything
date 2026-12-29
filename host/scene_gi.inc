@@ -76,7 +76,7 @@ static void gi_gather(uint32_t mgr)
 			     prim != GFX_TRIANGLESTRIP) ||
 			    !groups || ngroups > 64)
 				continue;
-			int added = 0;
+			int atest = rd16(inst + INST_MODE) == 1, added = 0;
 			for (uint32_t gi = 0; gi < ngroups; ++gi) {
 				uint32_t g = groups + gi * 0x24, nsub = rd32(g),
 					 subs = rd32(g + 4);
@@ -112,6 +112,8 @@ static void gi_gather(uint32_t mgr)
 					it.flags = rd16(sb + SUB_TWOSIDED) ?
 							   GFX_WORLD_TWOSIDED :
 							   0;
+					if (atest && it.tex)
+						it.flags |= GFX_WORLD_ATEST;
 					(void)sub_box_get(vb, prim, count,
 							  it.center, it.extent,
 							  &it.mesh_hash);
@@ -298,6 +300,10 @@ static void gi_frame(uint32_t mgr, const GfxWorldInst *env)
 	float q = gfx_fx_get("scene_gi_q");
 	f.quality = q >= 2.5f ? 3 : q >= 1.5f ? 2 : 1;
 	gfx_cpu_enter(GFX_CPU_WORLD);
+#ifdef XI_STUDIO_CAPTURE
+	if (studio_capture)
+		studio_gi = f;
+#endif
 	gfx_gi_frame(&f);
 	gfx_cpu_leave(GFX_CPU_WORLD);
 }

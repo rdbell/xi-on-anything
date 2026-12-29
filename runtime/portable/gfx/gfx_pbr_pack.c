@@ -70,9 +70,11 @@ struct pbr_pack {
 };
 
 struct pbr_idx_ent {
-	uint64_t hash;
+	uint64_t hash, mesh;
+	uint8_t mesh_slots, shared_settings;
 	uint8_t pack[SLOT_COUNT];
 	uint8_t rank[SLOT_COUNT];
+	struct GfxPbrMatParams *settings;
 };
 
 struct pbr_model_ref {
@@ -128,6 +130,7 @@ static struct {
 	struct pbr_idx_ent *idx;
 	uint32_t idx_cap;
 	uint32_t idx_used;
+	int have_pairs;
 
 	struct GfxPbrModelSpec *models;
 	uint32_t nmodels;
@@ -145,12 +148,12 @@ static struct {
 	int nworkers;
 	int stop;
 
-	uint64_t req_q[PBR_QUEUE_CAP];
+	const struct pbr_idx_ent *req_q[PBR_QUEUE_CAP];
 	uint32_t req_head;
 	uint32_t req_tail;
 	uint32_t req_cnt;
 
-	uint64_t inflight[PBR_QUEUE_CAP];
+	const struct pbr_idx_ent *inflight[PBR_QUEUE_CAP];
 	uint32_t ninflight;
 
 	struct GfxPbrLoadedMat ready_q[PBR_QUEUE_CAP];
@@ -419,7 +422,7 @@ static uint32_t rd_u32(const uint8_t *p)
 	       ((uint32_t)p[3] << 24);
 }
 
-static uint8_t *read_whole_file(const char *path, size_t *out_sz)
+static uint8_t *read_file_limit(const char *path, size_t *out_sz, long limit)
 {
 	FILE *f = fopen(path, "rb");
 	uint8_t *buf;
@@ -432,7 +435,7 @@ static uint8_t *read_whole_file(const char *path, size_t *out_sz)
 		return NULL;
 	}
 	sz = ftell(f);
-	if (sz <= 0 || sz > 256L * 1024L * 1024L) {
+	if (sz <= 0 || sz > limit) {
 		fclose(f);
 		return NULL;
 	}
@@ -451,6 +454,11 @@ static uint8_t *read_whole_file(const char *path, size_t *out_sz)
 	fclose(f);
 	*out_sz = (size_t)sz;
 	return buf;
+}
+
+static uint8_t *read_whole_file(const char *path, size_t *out_sz)
+{
+	return read_file_limit(path, out_sz, 256L * 1024L * 1024L);
 }
 
 /* --- Minimal JSON cursor for pack.json and zone.json --- */
@@ -818,14 +826,18 @@ static void parse_zone_mesh_obj(struct jcur *c, const char *zdir,
 			break;
 		}
 	}
-	if (!rel[0] || cfg->nmeshes >= GFX_PBR_MAX_ZONE_MESHES)
+	if (!rel[0] || cfg->nmeshes >= GFX_PBR_MAX_ZONE_MESHES) {
+		cfg->missing_mesh = 1;
 		return;
+	}
 	if (rel[0] == '/')
 		snprintf(zm.glb_path, sizeof(zm.glb_path), "%s", rel);
 	else
 		snprintf(zm.glb_path, sizeof(zm.glb_path), "%s/%s", zdir, rel);
 	if (is_file_path(zm.glb_path))
 		cfg->meshes[cfg->nmeshes++] = zm;
+	else
+		cfg->missing_mesh = 1;
 }
 
 static void parse_zone_light_obj(struct jcur *c, struct GfxPbrZoneCfg *cfg)
@@ -909,6 +921,36 @@ static int parse_zone_json(const char *path, const char *zdir,
 			if (jread_num(&c, &v)) {
 				cfg->water_y = (float)v;
 				cfg->has_water_y = 1;
+			}
+		} else if (!strcmp(key, "marsh_y")) {
+			double v;
+
+			if (jread_num(&c, &v)) {
+				cfg->marsh_y = (float)v;
+				cfg->has_marsh_y = 1;
+			}
+		} else if (!strcmp(key, "terrain_y")) {
+			double v;
+
+			if (jread_num(&c, &v)) {
+				cfg->terrain_y = (float)v;
+				cfg->has_terrain_y = 1;
+			}
+		} else if (!strcmp(key, "short_grass")) {
+			jread_bool(&c, &cfg->short_grass);
+		} else if (!strcmp(key, "marsh_grass") && jmatch(&c, '[')) {
+			while (!jmatch(&c, ']')) {
+				char hash[32];
+				uint64_t id;
+
+				if (!jread_str(&c, hash, sizeof(hash)))
+					break;
+				if (cfg->ngrass < 8 && parse_hex64(hash, &id))
+					cfg->grass[cfg->ngrass++] = id;
+				if (!jmatch(&c, ',')) {
+					jmatch(&c, ']');
+					break;
+				}
 			}
 		} else if (!strcmp(key, "hide_all")) {
 			jread_bool(&c, &cfg->hide_all);
@@ -1248,6 +1290,36 @@ void gfx_pbr_loaded_free(struct GfxPbrLoadedMat *m)
 	memset(m, 0, sizeof(*m));
 }
 
+static void parse_region(struct GfxPbrMatParams *p, const char *value, int bark)
+{
+	float *uv = bark ? p->bark : p->canopy;
+	char kind[16], tail;
+	uint32_t mask = bark ? PBR_BARK | PBR_PALE | PBR_PALM :
+			       PBR_SPRIG | PBR_MOSS | PBR_FROND;
+
+	p->flags &= ~mask;
+	if (sscanf(value, "%15s %f %f %f %f %c", kind, uv, uv + 1, uv + 2,
+		   uv + 3, &tail) != 5)
+		return;
+	for (int i = 0; i < 2; i++)
+		if (!(uv[i] >= 0 && uv[i] < uv[i + 2] && uv[i + 2] <= 1))
+			return;
+	if (bark) {
+		if (!strcmp(kind, "rough"))
+			p->flags |= PBR_BARK;
+		else if (!strcmp(kind, "pale"))
+			p->flags |= PBR_BARK | PBR_PALE;
+		else if (!strcmp(kind, "palm"))
+			p->flags |= PBR_BARK | PBR_PALM;
+	} else if (!strcmp(kind, "sprig")) {
+		p->flags |= PBR_SPRIG;
+	} else if (!strcmp(kind, "moss")) {
+		p->flags |= PBR_MOSS;
+	} else if (!strcmp(kind, "frond")) {
+		p->flags |= PBR_FROND;
+	}
+}
+
 void gfx_pbr_parse_mat_file(const char *path, struct GfxPbrMatParams *p)
 {
 	FILE *f = fopen(path, "rb");
@@ -1277,6 +1349,11 @@ void gfx_pbr_parse_mat_file(const char *path, struct GfxPbrMatParams *p)
 				p->flags |= PBR_POM;
 			else
 				p->flags &= ~(uint32_t)PBR_POM;
+		} else if (!strcmp(line, "masonry")) {
+			if (v > 0.5f)
+				p->flags |= PBR_MASONRY;
+			else
+				p->flags &= ~(uint32_t)PBR_MASONRY;
 		} else if (!strcmp(line, "wet_zone")) {
 			p->wet = v;
 			if (v > 0.01f)
@@ -1293,6 +1370,30 @@ void gfx_pbr_parse_mat_file(const char *path, struct GfxPbrMatParams *p)
 				p->flags |= PBR_WATER;
 			else
 				p->flags &= ~(uint32_t)PBR_WATER;
+		} else if (!strcmp(line, "foliage")) {
+			if (v > 0.5f)
+				p->flags |= PBR_FOLIAGE;
+			else
+				p->flags &= ~(uint32_t)PBR_FOLIAGE;
+		} else if (!strcmp(line, "canopy")) {
+			parse_region(p, eq, 0);
+		} else if (!strcmp(line, "bark")) {
+			parse_region(p, eq, 1);
+		} else if (!strcmp(line, "reeds")) {
+			if (v > 0.5f)
+				p->flags |= PBR_REEDS;
+			else
+				p->flags &= ~(uint32_t)PBR_REEDS;
+		} else if (!strcmp(line, "door_bevel_mask")) {
+			if (v > 0.5f)
+				p->flags |= PBR_DOOR_BEVEL_MASK;
+			else
+				p->flags &= ~(uint32_t)PBR_DOOR_BEVEL_MASK;
+		} else if (!strcmp(line, "fixed_albedo")) {
+			if (v > 0.5f)
+				p->flags |= PBR_FIXED_ALBEDO;
+			else
+				p->flags &= ~(uint32_t)PBR_FIXED_ALBEDO;
 		} else if (!strcmp(line, "keep_alpha")) {
 			if (v > 0.5f)
 				p->flags |= PBR_KEEP_ALPHA;
@@ -1307,6 +1408,8 @@ void gfx_pbr_parse_mat_file(const char *path, struct GfxPbrMatParams *p)
 			p->subsurface = v;
 		} else if (!strcmp(line, "sheen")) {
 			p->sheen = v;
+		} else if (!strcmp(line, "face_normal")) {
+			p->face_normal = v >= 0 && v <= 1 ? v : 0;
 		}
 	}
 	fclose(f);
@@ -1322,6 +1425,18 @@ static uint32_t hash_slot(uint64_t h, uint32_t cap)
 	return (uint32_t)(h & (cap - 1u));
 }
 
+static uint64_t model_pair_key(uint64_t mesh_hash, uint64_t tex_hash)
+{
+	uint64_t k = mesh_hash ^ (tex_hash * 0x9e3779b97f4a7c15ull);
+
+	return k ? k : 1ull;
+}
+
+static uint32_t material_slot(uint64_t hash, uint64_t mesh, uint32_t cap)
+{
+	return hash_slot(mesh ? model_pair_key(mesh, hash) : hash, cap);
+}
+
 static int idx_grow(uint32_t new_cap)
 {
 	struct pbr_idx_ent *nt;
@@ -1334,7 +1449,8 @@ static int idx_grow(uint32_t new_cap)
 	for (uint32_t i = 0; i < g_pk.idx_cap; ++i) {
 		if (!g_pk.idx[i].hash)
 			continue;
-		uint32_t s = hash_slot(g_pk.idx[i].hash, new_cap);
+		uint32_t s = material_slot(g_pk.idx[i].hash, g_pk.idx[i].mesh,
+					   new_cap);
 
 		while (nt[s].hash)
 			s = (s + 1u) & (new_cap - 1u);
@@ -1346,7 +1462,7 @@ static int idx_grow(uint32_t new_cap)
 	return 1;
 }
 
-static struct pbr_idx_ent *idx_find(uint64_t h, int create)
+static struct pbr_idx_ent *idx_find(uint64_t h, uint64_t mesh, int create)
 {
 	uint32_t s;
 
@@ -1359,24 +1475,28 @@ static struct pbr_idx_ent *idx_find(uint64_t h, int create)
 		if (!idx_grow(g_pk.idx_cap * 2u))
 			return NULL;
 	}
-	s = hash_slot(h, g_pk.idx_cap);
+	s = material_slot(h, mesh, g_pk.idx_cap);
 	while (g_pk.idx[s].hash) {
-		if (g_pk.idx[s].hash == h)
+		if (g_pk.idx[s].hash == h && g_pk.idx[s].mesh == mesh)
 			return &g_pk.idx[s];
 		s = (s + 1u) & (g_pk.idx_cap - 1u);
 	}
 	if (!create)
 		return NULL;
 	g_pk.idx[s].hash = h;
+	g_pk.idx[s].mesh = mesh;
+	if (mesh)
+		g_pk.have_pairs = 1;
 	memset(g_pk.idx[s].pack, 0xff, sizeof(g_pk.idx[s].pack));
 	memset(g_pk.idx[s].rank, 0, sizeof(g_pk.idx[s].rank));
 	g_pk.idx_used++;
 	return &g_pk.idx[s];
 }
 
-static void idx_record(uint64_t h, int slot, uint8_t pack_idx, uint8_t rank)
+static void idx_record(uint64_t h, uint64_t mesh, int slot, uint8_t pack_idx,
+		       uint8_t rank)
 {
-	struct pbr_idx_ent *e = idx_find(h, 1);
+	struct pbr_idx_ent *e = idx_find(h, mesh, 1);
 
 	if (!e)
 		return;
@@ -1395,7 +1515,7 @@ static void scan_material_dir(const char *dir, uint8_t pack_idx, int in_mats)
 	if (!pbr_dir_open(&d, dir))
 		return;
 	while ((n = pbr_dir_next(&d)) != NULL) {
-		uint64_t h = 0;
+		uint64_t h = 0, mesh = 0;
 		const char *suf;
 		uint8_t base = in_mats ? 2u : 0u;
 
@@ -1404,26 +1524,58 @@ static void scan_material_dir(const char *dir, uint8_t pack_idx, int in_mats)
 		if (!parse_hex64(n, &h))
 			continue;
 		suf = n + 16;
+		if (*suf == '-') {
+			if (!parse_hex64(suf + 1, &mesh) || !mesh)
+				continue;
+			suf += 17;
+		}
 		if (!strcmp(suf, ".mat"))
-			idx_record(h, SLOT_MAT, pack_idx, (uint8_t)(base + 2u));
+			idx_record(h, mesh, SLOT_MAT, pack_idx,
+				   (uint8_t)(base + 2u));
 		else if (!strcmp(suf, "_albedo.dds"))
-			idx_record(h, SLOT_ALBEDO, pack_idx,
+			idx_record(h, mesh, SLOT_ALBEDO, pack_idx,
 				   (uint8_t)(base + 2u));
 		else if (!strcmp(suf, "_albedo.png"))
-			idx_record(h, SLOT_ALBEDO, pack_idx,
+			idx_record(h, mesh, SLOT_ALBEDO, pack_idx,
 				   (uint8_t)(base + 1u));
 		else if (!strcmp(suf, "_normal.dds"))
-			idx_record(h, SLOT_NORMAL, pack_idx,
+			idx_record(h, mesh, SLOT_NORMAL, pack_idx,
 				   (uint8_t)(base + 2u));
 		else if (!strcmp(suf, "_normal.png"))
-			idx_record(h, SLOT_NORMAL, pack_idx,
+			idx_record(h, mesh, SLOT_NORMAL, pack_idx,
 				   (uint8_t)(base + 1u));
 		else if (!strcmp(suf, "_orm.dds"))
-			idx_record(h, SLOT_ORM, pack_idx, (uint8_t)(base + 2u));
+			idx_record(h, mesh, SLOT_ORM, pack_idx,
+				   (uint8_t)(base + 2u));
 		else if (!strcmp(suf, "_orm.png"))
-			idx_record(h, SLOT_ORM, pack_idx, (uint8_t)(base + 1u));
+			idx_record(h, mesh, SLOT_ORM, pack_idx,
+				   (uint8_t)(base + 1u));
 	}
 	pbr_dir_close(&d);
+}
+
+/* Pack priority wins per slot. At equal rank prefer the exact pair. */
+static void merge_pairs(void)
+{
+	for (uint32_t i = 0; i < g_pk.idx_cap; i++) {
+		struct pbr_idx_ent *e = &g_pk.idx[i];
+		struct pbr_idx_ent *base;
+
+		if (!e->mesh)
+			continue;
+		base = idx_find(e->hash, 0, 0);
+		for (int s = 0; s < SLOT_COUNT; s++) {
+			if (base && base->pack[s] < e->pack[s]) {
+				e->pack[s] = base->pack[s];
+				e->rank[s] = base->rank[s];
+			} else if (e->pack[s] != 0xffu) {
+				e->mesh_slots |= 1u << s;
+			}
+		}
+		if (base && e->mesh_slots &&
+		    !(e->mesh_slots & (1u << SLOT_MAT)))
+			base->shared_settings = 1;
+	}
 }
 
 static void slot_path(const struct pbr_idx_ent *e, int slot, char *out,
@@ -1439,18 +1591,25 @@ static void slot_path(const struct pbr_idx_ent *e, int slot, char *out,
 	uint8_t rk = e->rank[slot];
 	const struct pbr_pack *pk;
 	const char *suf;
+	char key[34];
 
 	out[0] = '\0';
 	if (pi >= g_pk.npacks || !rk)
 		return;
 	pk = &g_pk.packs[pi];
 	suf = (rk & 1u) ? png_suf[slot] : dds_suf[slot];
-	if (rk > 2u)
-		snprintf(out, cap, "%s/%s/%016llx%s", pk->root, pk->mats_dir,
-			 (unsigned long long)e->hash, suf);
+	if (e->mesh_slots & (1u << slot))
+		snprintf(key, sizeof(key), "%016llx-%016llx",
+			 (unsigned long long)e->hash,
+			 (unsigned long long)e->mesh);
 	else
-		snprintf(out, cap, "%s/%016llx%s", pk->root,
-			 (unsigned long long)e->hash, suf);
+		snprintf(key, sizeof(key), "%016llx",
+			 (unsigned long long)e->hash);
+	if (rk > 2u)
+		snprintf(out, cap, "%s/%s/%s%s", pk->root, pk->mats_dir, key,
+			 suf);
+	else
+		snprintf(out, cap, "%s/%s%s", pk->root, key, suf);
 }
 
 /* --- Pack mounting and priority sorting --- */
@@ -1552,13 +1711,6 @@ static void model_map_free(struct pbr_model_map *m)
 {
 	free(m->ent);
 	memset(m, 0, sizeof(*m));
-}
-
-static uint64_t model_pair_key(uint64_t mesh_hash, uint64_t tex_hash)
-{
-	uint64_t k = mesh_hash ^ (tex_hash * 0x9e3779b97f4a7c15ull);
-
-	return k ? k : 1ull;
 }
 
 static void register_model_spec(const struct GfxPbrModelSpec *src)
@@ -1920,25 +2072,98 @@ static int pack_cmp(const void *a, const void *b)
 
 /* --- Material load and background workers --- */
 
-static int load_material_now(uint64_t hash, struct GfxPbrLoadedMat *out)
+static const struct GfxPbrMatParams mat_defaults = {
+	.nrm = 1,
+	.rough = 1,
+	.metal = 1,
+	.spec = 1,
+	.flags = PBR_ON | PBR_KEEP_ALPHA,
+};
+
+static int owns_image(const struct pbr_idx_ent *e, int slot)
 {
-	struct pbr_idx_ent *e;
+	int mat = !!(e->mesh_slots & (1u << SLOT_MAT));
+	int image = !!(e->mesh_slots & (1u << slot));
+
+	return e->pack[slot] == e->pack[SLOT_MAT] && mat == image;
+}
+
+/*
+ * Zone lighting needs the leaf masks before images finish streaming.
+ * Index settings-only overrides once, even when they inherit images.
+ * Materials that ship their own images stay on the normal load path.
+ */
+static void index_settings(void)
+{
+	for (uint32_t i = 0; i < g_pk.idx_cap; ++i) {
+		struct pbr_idx_ent *e = &g_pk.idx[i];
+		uint8_t pack = e->pack[SLOT_MAT];
+		char path[768];
+
+		if (pack == 0xffu || owns_image(e, SLOT_ALBEDO) ||
+		    owns_image(e, SLOT_NORMAL) || owns_image(e, SLOT_ORM))
+			continue;
+		e->settings = malloc(sizeof(*e->settings));
+		if (!e->settings)
+			return;
+		*e->settings = mat_defaults;
+		slot_path(e, SLOT_MAT, path, sizeof(path));
+		gfx_pbr_parse_mat_file(path, e->settings);
+	}
+}
+
+#ifdef XI_STUDIO
+/* Only the synchronous viewer can change a borrowed settings record. */
+int gfx_pbr_pack_edit(const struct pbr_idx_ent *e, const char *file,
+		      struct GfxPbrMatParams *params)
+{
+	struct GfxPbrMatParams next = mat_defaults;
+	struct stat a, b;
+	char path[768];
+
+	/* Reload the whole pack if several cached materials use this file. */
+	if (!e || !g_pk.sync_mode || e->shared_settings)
+		return 0;
+	slot_path(e, SLOT_MAT, path, sizeof(path));
+	if (stat(path, &a) || stat(file, &b) || a.st_dev != b.st_dev ||
+	    a.st_ino != b.st_ino)
+		return 0;
+	gfx_pbr_parse_mat_file(path, &next);
+	/* Leaf masks and draw flags can change the zone and its shadows. */
+	if (next.flags != (params->flags & ~PBR_HAS_ALBEDO) ||
+	    memcmp(next.canopy, params->canopy, sizeof(next.canopy)) ||
+	    memcmp(next.bark, params->bark, sizeof(next.bark)))
+		return 0;
+	if (e->settings)
+		*e->settings = next;
+	next.flags = params->flags;
+	*params = next;
+	return 1;
+}
+#endif
+
+int gfx_pbr_match_load_sync(const struct pbr_idx_ent *e,
+			    struct GfxPbrLoadedMat *out)
+{
 	char pm[768], pa[768], pn[768], po[768];
 	int any = 0;
 
+	if (!out)
+		return 0;
 	memset(out, 0, sizeof(*out));
-	out->hash = hash;
-	out->params.nrm = 1.0f;
-	out->params.rough = 1.0f;
-	out->params.metal = 1.0f;
-	out->params.spec = 1.0f;
-	out->params.pom = 0.0f;
-	out->params.wet = 0.0f;
-	out->params.flags = PBR_ON | PBR_KEEP_ALPHA;
-	e = idx_find(hash, 0);
 	if (!e)
 		return 0;
-	slot_path(e, SLOT_MAT, pm, sizeof(pm));
+	out->entry = e;
+	out->hash = e->hash;
+	out->params = mat_defaults;
+	if (e->settings) {
+		out->params = *e->settings;
+		any = 1;
+	} else if (e->pack[SLOT_MAT] != 0xffu) {
+		slot_path(e, SLOT_MAT, pm, sizeof(pm));
+		gfx_pbr_parse_mat_file(pm, &out->params);
+		any = 1;
+	}
 	slot_path(e, SLOT_ALBEDO, pa, sizeof(pa));
 	slot_path(e, SLOT_NORMAL, pn, sizeof(pn));
 	slot_path(e, SLOT_ORM, po, sizeof(po));
@@ -1950,27 +2175,23 @@ static int load_material_now(uint64_t hash, struct GfxPbrLoadedMat *out)
 		any = 1;
 	if (po[0] && gfx_pbr_load_image_file(po, &out->orm))
 		any = 1;
-	if (pm[0]) {
-		gfx_pbr_parse_mat_file(pm, &out->params);
-		any = 1;
-	}
 	out->ok = any;
 	return any;
 }
 
-static int inflight_has(uint64_t h)
+static int inflight_has(const struct pbr_idx_ent *entry)
 {
 	for (uint32_t i = 0; i < g_pk.ninflight; ++i) {
-		if (g_pk.inflight[i] == h)
+		if (g_pk.inflight[i] == entry)
 			return 1;
 	}
 	return 0;
 }
 
-static void inflight_drop(uint64_t h)
+static void inflight_drop(const struct pbr_idx_ent *entry)
 {
 	for (uint32_t i = 0; i < g_pk.ninflight; ++i) {
-		if (g_pk.inflight[i] == h) {
+		if (g_pk.inflight[i] == entry) {
 			g_pk.inflight[i] = g_pk.inflight[--g_pk.ninflight];
 			return;
 		}
@@ -1980,7 +2201,7 @@ static void inflight_drop(uint64_t h)
 static void worker_loop(void)
 {
 	for (;;) {
-		uint64_t h;
+		const struct pbr_idx_ent *entry;
 		struct GfxPbrLoadedMat res;
 
 		pbr_mutex_lock(&g_pk.mu);
@@ -1990,15 +2211,15 @@ static void worker_loop(void)
 			pbr_mutex_unlock(&g_pk.mu);
 			break;
 		}
-		h = g_pk.req_q[g_pk.req_head];
+		entry = g_pk.req_q[g_pk.req_head];
 		g_pk.req_head = (g_pk.req_head + 1u) % PBR_QUEUE_CAP;
 		g_pk.req_cnt--;
 		pbr_mutex_unlock(&g_pk.mu);
 
-		load_material_now(h, &res);
+		gfx_pbr_match_load_sync(entry, &res);
 
 		pbr_mutex_lock(&g_pk.mu);
-		inflight_drop(h);
+		inflight_drop(entry);
 		if (!g_pk.stop && g_pk.ready_cnt < PBR_QUEUE_CAP) {
 			g_pk.ready_q[g_pk.ready_tail] = res;
 			g_pk.ready_tail =
@@ -2099,6 +2320,10 @@ int gfx_pbr_pack_init(const char *pack_list, int sync_mode)
 		if (is_dir_path(mdldir))
 			scan_model_dir(mdldir, g_pk.packs[i].priority);
 	}
+	if (g_pk.have_pairs)
+		merge_pairs();
+	if (!sync_mode)
+		index_settings();
 	pbr_mutex_init(&g_pk.mu);
 	pbr_cond_init(&g_pk.cv_req);
 	g_pk.init = 1;
@@ -2137,6 +2362,8 @@ void gfx_pbr_pack_shutdown(void)
 	}
 	pbr_cond_destroy(&g_pk.cv_req);
 	pbr_mutex_destroy(&g_pk.mu);
+	for (uint32_t i = 0; i < g_pk.idx_cap; ++i)
+		free(g_pk.idx[i].settings);
 	free(g_pk.idx);
 	free(g_pk.models);
 	model_map_free(&g_pk.char_pair);
@@ -2153,29 +2380,56 @@ int gfx_pbr_pack_active(void)
 	return g_pk.init ? (int)g_pk.npacks : 0;
 }
 
+const struct pbr_idx_ent *gfx_pbr_pack_match(uint64_t hash, uint64_t mesh)
+{
+	if (!g_pk.init || !g_pk.idx_used || !hash)
+		return NULL;
+	if (mesh && g_pk.have_pairs) {
+		const struct pbr_idx_ent *e = idx_find(hash, mesh, 0);
+
+		if (e && e->mesh_slots)
+			return e;
+	}
+	return idx_find(hash, 0, 0);
+}
+
 int gfx_pbr_pack_has(uint64_t hash)
 {
-	if (!g_pk.init || !g_pk.idx_used)
-		return 0;
-	return idx_find(hash, 0) != NULL;
+	return gfx_pbr_pack_match(hash, 0) != NULL;
+}
+
+const struct GfxPbrMatParams *
+gfx_pbr_match_settings(const struct pbr_idx_ent *entry)
+{
+	return entry ? entry->settings : NULL;
+}
+
+const struct GfxPbrMatParams *gfx_pbr_pack_settings(uint64_t hash)
+{
+	return gfx_pbr_match_settings(gfx_pbr_pack_match(hash, 0));
 }
 
 int gfx_pbr_pack_request(uint64_t hash)
 {
+	return gfx_pbr_match_request(gfx_pbr_pack_match(hash, 0));
+}
+
+int gfx_pbr_match_request(const struct pbr_idx_ent *entry)
+{
 	int ok = 0;
 
-	if (!g_pk.init || !idx_find(hash, 0))
+	if (!entry)
 		return 0;
 	pbr_mutex_lock(&g_pk.mu);
-	if (inflight_has(hash)) {
+	if (inflight_has(entry)) {
 		ok = 1;
 	} else if (g_pk.req_cnt + g_pk.ready_cnt + PBR_WORKERS <
 			   PBR_QUEUE_CAP &&
 		   g_pk.ninflight < PBR_QUEUE_CAP) {
-		g_pk.req_q[g_pk.req_tail] = hash;
+		g_pk.req_q[g_pk.req_tail] = entry;
 		g_pk.req_tail = (g_pk.req_tail + 1u) % PBR_QUEUE_CAP;
 		g_pk.req_cnt++;
-		g_pk.inflight[g_pk.ninflight++] = hash;
+		g_pk.inflight[g_pk.ninflight++] = entry;
 		pbr_cond_signal(&g_pk.cv_req);
 		ok = 1;
 	}
@@ -2202,9 +2456,13 @@ int gfx_pbr_pack_poll(struct GfxPbrLoadedMat *out)
 
 int gfx_pbr_pack_load_sync(uint64_t hash, struct GfxPbrLoadedMat *out)
 {
+	int ok;
+
 	if (!g_pk.init || !out)
 		return 0;
-	return load_material_now(hash, out);
+	ok = gfx_pbr_match_load_sync(gfx_pbr_pack_match(hash, 0), out);
+	out->hash = hash;
+	return ok;
 }
 
 void gfx_pbr_pack_set_zone(uint32_t zone_id)
@@ -2285,6 +2543,257 @@ int gfx_pbr_pack_load_zone(uint32_t zone_id, struct GfxPbrZoneCfg *out)
 		}
 	}
 	return 0;
+}
+
+int gfx_pbr_water_matches(const struct GfxPbrWater *water, uint32_t prim,
+			  uint32_t count, const uint8_t *data, size_t bytes)
+{
+	uint32_t header[2] = { prim, count };
+	uint64_t hash = 0;
+
+	if (!data || !water || (count + 2ull) * 36 != bytes)
+		return 0;
+	for (uint32_t i = 0; i < water->nstrips; i++) {
+		const struct GfxPbrWaterStrip *s = &water->strips[i];
+
+		if (s->count != count + 2ull)
+			continue;
+		if (!hash) {
+			hash = fnv1a_bytes(14695981039346656037ull,
+					   (const uint8_t *)header,
+					   sizeof(header));
+			hash = fnv1a_bytes(hash, data, bytes);
+		}
+		if (s->hash == hash)
+			return 1;
+	}
+	return 0;
+}
+
+void gfx_pbr_water_free(struct GfxPbrWater *water)
+{
+	if (!water)
+		return;
+	free(water->strips);
+	free(water->vertices);
+	memset(water, 0, sizeof(*water));
+}
+
+static float rd_f32(const uint8_t *p)
+{
+	uint32_t bits = rd_u32(p);
+	float f;
+
+	memcpy(&f, &bits, sizeof(f));
+	return f;
+}
+
+enum {
+	ZONE_COORD_LIMIT = 65536,
+	WATER_MAX_STRIPS = 1024,
+	WATER_MAX_VERTICES = 262144,
+	WATER_MAX_BYTES = 16 + 32 * WATER_MAX_STRIPS + 16 * WATER_MAX_VERTICES,
+};
+
+/* XWTR v1 stores a strip table followed by tightly packed float4 vertices. */
+static int parse_water(const uint8_t *p, size_t len, uint32_t zone,
+		       struct GfxPbrWater *out)
+{
+	uint32_t first = 0;
+
+	if (len < 16 || len % 16 || memcmp(p, "XWTR", 4) ||
+	    rd_u32(p + 4) != 1 || rd_u32(p + 8) != zone)
+		return 0;
+	out->nstrips = rd_u32(p + 12);
+	if (!out->nstrips || out->nstrips > WATER_MAX_STRIPS ||
+	    len < 16 + 32 * out->nstrips)
+		return 0;
+	out->nvertices = (len - 16 - 32 * out->nstrips) / 16;
+	if (out->nvertices < 3 * out->nstrips ||
+	    out->nvertices > WATER_MAX_VERTICES)
+		return 0;
+	out->strips = calloc(out->nstrips, sizeof(*out->strips));
+	if (!out->strips)
+		return 0;
+	p += 16;
+	/* All strips in a pass share the same vertex transform. */
+	out->unlifted = rd_u32(p + 28);
+	if (out->unlifted > 1)
+		return 0;
+	for (uint32_t i = 0; i < out->nstrips; i++, p += 32) {
+		struct GfxPbrWaterStrip *s = &out->strips[i];
+		float d0 = rd_f32(p + 16), d1 = rd_f32(p + 20);
+
+		s->hash = rd_u32(p) | ((uint64_t)rd_u32(p + 4) << 32);
+		s->first = rd_u32(p + 8);
+		s->count = rd_u32(p + 12);
+		if (!s->hash || s->first != first || s->count < 3 ||
+		    s->count > out->nvertices - first ||
+		    rd_u32(p + 28) != out->unlifted ||
+		    !(d0 >= 0 && d0 < d1 && d1 <= ZONE_COORD_LIMIT))
+			return 0;
+		for (int j = 24; j < 28; j++)
+			if (!(p[j] >= 'a' && p[j] <= 'z') &&
+			    !(p[j] >= '0' && p[j] <= '9'))
+				return 0;
+		first += s->count;
+	}
+	if (first != out->nvertices)
+		return 0;
+	out->vertices = malloc(out->nvertices * sizeof(*out->vertices));
+	if (!out->vertices)
+		return 0;
+	for (uint32_t i = 0; i < out->nvertices; i++, p += 16) {
+		float *v = out->vertices[i];
+
+		for (int j = 0; j < 3; j++) {
+			v[j] = rd_f32(p + j * 4);
+			if (!(v[j] >= -ZONE_COORD_LIMIT &&
+			      v[j] <= ZONE_COORD_LIMIT))
+				return 0;
+		}
+		v[3] = rd_f32(p + 12);
+		if (!(v[3] >= 0 && v[3] <= 1))
+			return 0;
+	}
+	return 1;
+}
+
+int gfx_pbr_load_water(uint32_t zone_id, struct GfxPbrWater *out)
+{
+	if (!out)
+		return 0;
+	memset(out, 0, sizeof(*out));
+	if (!g_pk.init || !zone_id)
+		return 0;
+	for (uint32_t i = 0; i < g_pk.npacks; i++) {
+		const struct pbr_pack *pk = &g_pk.packs[i];
+		char path[704];
+		uint8_t *raw;
+		size_t len;
+		int ok;
+
+		snprintf(path, sizeof(path), "%s/%s/%u/water.bin", pk->root,
+			 pk->zones_dir, zone_id);
+		if (!is_file_path(path))
+			continue;
+		raw = read_file_limit(path, &len, WATER_MAX_BYTES);
+		if (!raw)
+			continue;
+		ok = parse_water(raw, len, zone_id, out);
+		free(raw);
+		if (ok)
+			return 1;
+		gfx_pbr_water_free(out);
+	}
+	return 0;
+}
+
+struct GfxPbrReedBed {
+	float anchors[3][2], extension[9];
+};
+
+enum { REED_BED_SIZE = 60, REED_MAX_BEDS = 4096 };
+
+void gfx_pbr_reed_beds_free(struct GfxPbrReedBeds *beds)
+{
+	if (!beds)
+		return;
+	free(beds->beds);
+	memset(beds, 0, sizeof(*beds));
+}
+
+static int parse_reed_beds(const uint8_t *p, size_t len, uint32_t zone,
+			   struct GfxPbrReedBeds *out)
+{
+	if (len < 16 || memcmp(p, "XRBD", 4) || rd_u32(p + 4) != 1 ||
+	    rd_u32(p + 8) != zone)
+		return 0;
+	out->count = rd_u32(p + 12);
+	if (!out->count || out->count > REED_MAX_BEDS ||
+	    len != 16 + REED_BED_SIZE * out->count)
+		return 0;
+	out->beds = malloc(out->count * sizeof(*out->beds));
+	if (!out->beds)
+		return 0;
+	p += 16;
+	for (uint32_t i = 0; i < out->count; i++) {
+		struct GfxPbrReedBed *bed = &out->beds[i];
+
+		for (int j = 0; j < 6; j++, p += 4) {
+			float v = rd_f32(p);
+
+			if (!(v >= -ZONE_COORD_LIMIT && v <= ZONE_COORD_LIMIT))
+				return 0;
+			bed->anchors[j / 2][j % 2] = v;
+		}
+		for (int j = 0; j < 9; j++, p += 4) {
+			float v = rd_f32(p);
+
+			if (!(v >= 0 && v <= 2.5f))
+				return 0;
+			bed->extension[j] = v;
+		}
+	}
+	return 1;
+}
+
+int gfx_pbr_load_reed_beds(uint32_t zone_id, struct GfxPbrReedBeds *out)
+{
+	if (!out)
+		return 0;
+	memset(out, 0, sizeof(*out));
+	if (!g_pk.init || !zone_id)
+		return 0;
+	for (uint32_t i = 0; i < g_pk.npacks; i++) {
+		const struct pbr_pack *pk = &g_pk.packs[i];
+		char path[704];
+		uint8_t *raw;
+		size_t len;
+		int ok;
+
+		snprintf(path, sizeof(path), "%s/%s/%u/reeds.bin", pk->root,
+			 pk->zones_dir, zone_id);
+		if (!is_file_path(path))
+			continue;
+		raw = read_file_limit(path, &len,
+				      16 + REED_BED_SIZE * REED_MAX_BEDS);
+		if (!raw)
+			continue;
+		ok = parse_reed_beds(raw, len, zone_id, out);
+		free(raw);
+		if (ok)
+			return 1;
+		gfx_pbr_reed_beds_free(out);
+	}
+	return 0;
+}
+
+const float *gfx_pbr_find_reed_bed(const struct GfxPbrReedBeds *beds,
+				   const float anchors[3][2])
+{
+	const float *hit = NULL;
+
+	if (!beds || !beds->beds || !anchors)
+		return NULL;
+	for (uint32_t i = 0; i < beds->count; i++) {
+		const struct GfxPbrReedBed *bed = &beds->beds[i];
+		int j;
+
+		for (j = 0; j < 3; j++) {
+			float x = anchors[j][0] - bed->anchors[j][0];
+			float z = anchors[j][1] - bed->anchors[j][1];
+
+			if (!(x * x + z * z <= .02f * .02f))
+				break;
+		}
+		if (j < 3)
+			continue;
+		if (hit)
+			return NULL;
+		hit = bed->extension;
+	}
+	return hit;
 }
 
 int gfx_pbr_pack_find_prop_tex(const char *extra_dir, const char *mat_key,

@@ -8380,6 +8380,26 @@ static int build_need_wvit(const State *s, const GfxDraw *d, const Layout *lay)
 
 static uint16_t g_lay_stream_mask;
 
+#if defined(XI_GFX_METAL)
+/* Moving plants draw before Metal has this frame's view matrix. */
+static void upright_placement(GfxU *u, const float *w)
+{
+	float len = w[0] * w[0] + w[2] * w[2];
+
+	u->axis_xz[0] = u->axis_xz[1] = 0;
+	if (!(fabsf(len - 1) < .0001f && fabsf(w[13]) < .01f &&
+	      fabsf(w[5] - 1) < .0001f && fabsf(w[8] + w[2]) < .0001f &&
+	      fabsf(w[10] - w[0]) < .0001f && fabsf(w[1]) < .0001f &&
+	      fabsf(w[4]) < .0001f && fabsf(w[6]) < .0001f &&
+	      fabsf(w[9]) < .0001f))
+		return;
+	u->origin_xz[0] = w[12];
+	u->origin_xz[1] = w[14];
+	u->axis_xz[0] = w[0] * 32767 / sqrtf(len);
+	u->axis_xz[1] = w[2] * 32767 / sqrtf(len);
+}
+#endif
+
 static int build_draw(GfxDraw *d)
 {
 	State *s = &g_dev.cur;
@@ -8494,6 +8514,10 @@ static int build_draw(GfxDraw *d)
 			}
 			memcpy(d->u.wvp, xc.wvp, 64);
 			memcpy(d->u.wv, xc.wv, 64);
+#if defined(XI_GFX_METAL)
+			if (d->vs.el[GFX_R_TEXCOORD0].stream == 1)
+				upright_placement(&d->u, s->xf[24]);
+#endif
 			if (build_need_wvit(s, d, lay)) {
 				if (!xc.wvit_ok) {
 					normal_matrix(xc.wvit, xc.wv);

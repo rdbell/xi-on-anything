@@ -21,6 +21,12 @@ enum pbr_alpha_mode {
 	ALPHA_SOFT = 2,
 };
 
+enum pbr_mortar {
+	MORTAR_NONE,
+	MORTAR_LIGHT,
+	MORTAR_DARK,
+};
+
 enum pbr_mat_class {
 	MAT_SKIP = 0,
 	MAT_COBBLE,
@@ -68,6 +74,11 @@ struct pbr_mat_preset {
 struct pbr_class_info {
 	enum pbr_mat_class cls;
 	enum pbr_alpha_mode alpha_mode;
+	enum pbr_mortar mortar;
+	int detail; /* Explicit high-resolution selection. */
+	int surface; /* Preserve the source pattern on automatic selections. */
+	int compact;
+	int reconstruct;
 	int dilate_cutout;
 	int tileable;
 	int is_char;

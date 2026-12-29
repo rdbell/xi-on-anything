@@ -1,0 +1,8 @@
+# model/ron_w03c
+normal_scale=0.62
+spec_boost=0.24
+sheen=0.05
+keep_alpha=1
+foliage=1
+canopy=sprig 0 .5 .5 1
+bark=pale 0.5 0 1 1

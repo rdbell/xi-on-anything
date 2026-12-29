@@ -1,0 +1,11 @@
+# Outdoor lighting and ground cover. Bastok Markets is the city control.
+# Allow the first visit to Pashhow to warm up the renderer.
+scenes/home-1.jsonl --home --label home
+scenes/lighting-2.jsonl --label warmup --zone 109 --at=-66.647,24.97,-143.063,219 --hour 11:54 --weather sunshine --length 32
+scenes/lighting-2.jsonl --label marsh --zone 109 --at=-66.647,24.97,-143.063,219 --hour 11:54 --weather sunshine --length 32
+scenes/lighting-2.jsonl --label shore --zone 109 --at=-66.60,24.97,-140.50,55 --hour 15:54 --weather sunshine --length 32
+scenes/lighting-2.jsonl --label jugner --zone 104 --at=-77.333,-8.03,-282.667,3 --hour 11:54 --weather sunshine --length 32
+scenes/lighting-2.jsonl --label yuhtunga --zone 123 --at=-526.667,-5.297,157.333,216 --hour 11:54 --weather sunshine --length 32
+scenes/lighting-2.jsonl --label bastok --zone 235 --at=-109,-4.02,-99,3 --hour 17:04 --weather sunshine --length 32
+scenes/lighting-2.jsonl --label plateau --zone 102 --at=1.333,-0.03,-1.333,90 --hour 15:54 --weather sunshine --length 32
+scenes/lighting-2.jsonl --label meadow --zone 102 --at=-289.39,8.345,101.304,21 --hour 08:54 --weather sunshine --length 32

@@ -39,6 +39,8 @@
 
 #include "../gfx.h"
 #include "gfx_msl.h"
+#include "gfx_pbr_msl.h"
+#include "gfx_water_msl.h"
 
 _Static_assert(sizeof(GfxU) == 3536, "GfxU must match the MSL struct U");
 
@@ -1119,8 +1121,12 @@ static void emit_ff_vs(Sb *b, const GfxVsKey *k)
 			"  float3 pe = float3(0, 0, w);\n"
 			"  o.ez = w;\n");
 	} else {
-		sb_printf(b, "  float4 P = float4(v0.xyz, 1.0);\n"
-			     "  o.pos = u.wvp * P;\n"
+		sb_printf(b, "  float4 P = float4(v0.xyz, 1.0);\n");
+		if (!b->glsl && k->reed_wind)
+			sb_printf(b, "  int card = int(v1.x);\n"
+				     "  float4 tip = u.texm[card/4][card%%4];\n"
+				     "  P.xyz += v1.y * tip.xyz;\n");
+		sb_printf(b, "  o.pos = u.wvp * P;\n"
 			     "  float3 pe = (u.wv * P).xyz;\n"
 			     "  o.ez = pe.z;\n");
 	}
@@ -1421,7 +1427,11 @@ static void emit_fs_signature(Sb *b, const GfxFsKey *k, const GfxVsKey *vk)
 					", texturecube<float> tx%d [[texture(%d)]], sampler sp%d [[sampler(%d)]]",
 					i, i, i, i);
 		}
-		if (k->water)
+		if (k->water == GFX_WATER_REFLECTION)
+			sb_printf(
+				b,
+				", texture2d<float> wcol [[texture(8)]], depth2d<float> wdep [[texture(9)]], texture2d_array<float> sky [[texture(10)]], constant Reflection& rw [[buffer(5)]]");
+		else if (k->water)
 			sb_printf(
 				b,
 				", texture2d<float> wcol [[texture(8)]], depth2d<float> wdep [[texture(9)]], constant WU& wu [[buffer(5)]]");
@@ -1471,7 +1481,12 @@ static void emit_fs_tail(Sb *b, const GfxFsKey *k, const char *col)
 				"  %s.rgb = mix(u.fogcolor.rgb, %s.rgb, f);\n",
 				col, col);
 	}
-	if (k->water && !WGSL(b))
+	if (k->water == GFX_WATER_REFLECTION && !b->glsl)
+		sb_printf(
+			b,
+			"  %s = reflect_water(rw, wcol, wdep, sky, in.pos, in.d.a, u.tfactor.a, %s);\n",
+			col, col);
+	else if (k->water && !WGSL(b))
 		emit_water(b, k, col);
 	sb_printf(b, GLSL(b) ? "  oc = %s;\n}\n" : "  return %s;\n}\n", col);
 }
@@ -1503,6 +1518,10 @@ static void emit_sdf_sample(Sb *b, const char *smp, int premultiplied)
 
 static void emit_ff_fs(Sb *b, const GfxFsKey *k, const GfxVsKey *vk)
 {
+	if (!b->glsl && k->foliage == 1)
+		sb_printf(b, "%s", PBR_LEAF_MSL);
+	if (!b->glsl && k->foliage == 2)
+		sb_printf(b, "%s", PBR_REED_MSL);
 	emit_fs_signature(b, k, vk);
 	sb_printf(b,
 		  "  float4 cur = in.d, tmp = float4(0), tex = float4(1);\n");
@@ -1529,6 +1548,10 @@ static void emit_ff_fs(Sb *b, const GfxFsKey *k, const GfxVsKey *vk)
 			sb_printf(b, "  tex = %s;\n", smp);
 		else
 			sb_printf(b, "  tex = float4(1);\n");
+		if (!b->glsl && k->foliage == 1 && !i)
+			sb_printf(
+				b,
+				"  tex.a = leaf_alpha(tx0, sp0, in.t0.xy, tex.a);\n");
 		char a1[64], a2[64], a0[64], ce[512], ae[512];
 		arg_expr(a1, sizeof a1, s->ca1);
 		arg_expr(a2, sizeof a2, s->ca2);
@@ -1562,6 +1585,8 @@ static void emit_ff_fs(Sb *b, const GfxFsKey *k, const GfxVsKey *vk)
 			WGSL(b) ?
 				"  cur = float4(saturate(cur.rgb + in.s.rgb), cur.a);\n" :
 				"  cur.rgb = saturate(cur.rgb + in.s.rgb);\n");
+	if (!b->glsl && k->foliage == 2)
+		sb_printf(b, "  cur.rgb *= reed_fiber(in.t0.xy);\n");
 	emit_fs_tail(b, k, "cur");
 }
 
@@ -1927,7 +1952,9 @@ char *gfx_msl_generate(const GfxVsKey *vk, const GfxFsKey *fk,
 {
 	Sb b = { 0 };
 	sb_printf(&b, "%s", PRELUDE);
-	if (fk->water)
+	if (fk->water == GFX_WATER_REFLECTION)
+		sb_printf(&b, "%s", REFLECTION_MSL);
+	else if (fk->water)
 		sb_printf(&b, "%s", WATER_MSL);
 	emit_vout(&b, vk);
 	if (vk->prog) {

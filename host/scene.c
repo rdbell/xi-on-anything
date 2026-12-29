@@ -1795,6 +1795,13 @@ static void shadow_over(float *over, uint32_t nc)
 	}
 }
 
+#ifdef XI_STUDIO_CAPTURE
+#include "../runtime/portable/gfx/gfx_studio.h"
+
+static int studio_capture;
+static GfxGiFrame studio_gi;
+#endif
+
 /*
  * Sets up this batch's shadows: the held light, the cascades, and which zone
  * layer to redraw. Off when the setting is off, the build lacks the
@@ -1981,6 +1988,11 @@ static void shadow_frame(GfxShadowFrame *sf, uint32_t mgr, const float *view)
 				 shadow_pick(nc, roll, jumped, turned, over) :
 				 0;
 
+#ifdef XI_STUDIO_CAPTURE
+	/* Include casters from layers that would reuse an older map. */
+	if (studio_capture)
+		drawn = (1u << nc) - 1;
+#endif
 	g_sh.nworld = 0;
 	g_sh.items.n = 0;
 	for (uint32_t i = 0; i < nc; ++i) {
@@ -2383,6 +2395,11 @@ static void flush(void)
 	GfxCharFrame cf;
 	int have_chars = CHARS_FRAME(&cf, vp, gvp);
 	GfxShadowFrame sf;
+#ifdef XI_STUDIO_CAPTURE
+	studio_capture = total && gfx_studio_requested();
+	if (studio_capture)
+		memset(&studio_gi, 0, sizeof(studio_gi));
+#endif
 	shadow_frame(&sf, mgr, f_view);
 	int lamp_sh = gfx_fx_get("scene_lamps") > 0.0f &&
 		      gfx_fx_get("scene_lamp_shadows") >= 1.0f;
@@ -2398,6 +2415,13 @@ static void flush(void)
 	gi_frame(mgr, g_npicks ? &g_inst[0] : NULL);
 	lamps_frame(mgr);
 	veil_frame(mgr, total > 0);
+#ifdef XI_STUDIO_CAPTURE
+	if (studio_capture) {
+		gi_gather(mgr);
+		gfx_studio_capture(&f, &sf, &studio_gi, g_gi.world, g_gi.nworld,
+				   g_gi.items.v, g_gi.items.n);
+	}
+#endif
 	if (total)
 		gfx_world_draw(&f);
 	if (have_chars && cf.nitem)
@@ -4500,6 +4524,9 @@ void scene_frame(void)
 		flush(); /* d3d8 flushes before Present; no draw after walk */
 	if (g_veil.ticked != g_frame_no) /* no zone this frame */
 		veil_frame(rd32(FFXI_SCENE_MGR), 0);
+	/* Re-entering the same zone can reuse its key with new buffers. */
+	if (g_veil.ran && g_frame_no - g_veil.drawn_at == VEIL_GAP)
+		zone_cache_clear();
 	g_npicks = 0, g_opaque.n = g_blend.n = g_late.n = 0, g_pending = 0;
 	batch_advance();
 	CHARS_RESET();

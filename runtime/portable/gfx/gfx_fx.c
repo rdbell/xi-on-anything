@@ -405,10 +405,9 @@ static const struct {
 	{ "lamp_size", offsetof(GfxFxSettings, lamp_size), 0.3f },
 	{ "shadow_soft_q", offsetof(GfxFxSettings, shadow_soft_q), 2.0f },
 	/*
-	 * Modern fog (gfx_metal.m scene_fog; scene renderer): light scattered
-	 * by the air, not a fade to grey. 0 off (the game's fog), 1 on. Density
-	 * times the game's (1 leaves about 4% of a point's light at the game's
-	 * fog end). Thinning per unit of height. Lamp halos in it (0 none).
+	 * Modern fog uses the zone's fog distance as its scale. At density
+	 * 1 a level ray outdoors keeps half the surface light there on Metal
+	 * and about 4% on Vulkan. Lamp halos have their own strength.
 	 * fog_debug 1 shows what it takes away, 2 what it adds.
 	 */
 	{ "fog_modern", offsetof(GfxFxSettings, fog_modern), 0.0f },

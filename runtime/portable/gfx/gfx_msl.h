@@ -10,6 +10,8 @@
 
 #include "../gfx.h"
 
+#define GFX_WATER_REFLECTION 5
+
 typedef struct Sb {
 	char *s;
 	size_t len, cap;

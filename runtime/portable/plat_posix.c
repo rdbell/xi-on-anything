@@ -44,6 +44,7 @@
 #if defined(__APPLE__)
 #include <os/os_sync_wait_on_address.h>
 #include <pthread/qos.h>
+#include <sys/event.h>
 #include <sys/sysctl.h>
 #elif defined(__EMSCRIPTEN__)
 #include <emscripten/emscripten.h>
@@ -940,6 +941,11 @@ uint32_t plat_threads_quit(uint32_t ms)
 #define wait_end() ((void)0)
 #endif
 
+#ifdef PLAT_GAME_TIMER
+/* A worker must never consume another thread's timer event. */
+static RT_TLS int t_game_timer = -1;
+#endif
+
 static void *thread_entry(void *p)
 {
 #ifdef FFXI_WII
@@ -954,6 +960,10 @@ static void *thread_entry(void *p)
 	thread_run(&s);
 #else
 	s.fn(s.arg);
+#endif
+#ifdef PLAT_GAME_TIMER
+	if (t_game_timer >= 0)
+		close(t_game_timer);
 #endif
 #ifdef FFXI_WII
 	wii_thread_end(&s, self, slot);
@@ -1324,6 +1334,36 @@ void plat_sleep_ms(uint32_t ms)
 	while (nanosleep(&t, &t) != 0 && errno == EINTR) {
 	}
 }
+
+#ifdef PLAT_GAME_TIMER
+/* macOS can coalesce a background window's short sleeps for nearly 200 ms. */
+void plat_game_sleep_until(uint64_t when)
+{
+	struct kevent timer, event;
+	uint64_t now;
+	int n;
+
+	if (t_game_timer < 0)
+		t_game_timer = kqueue();
+	while ((now = rt_monotonic_ns()) < when) {
+		uint64_t ns = when - now;
+
+		if (t_game_timer < 0) {
+			plat_sleep_us((uint32_t)((ns + 999) / 1000));
+			return;
+		}
+		EV_SET(&timer, 1, EVFILT_TIMER, EV_ADD | EV_ONESHOT,
+		       NOTE_NSECONDS | NOTE_CRITICAL, ns, NULL);
+		n = kevent(t_game_timer, &timer, 1, &event, 1, NULL);
+		if (n == 1 && !(event.flags & EV_ERROR))
+			continue;
+		if (n < 0 && errno == EINTR)
+			continue;
+		close(t_game_timer);
+		t_game_timer = -1;
+	}
+}
+#endif
 
 void plat_yield(void)
 {

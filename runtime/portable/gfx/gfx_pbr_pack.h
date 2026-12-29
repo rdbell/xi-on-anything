@@ -21,6 +21,17 @@ enum {
 	PBR_PROP = 128,
 	PBR_ANTITILE = 256,
 	PBR_UNTEX = 512,
+	PBR_FIXED_ALBEDO = 1u << 12,
+	PBR_FOLIAGE = 1u << 13,
+	PBR_REEDS = 1u << 14,
+	PBR_SPRIG = 1u << 16,
+	PBR_MOSS = 1u << 17,
+	PBR_FROND = 1u << 18,
+	PBR_BARK = 1u << 19,
+	PBR_PALE = 1u << 20,
+	PBR_PALM = 1u << 21,
+	PBR_MASONRY = 1u << 22,
+	PBR_DOOR_BEVEL_MASK = 1u << 23,
 };
 
 enum GfxPbrFmt {
@@ -102,9 +113,14 @@ struct GfxPbrMatParams {
 	float subsurface;
 	float sheen;
 	uint32_t flags;
+	float canopy[4], bark[4];
+	float face_normal;
 };
 
+struct pbr_idx_ent;
+
 struct GfxPbrLoadedMat {
+	const struct pbr_idx_ent *entry;
 	uint64_t hash;
 	struct GfxPbrMatParams params;
 	struct GfxPbrImage albedo;
@@ -142,6 +158,23 @@ struct GfxPbrZoneLight {
 	float col[3];
 };
 
+struct GfxPbrWaterStrip {
+	uint64_t hash;
+	uint32_t first, count;
+};
+
+struct GfxPbrWater {
+	uint32_t nstrips, nvertices;
+	uint32_t unlifted;
+	struct GfxPbrWaterStrip *strips;
+	float (*vertices)[4]; /* world XYZ and shore alpha */
+};
+
+struct GfxPbrReedBeds {
+	uint32_t count;
+	struct GfxPbrReedBed *beds;
+};
+
 struct GfxPbrZoneCfg {
 	int has_water_y;
 	float water_y;
@@ -150,11 +183,19 @@ struct GfxPbrZoneCfg {
 	struct GfxPbrZoneHide hides[GFX_PBR_MAX_HIDES];
 	uint64_t *hide_meshes;
 	uint32_t nhide_meshes;
+	int missing_mesh;
 	uint32_t nmeshes;
 	struct GfxPbrZoneMesh meshes[GFX_PBR_MAX_ZONE_MESHES];
 	uint32_t nlights;
 	struct GfxPbrZoneLight lights[GFX_PBR_MAX_ZONE_LIGHTS];
 	char dir[512];
+	int has_marsh_y;
+	float marsh_y;
+	int has_terrain_y;
+	float terrain_y;
+	int short_grass;
+	uint32_t ngrass;
+	uint64_t grass[8];
 };
 
 struct GfxPbrEnvCfg {
@@ -187,6 +228,22 @@ int gfx_pbr_pack_active(void);
 
 /* O(1) lock-free check against the mounted pack material index. */
 int gfx_pbr_pack_has(uint64_t hash);
+
+/* Async settings-only override, borrowed until pack shutdown, or NULL. */
+const struct GfxPbrMatParams *gfx_pbr_pack_settings(uint64_t hash);
+
+/* A match is stable until shutdown. Pass zero for texture-only draws. */
+const struct pbr_idx_ent *gfx_pbr_pack_match(uint64_t hash, uint64_t mesh);
+const struct GfxPbrMatParams *
+gfx_pbr_match_settings(const struct pbr_idx_ent *entry);
+int gfx_pbr_match_request(const struct pbr_idx_ent *entry);
+int gfx_pbr_match_load_sync(const struct pbr_idx_ent *entry,
+			    struct GfxPbrLoadedMat *out);
+
+#ifdef XI_STUDIO
+int gfx_pbr_pack_edit(const struct pbr_idx_ent *e, const char *file,
+		      struct GfxPbrMatParams *params);
+#endif
 
 /* Queues an async material load; returns 1 if queued or already in flight. */
 int gfx_pbr_pack_request(uint64_t hash);
@@ -221,6 +278,23 @@ int gfx_pbr_pack_load_zone(uint32_t zone_id, struct GfxPbrZoneCfg *out);
 
 /* Frees heap allocations inside a GfxPbrZoneCfg filled by load_zone. */
 void gfx_pbr_zone_cfg_free(struct GfxPbrZoneCfg *cfg);
+
+/*
+ * Loads the highest priority valid water.bin independently of zone.json.
+ * Returns zero with empty output on failure. Free before reusing out.
+ */
+int gfx_pbr_load_water(uint32_t zone_id, struct GfxPbrWater *out);
+void gfx_pbr_water_free(struct GfxPbrWater *water);
+int gfx_pbr_water_matches(const struct GfxPbrWater *water, uint32_t prim,
+			  uint32_t count, const uint8_t *data, size_t bytes);
+
+/* Load the highest priority valid reeds.bin. Free before reusing out. */
+int gfx_pbr_load_reed_beds(uint32_t zone_id, struct GfxPbrReedBeds *out);
+void gfx_pbr_reed_beds_free(struct GfxPbrReedBeds *beds);
+
+/* Three world XZ points in increasing U identify nine borrowed extensions. */
+const float *gfx_pbr_find_reed_bed(const struct GfxPbrReedBeds *beds,
+				   const float anchors[3][2]);
 
 /* Finds a named prop texture (.dds before .png) in extra_dir or packs. */
 int gfx_pbr_pack_find_prop_tex(const char *extra_dir, const char *mat_key,

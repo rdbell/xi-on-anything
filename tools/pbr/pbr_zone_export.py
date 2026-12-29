@@ -2,9 +2,12 @@
 
 Parses FFXI 0x1c (MZB object placements + collision walkmesh), 0x2e (MMB zone
 submeshes), and 0x20 (DXT textures) directly from local .DAT files, computes
-the exact world mesh_hash used by host/scene.c and tex_hash used by
+the static world mesh_hash used by host/scene.c and tex_hash used by
 gfx_pbr_hash_tex(), and exports 1:1 Blender-ready .glb files plus Layer 3
 zones/<zone_id>/zone.json manifests.
+
+Standalone exports include the rest pose of morphing meshes. The game
+draws these itself, so exports with a manifest leave them out.
 
     python3 tools/pbr/pbr_zone_export.py list --game "$GAME" --zone 235
     python3 tools/pbr/pbr_zone_export.py export --game "$GAME" --zone 235 \\
@@ -27,6 +30,9 @@ import pbr_model_export as mdl  # pylint: disable=wrong-import-position
 
 GFX_TRIANGLELIST = 4
 GFX_TRIANGLESTRIP = 5
+
+_MMB_STATIC = struct.Struct('<6fI2f')
+_MMB_MORPH = struct.Struct('<3f12x3fI2f')
 
 KEY_TABLE = bytes((
     0xe2, 0xe5, 0x06, 0xa9, 0xed, 0x26, 0xf4, 0x42,
@@ -104,7 +110,7 @@ def zone_fid(zone_id):
     if 1 <= zone_id <= 255:
         return 100 + zone_id
     if 256 <= zone_id <= 299:
-        return 83956 + (zone_id - 256)
+        return 83891 + (zone_id - 256)
     return 0
 
 
@@ -256,7 +262,7 @@ def parse_mzb(mzb):
     objs = []
     for i in range(nobj):
         o = 32 + i * 100
-        if o + 52 > len(mzb):
+        if o + 100 > len(mzb):
             break
         raw_nm = bytes(x ^ 0x55 for x in mzb[o:o + 16])
         nm = raw_nm.decode('latin1', 'replace').rstrip('\x00 ')
@@ -266,10 +272,13 @@ def parse_mzb(mzb):
             mat = list(struct.unpack_from('<16f', mzb, pre_off + i * 192))
         else:
             mat = make_trs_row(tx, ty, tz, rx, ry, rz, sx, sy, sz)
+        # The leading underscore marks cutouts in client draws.
+        mode = 1 if nm.startswith('_') else 0
         objs.append({
             'index': i,
             'name': nm,
             'pos': (tx, ty, tz),
+            'mode': mode,
             'rot': (rx, ry, rz),
             'scale': (sx, sy, sz),
             'world': mat,
@@ -338,18 +347,21 @@ def parse_mmb(data):
         return None
     name = data[16:32].decode('latin1', 'replace').rstrip('\x00 ')
     npieces = struct.unpack_from('<I', data, 32)[0]
-    if npieces == 0 or npieces > 100:
+    if data[4] > 3 or npieces == 0 or npieces > 100:
         return {'name': name, 'subs': []}
+    vertex = _MMB_MORPH if data[4] == 2 else _MMB_STATIC
+    # Morphing meshes store independent triangles. Static meshes use strips.
+    step = 3 if vertex is _MMB_MORPH else 1
     off0 = struct.unpack_from('<I', data, 60)[0]
     if off0 == 0:
         offs = [64]
-    elif npieces == 1:
-        offs = [off0]
+    elif 60 + npieces * 4 > len(data):
+        return {'name': name, 'subs': []}
     else:
-        offs = list(struct.unpack_from(f'<{npieces}I', data, 60))
+        offs = struct.unpack_from(f'<{npieces}I', data, 60)
     subs = []
     for po in offs:
-        if po == 0 or po + 32 > len(data):
+        if po < 64 or po + 32 > len(data):
             continue
         nsub = struct.unpack_from('<I', data, po)[0]
         if nsub == 0 or nsub > 512:
@@ -363,7 +375,7 @@ def parse_mmb(data):
             tnm = tex_raw[8:16].rstrip('\x00 ').lower()
             nv, sflags = struct.unpack_from('<HH', data, pos + 16)
             vstart = pos + 20
-            vend = vstart + nv * 36
+            vend = vstart + nv * vertex.size
             if vend + 4 > len(data):
                 break
             vraw = data[vstart:vend]
@@ -374,28 +386,27 @@ def parse_mmb(data):
                 break
             idxs = struct.unpack_from(f'<{nidx}H', data, istart)
             pos = (iend + 3) & ~3
-            # Compute exact host/scene.c sub_box_get() FNV-1a mesh_hash.
-            exp_vb = bytearray()
-            for idx in idxs:
-                if idx < nv:
-                    exp_vb.extend(vraw[idx * 36:(idx + 1) * 36])
-            cnt = nidx - 2
-            hv = mdl.fnv1a(struct.pack('<II', GFX_TRIANGLESTRIP, cnt))
-            hv = mdl.fnv1a(exp_vb, hv) or 1
+            if nidx % step or max(idxs) >= nv:
+                continue
+            # host/scene.c hashes full static strips, including degenerates.
+            # Morphing meshes stay with the game and have no host hash.
+            hv = 0
+            if vertex is _MMB_STATIC:
+                exp_vb = bytearray()
+                for idx in idxs:
+                    start = idx * vertex.size
+                    exp_vb.extend(vraw[start:start + vertex.size])
+                hdr = struct.pack('<II', GFX_TRIANGLESTRIP, nidx - 2)
+                hv = mdl.fnv1a(exp_vb, mdl.fnv1a(hdr)) or 1
             verts = []
-            for vi in range(nv):
-                px, py, pz, nx, ny, nz, bgra, u, v = struct.unpack_from(
-                    '<6fI2f', vraw, vi * 36)
+            for px, py, pz, nx, ny, nz, bgra, u, v in vertex.iter_unpack(vraw):
                 verts.append(((px, py, pz), (nx, ny, nz), bgra, (u, v)))
-            # Unpack triangle strip to clean triangle list.
             tris = []
-            for t in range(nidx - 2):
+            for t in range(0, nidx - 2, step):
                 a, b, c = idxs[t], idxs[t + 1], idxs[t + 2]
                 if a == b or b == c or a == c:
                     continue
-                if a >= nv or b >= nv or c >= nv:
-                    continue
-                if t & 1:
+                if step == 1 and t & 1:
                     tris.append((a, c, b))
                 else:
                     tris.append((a, b, c))
@@ -403,6 +414,7 @@ def parse_mmb(data):
                 'tex_key': (cat, tnm),
                 'tex_label': f'{cat}:{tnm}',
                 'flags': sflags,
+                'stride': vertex.size,
                 'mesh_hash': hv,
                 'verts': verts,
                 'tris': tris,
@@ -452,8 +464,8 @@ def obj_in_box(obj, box):
             mn[2] <= pz <= mx[2])
 
 
-def filter_objects(objs, mmbs, names_set, box):
-    """Filters MZB objects by model name set and optional world AABB."""
+def filter_objects(objs, mmbs, names_set, box, *, replacement=False):
+    """Selects placements and leaves game-owned meshes out of replacements."""
     out = []
     for o in objs:
         if o['name'] not in mmbs:
@@ -461,6 +473,9 @@ def filter_objects(objs, mmbs, names_set, box):
         if names_set and o['name'].lower() not in names_set:
             continue
         if not obj_in_box(o, box):
+            continue
+        if replacement and not any(
+                s['mesh_hash'] for s in mmbs[o['name']]['subs']):
             continue
         out.append(o)
     return out
@@ -768,7 +783,12 @@ def build_export_prims(sel_objs, mmbs, texs, subdivide, synth_pbr):
         for si, sub in enumerate(mmb['subs']):
             if not sub['tris']:
                 continue
-            hide_hashes.add(sub['mesh_hash'])
+            mh_val = sub['mesh_hash']
+            if mh_val:
+                hide_hashes.add(mh_val)
+                extras = {'mesh_hash': f'{mh_val:016x}'}
+            else:
+                extras = {'rest_pose': True}
             wverts = []
             for p, n, bgra, uv in sub['verts']:
                 wp = row_xform_pt(mat, p)
@@ -797,9 +817,9 @@ def build_export_prims(sel_objs, mmbs, texs, subdivide, synth_pbr):
                     pbr_cache[th] = (alb_png, nrm_png, orm_png)
                 else:
                     alb_png, nrm_png, orm_png = cached
-            mh_val = sub['mesh_hash']
-            mh_hex = f'{mh_val:016x}'
             th_hex = f'{th:016x}'
+            extras['tex_hash'] = th_hex
+            extras['tex_name'] = sub['tex_label']
             oname = obj['name']
             oidx = obj['index']
             tname = sub['tex_key'][1]
@@ -816,11 +836,7 @@ def build_export_prims(sel_objs, mmbs, texs, subdivide, synth_pbr):
                 'metallic': 0.75 if mkind == 'metal' else 0.04,
                 'double_sided': bool(sub['flags'] & 1),
                 'alpha_test': bool(sub['flags'] & 2),
-                'extras': {
-                    'mesh_hash': mh_hex,
-                    'tex_hash': th_hex,
-                    'tex_name': sub['tex_label'],
-                },
+                'extras': extras,
             })
     return prims, sorted(hide_hashes)
 
@@ -885,7 +901,7 @@ def cmd_list(args):
         px, py, pz = o['pos']
         subs = m['subs']
         mhs = [x['mesh_hash'] for x in subs[:4]]
-        hashes = ','.join(f'{h:016x}' for h in mhs)
+        hashes = ','.join(f'{h:016x}' if h else 'rest-pose' for h in mhs)
         oidx = o['index']
         oname = o['name']
         print(f'  [{oidx:4d}] {oname:16s} '
@@ -902,7 +918,8 @@ def cmd_export(args):
     names_set = {
         x.strip().lower() for x in args.names.split(',') if x.strip()
     } if args.names else None
-    sel = filter_objects(objs, mmbs, names_set, box)
+    sel = filter_objects(objs, mmbs, names_set, box,
+                         replacement=bool(args.manifest))
     if not sel:
         raise SystemExit('no matching zone objects found')
     prims, hide_hashes = build_export_prims(
@@ -938,7 +955,8 @@ def cmd_rebuild_demo(args):
     names_set = {
         x.strip().lower() for x in args.names.split(',') if x.strip()
     } if args.names else None
-    sel = filter_objects(objs, mmbs, names_set, box)
+    sel = filter_objects(objs, mmbs, names_set, box,
+                         replacement=bool(args.manifest))
     if not sel:
         raise SystemExit('no matching zone objects found for rebuild-demo')
     prims, hide_hashes = build_export_prims(
@@ -989,7 +1007,7 @@ def main(argv=None):
         else:
             p.add_argument('--out', required=True, help='Output .glb path')
             p.add_argument('--manifest', default=None,
-                           help='zone.json manifest to create or update')
+                           help='Write zone.json and omit morphing meshes')
             p.add_argument('--subdivide', type=int,
                            default=1 if cname == 'rebuild-demo' else 0,
                            help='Midpoint subdivision levels')

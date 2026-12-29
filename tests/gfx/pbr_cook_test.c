@@ -341,6 +341,211 @@ static void test_hash_parity_and_classifier(void)
 		dat_tex_free(&rec.items[i]);
 }
 
+static void test_stone_reconstruction(void)
+{
+	enum { W = 128, H = 32, N = W * H };
+	uint8_t rgb[N * 4], normal[N * 4], orm[N * 4] = { 0 };
+	float height[N], lum[N], low[N], wide[N], tmp[N], rough[N];
+	int flat = 16, noisy = 48, light = 100;
+
+	for (int i = 0; i < N; i++) {
+		int x = i % W;
+		int grain = x >= 32 && x < 64 ? (x % 2 ? 12 : -12) : 0;
+
+		memset(rgb + 4 * i, (x < 64 ? 100 : 160) + grain, 3);
+		rgb[4 * i + 3] = 255;
+		normal[4 * i] = x == 80 ? 190 : 128;
+		normal[4 * i + 1] = 128;
+		height[i] = x == 80 ? 0.2f : 0.75f;
+	}
+	synth_stone(W, H, 1, rgb, normal, orm, height, lum, low, wide, tmp,
+		    rough);
+	/* Roughness varies even when the painted height is constant. */
+	assert(orm[4 * noisy + 1] > orm[4 * flat + 1]);
+	assert(rgb[4 * flat] > 100 && rgb[4 * light] < 160);
+	assert(normal[4 * 80] == 190);
+	assert(orm[4 * 80] < orm[4 * flat]);
+	for (int i = 0; i < N; i++) {
+		assert(rgb[4 * i + 3] == 255 && !orm[4 * i + 2]);
+		assert(orm[4 * i + 1] >= 86 && orm[4 * i + 1] <= 189);
+	}
+}
+
+static void test_mortar_height(void)
+{
+	struct pbr_class_info ci = { .cls = MAT_BRICK, .tileable = 1 };
+	float lum[32 * 32], height[32 * 32];
+	float fine[32 * 32], base[32 * 32], tmp[32 * 32];
+
+	for (int light = 0; light <= 1; ++light) {
+		ci.mortar = light ? MORTAR_LIGHT : MORTAR_DARK;
+
+		/* The first joint straddles the wrap boundary. */
+		for (int i = 0; i < 32 * 32; ++i) {
+			int x = i % 16;
+			int joint = x == 0 || x == 15;
+
+			lum[i] = joint == light ? 0.7f : 0.3f;
+		}
+		synth_masonry_height(&ci, 32, 32, 1, lum, height, fine, base,
+				     tmp);
+		assert(height[0] < height[8] - 0.4f);
+		assert(height[15] < height[8] - 0.4f);
+		for (int i = 0; i < 16; ++i)
+			assert(fabsf(height[i] - height[i + 16]) < 1e-5f);
+	}
+}
+
+static void test_paving_height(void)
+{
+	struct pbr_class_info ci = { .cls = MAT_COBBLE, .tileable = 1 };
+	float lum[64 * 16], height[64 * 16];
+	float fine[64 * 16], base[64 * 16], tmp[64 * 16];
+
+	for (int light = 0; light <= 1; ++light) {
+		ci.mortar = light ? MORTAR_LIGHT : MORTAR_DARK;
+		/* A joint at the seam and a painted patch on the face. */
+		for (int i = 0; i < 64 * 16; ++i) {
+			int x = i % 64;
+			float v = x < 4 || x >= 60 ? 0.70f : 0.30f;
+
+			if (x >= 26 && x <= 38)
+				v = 0.34f;
+			lum[i] = light ? v : 1.0f - v;
+		}
+		synth_masonry_height(&ci, 64, 16, 4, lum, height, fine, base,
+				     tmp);
+		assert(fabsf(height[0] - height[63]) < 1e-5f);
+		assert(height[16] - height[0] > 0.35f);
+		assert(height[16] - height[0] < 0.60f);
+		for (int i = 8; i < 56; ++i)
+			assert(fabsf(height[i] - height[16]) < 0.02f);
+	}
+}
+
+static void test_wall_edges(void)
+{
+	struct pbr_class_info ci = { .cls = MAT_TRIM, .mortar = MORTAR_LIGHT };
+	float lum[32 * 8], height[32 * 8];
+	float fine[32 * 8], base[32 * 8], tmp[32 * 8];
+
+	for (int i = 0; i < 32 * 8; ++i)
+		lum[i] = i % 32 == 31 || i % 32 == 8 ? 0.8f : 0.4f;
+	synth_masonry_height(&ci, 32, 8, 1, lum, height, fine, base, tmp);
+	assert(fabsf(height[0] - height[16]) < 1e-5f);
+	/* Only the inner joint has stone on both sides. */
+	assert(height[8] < height[16] - 0.4f);
+	assert(height[8] < height[31] && height[31] < height[16]);
+	for (int y = 0; y < 8; ++y)
+		lum[y * 32 + 22] = 0.1f;
+	synth_masonry_height(&ci, 32, 8, 1, lum, height, fine, base, tmp);
+	assert(height[22] < height[16] - 0.15f);
+	assert(height[8] < height[16] - 0.4f);
+}
+
+static void test_leaf_mip(void)
+{
+	uint8_t pixels[16] = { 12, 196, 28, 255 };
+	uint32_t w, h;
+	uint8_t *mip;
+
+	mip = synth_mip_down(pixels, 2, 2, &w, &h, MIP_FOLIAGE);
+	assert(mip && w == 1 && h == 1);
+	assert(!memcmp(mip, pixels, 3) && mip[3] == 64);
+	free(mip);
+	pixels[3] = 0;
+	mip = synth_mip_down(pixels, 2, 2, &w, &h, MIP_FOLIAGE);
+	assert(mip && mip[0] == 3 && mip[1] == 49 && mip[2] == 7);
+	assert(mip[3] == 0);
+	free(mip);
+}
+
+static void test_wall_pack(const char *root, const char *mats)
+{
+	struct pbr_class_info ci;
+	struct GfxPbrLoadedMat lm, painted;
+	uint8_t rgba[32 * 32 * 4];
+	uint8_t rgb[64 * 64 * 4];
+	struct pbr_dat_tex art = { .w = 64, .h = 64, .rgba = rgb };
+	struct pbr_dat_tex wall = {
+		.hash = 0xabcdef0123456789ull,
+		.w = 32,
+		.h = 32,
+		.provenance = DAT_PROV_ZONE,
+		.category = "model",
+		.name = "s_kabe",
+		.rgba = rgba,
+	};
+
+	/* Both halves have painted stone, including the masked half. */
+	fill_trim_door(rgba, 32, 32);
+	for (int i = 0; i < 32 * 32; ++i)
+		rgba[4 * i + 3] = i % 32 < 16 ? 0 : 255;
+	pbr_classify_tex(&wall, &ci);
+	assert(ci.cls == MAT_TRIM && !ci.tileable);
+	assert(ci.alpha_mode == ALPHA_CUTOUT && !ci.dilate_cutout);
+	assert(synth_masonry_preset(&ci, &wall, MORTAR_LIGHT));
+	assert(ci.alpha_mode == ALPHA_CUTOUT && !ci.tileable);
+	assert(synth_cook_material(&wall, &ci, mats, 2u, NULL));
+	assert(gfx_pbr_pack_init(root, 1) == 1);
+	assert(gfx_pbr_pack_load_sync(wall.hash, &lm));
+	assert(lm.albedo.w == 256u && lm.albedo.h == 256u);
+	assert(lm.normal.fmt == GFX_PBR_FMT_BC5);
+	assert(lm.normal.levels == 9u && lm.orm.levels == 9u);
+	assert(!(lm.params.flags & (PBR_ANTITILE | PBR_POM)));
+	assert(lm.params.flags & PBR_KEEP_ALPHA);
+	assert(!(lm.params.flags & PBR_FIXED_ALBEDO));
+	/* Changing the guide's alpha must leave the masked wall intact. */
+	memset(rgb, 128, sizeof(rgb));
+	assert(synth_cook_material(&wall, &ci, mats, 2u, &art));
+	assert(gfx_pbr_pack_load_sync(wall.hash, &painted));
+	assert(lm.albedo.data_size == painted.albedo.data_size);
+	assert(memcmp(lm.albedo.data, painted.albedo.data,
+		      lm.albedo.data_size));
+	gfx_pbr_loaded_free(&lm);
+	for (int i = 0; i < 64 * 64; ++i)
+		rgb[4 * i + 3] = 0;
+	ci.compact = 1;
+	assert(synth_cook_material(&wall, &ci, mats, 2u, &art));
+	assert(gfx_pbr_pack_load_sync(wall.hash, &lm));
+	assert(lm.normal.w == 128 && lm.normal.levels == 8);
+	assert(lm.orm.w == 64 && lm.orm.levels == 7);
+	assert(lm.normal.data_size ==
+	       painted.normal.data_size - painted.normal.mips[1].offset);
+	assert(!memcmp(lm.normal.data,
+		       painted.normal.data + painted.normal.mips[1].offset,
+		       lm.normal.data_size));
+	assert(lm.albedo.data_size == painted.albedo.data_size);
+	assert(!memcmp(lm.albedo.data, painted.albedo.data,
+		       lm.albedo.data_size));
+	gfx_pbr_loaded_free(&painted);
+	gfx_pbr_loaded_free(&lm);
+	gfx_pbr_pack_shutdown();
+	pbr_classify_tex(&wall, &ci);
+	ci.is_char = 1;
+	assert(!synth_detail_preset(&ci, &wall, MAT_STONE));
+	assert(!synth_detail_preset(&ci, &wall, MAT_FOLIAGE));
+	ci.is_char = 0;
+	ci.dilate_cutout = 1;
+	assert(!synth_detail_preset(&ci, &wall, MAT_STONE));
+	assert(!synth_masonry_preset(&ci, &wall, MORTAR_LIGHT));
+	assert(synth_detail_preset(&ci, &wall, MAT_FOLIAGE));
+	ci.compact = 1;
+	assert(synth_cook_material(&wall, &ci, mats, 2u, NULL));
+	assert(gfx_pbr_pack_init(root, 1) == 1);
+	assert(gfx_pbr_pack_load_sync(wall.hash, &lm));
+	assert(lm.albedo.w == 128 && lm.normal.w == 64 && lm.orm.w == 32);
+	assert(lm.params.flags & PBR_KEEP_ALPHA);
+	assert(lm.params.flags & PBR_FOLIAGE);
+	assert(!(lm.params.flags & (PBR_ANTITILE | PBR_POM)));
+	gfx_pbr_loaded_free(&lm);
+	gfx_pbr_pack_shutdown();
+	ci.dilate_cutout = 0;
+	ci.alpha_mode = ALPHA_SOFT;
+	assert(!synth_detail_preset(&ci, &wall, MAT_FOLIAGE));
+	assert(!synth_masonry_preset(&ci, &wall, MORTAR_LIGHT));
+}
+
 static void test_synth_and_runtime_pack_load(void)
 {
 	char tmpl[] = "/tmp/xi_pbr_cook_test_XXXXXX";
@@ -374,7 +579,7 @@ static void test_synth_and_runtime_pack_load(void)
 	assert(cobble.rgba != NULL);
 	fill_cobble(cobble.rgba, 32u, 32u);
 	pbr_classify_tex(&cobble, &ci_cobble);
-	assert(synth_cook_material(&cobble, &ci_cobble, mats, 2u) == 1);
+	assert(synth_cook_material(&cobble, &ci_cobble, mats, 2u, NULL) == 1);
 
 	memset(&door, 0, sizeof(door));
 	door.hash = 0x8877665544332211ull;
@@ -387,7 +592,7 @@ static void test_synth_and_runtime_pack_load(void)
 	assert(door.rgba != NULL);
 	fill_trim_door(door.rgba, 32u, 32u);
 	pbr_classify_tex(&door, &ci_door);
-	assert(synth_cook_material(&door, &ci_door, mats, 2u) == 1);
+	assert(synth_cook_material(&door, &ci_door, mats, 2u, NULL) == 1);
 
 	/* Mount the cooked pack with the real runtime loader. */
 	assert(gfx_pbr_pack_init(root, 1) == 1);
@@ -404,6 +609,7 @@ static void test_synth_and_runtime_pack_load(void)
 	assert(lm.orm.fmt == GFX_PBR_FMT_BC7);
 	assert((lm.params.flags & PBR_POM) != 0);
 	assert((lm.params.flags & PBR_ANTITILE) != 0);
+	assert(!(lm.params.flags & PBR_MASONRY));
 	assert((lm.params.flags & PBR_KEEP_ALPHA) != 0);
 	gfx_pbr_loaded_free(&lm);
 
@@ -420,6 +626,59 @@ static void test_synth_and_runtime_pack_load(void)
 	gfx_pbr_loaded_free(&lm);
 
 	gfx_pbr_pack_shutdown();
+	assert(!synth_masonry_preset(&ci_door, &door, MORTAR_DARK));
+	assert(synth_masonry_preset(&ci_cobble, &cobble, MORTAR_LIGHT));
+	ci_cobble.compact = 1;
+	assert(synth_cook_material(&cobble, &ci_cobble, mats, 2u, NULL));
+	assert(gfx_pbr_pack_init(root, 1) == 1);
+	assert(gfx_pbr_pack_load_sync(cobble.hash, &lm));
+	assert(lm.albedo.w == 256u && lm.albedo.h == 256u);
+	assert(lm.normal.fmt == GFX_PBR_FMT_BC7);
+	assert(lm.normal.w == 256 && lm.orm.w == 256);
+	assert(lm.normal.levels == 9u && lm.orm.levels == 9u);
+	assert(lm.params.flags & PBR_POM);
+	assert(lm.params.flags & PBR_MASONRY);
+	assert(lm.params.pom > 0 && lm.params.pom < 0.01f);
+	assert(lm.params.nrm > 0 && lm.params.nrm < 1.0f);
+	assert(!(lm.params.flags & PBR_ANTITILE));
+	assert(lm.params.flags & PBR_KEEP_ALPHA);
+	gfx_pbr_loaded_free(&lm);
+	gfx_pbr_pack_shutdown();
+	ci_cobble.reconstruct = 1;
+	assert(synth_cook_material(&cobble, &ci_cobble, mats, 2u, NULL));
+	assert(gfx_pbr_pack_init(root, 1) == 1);
+	assert(gfx_pbr_pack_load_sync(cobble.hash, &lm));
+	assert(lm.params.flags & PBR_POM);
+	assert(!(lm.params.flags & PBR_MASONRY));
+	assert(lm.normal.levels == 9 && lm.orm.levels == 9);
+	gfx_pbr_loaded_free(&lm);
+	gfx_pbr_pack_shutdown();
+	test_wall_pack(root, mats);
+	assert(synth_detail_preset(&ci_door, &door, MAT_WOOD));
+	assert(synth_cook_material(&door, &ci_door, mats, 2u, NULL));
+	assert(gfx_pbr_pack_init(root, 1) == 1);
+	assert(gfx_pbr_pack_load_sync(door.hash, &lm));
+	assert(lm.albedo.w == 256u && lm.albedo.h == 256u);
+	assert(lm.normal.fmt == GFX_PBR_FMT_BC5);
+	assert(lm.params.flags & PBR_FIXED_ALBEDO);
+	assert(!(lm.params.flags & (PBR_ANTITILE | PBR_POM)));
+	gfx_pbr_loaded_free(&lm);
+	gfx_pbr_pack_shutdown();
+	pbr_classify_tex(&door, &ci_door);
+	assert(synth_surface_preset(&ci_door, &door));
+	assert(ci_door.cls == MAT_TRIM);
+	ci_door.compact = 1;
+	assert(synth_cook_material(&door, &ci_door, mats, 2u, NULL));
+	assert(gfx_pbr_pack_init(root, 1) == 1);
+	assert(gfx_pbr_pack_load_sync(door.hash, &lm));
+	assert(lm.albedo.w == 128 && lm.albedo.h == 128);
+	assert(lm.normal.w == 64 && lm.orm.w == 32);
+	assert(lm.params.flags & PBR_KEEP_ALPHA);
+	assert(!(lm.params.flags & (PBR_ANTITILE | PBR_POM)));
+	gfx_pbr_loaded_free(&lm);
+	gfx_pbr_pack_shutdown();
+	ci_door.alpha_mode = ALPHA_CUTOUT;
+	assert(!synth_surface_preset(&ci_door, &door));
 	dat_tex_free(&cobble);
 	dat_tex_free(&door);
 
@@ -428,10 +687,11 @@ static void test_synth_and_runtime_pack_load(void)
 		static const char *const suffixes[] = { "_albedo.dds",
 							"_normal.dds",
 							"_orm.dds", ".mat" };
-		uint64_t hashes[2] = { 0x1122334455667788ull,
-				       0x8877665544332211ull };
+		uint64_t hashes[] = { 0x1122334455667788ull,
+				      0x8877665544332211ull,
+				      0xabcdef0123456789ull };
 
-		for (int h = 0; h < 2; ++h) {
+		for (int h = 0; h < 3; ++h) {
 			for (int s = 0; s < 4; ++s) {
 				char fp[640];
 
@@ -459,7 +719,10 @@ static void test_vtable_zone_resolution(void)
 	assert(root != NULL);
 	assert(dat_zone_fid(235u) == 335u);
 	assert(dat_zone_fid(250u) == 350u);
-	assert(dat_zone_fid(256u) == 83956u);
+	assert(dat_zone_fid(255u) == 355u);
+	assert(dat_zone_fid(256u) == 83891u);
+	assert(dat_zone_fid(299u) == 83934u);
+	assert(dat_zone_fid(300u) == 0u);
 	assert(dat_zone_fid(0u) == 0u);
 
 	snprintf(p_vt, sizeof(p_vt), "%s/VTABLE.DAT", root);
@@ -513,6 +776,11 @@ int main(void)
 {
 	test_vtable_zone_resolution();
 	test_hash_parity_and_classifier();
+	test_stone_reconstruction();
+	test_mortar_height();
+	test_paving_height();
+	test_wall_edges();
+	test_leaf_mip();
 	test_synth_and_runtime_pack_load();
 	printf("pbr_cook_test: PASS\n");
 	return 0;

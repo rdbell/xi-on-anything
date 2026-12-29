@@ -20,6 +20,9 @@
 #include <SDL3/SDL.h>
 
 #include "gfx.h"
+#ifdef __APPLE__
+#include "gfx/gfx_pbr_pack.h"
+#endif
 
 #ifdef _WIN32
 #define setenv(name, value, overwrite) _putenv_s(name, value)
@@ -180,12 +183,759 @@ static void test_cull(void)
 	}
 }
 
+#ifdef __APPLE__
+static uint32_t pbr_pixel(GfxWorldFrame *f)
+{
+	gfx_clear(0, NULL, 3, 0xff000000, 1, 0, VP);
+	CHECK(gfx_world_draw(f), "PBR draw failed");
+	readback();
+	return px(20, 16);
+}
+
+/*
+ * The red tile's normal tilts toward +U and -V. Mirroring the tile and
+ * projection together keeps the same pixel covered while reversing U.
+ */
+static void test_pbr_normals(const GfxWorldFrame *frame)
+{
+	GfxWorldFrame f = *frame;
+	GfxWorldInst inst = f.inst[0];
+
+	f.inst = &inst;
+	f.ninst = 1;
+	memset(inst.ambient, 0, sizeof(inst.ambient));
+	inst.sun_dir[3] = 1;
+	inst.sun_col[0] = 1;
+	for (int mirror = 0; mirror < 2; ++mirror) {
+		float sign = mirror ? -1.0f : 1.0f;
+
+		inst.world[0] = inst.world_inv[0] = sign;
+		f.view_proj[0] = f.proj[0] = sign * frame->proj[0];
+		for (int axis = 0; axis < 2; ++axis) {
+			int lit, dark;
+
+			inst.sun_dir[axis] = axis ? 1.0f : sign;
+			lit = (pbr_pixel(&f) >> 16) & 255;
+			inst.sun_dir[axis] *= -1;
+			dark = (pbr_pixel(&f) >> 16) & 255;
+			inst.sun_dir[axis] = 0;
+			CHECK(lit > dark + 64,
+			      "normal axis %d mirror %d lit %d dark %d", axis,
+			      mirror, lit, dark);
+		}
+	}
+}
+
+static void test_pbr_leaf(const GfxWorldFrame *frame)
+{
+	GfxWorldFrame f = *frame;
+	GfxWorldInst inst = f.inst[0];
+	GfxWorldItem tile = f.item[0];
+	uint32_t blue = 0x200000ff;
+	uint32_t dark, lit;
+
+	f.inst = &inst;
+	f.item = &tile;
+	f.ninst = f.nitem = 1;
+	tile.tex = gfx_tex_create(GFX_TEX_2D, 21, 1, 1, 1, GFX_USE_SAMPLE);
+	gfx_tex_upload(tile.tex, 0, 0, &blue, 4);
+	memset(inst.ambient, 0, sizeof(inst.ambient));
+	dark = pbr_pixel(&f);
+	/* The light shines through the back of the tile. */
+	inst.sun_dir[2] = inst.sun_dir[3] = 1;
+	inst.sun_col[0] = 1;
+	lit = pbr_pixel(&f);
+	CHECK(((lit >> 16) & 255) > ((dark >> 16) & 255) + 32,
+	      "leaf transmission %08x to %08x", dark, lit);
+	CHECK((lit >> 24) == 128, "leaf mask %08x", lit);
+	gfx_tex_destroy(tile.tex);
+}
+
+/* A solid blue card makes the fallback visible at every pixel. */
+static void test_reeds(void)
+{
+	const GfxElem position = { 1, 0, GFX_FLOAT3, 0 };
+	const GfxElem uv = { 1, 1, GFX_FLOAT2, 0 };
+	const GfxSampler linear = { 3, 3, 3, 2, 2, 0, 1, 0, 0 };
+	const uint16_t idx[] = { 0, 1, 2, 1, 3, 2 };
+	const uint32_t blue = 0xff0000cd;
+	float pos[4][3], attr[4][6] = { 0 };
+	uint32_t still[W * H];
+	GfxDraw d;
+
+	defaults(&d);
+	d.vs.el[0] = position;
+	d.vs.el[7] = uv;
+	d.vs.ntex = 1;
+	d.u.stride[0] = 12;
+	d.u.stride[1] = 24;
+	d.u.offset[7] = 16;
+	d.u.params[1] = 96;
+	d.u.wvp[5] = d.u.wvp[13] = -1;
+	d.caster = d.depth.zwrite = 1;
+	d.fs.alpha_func = 5;
+	d.fs.st[0].tex = 1;
+	d.data[0] = pos;
+	d.data[1] = attr;
+	d.size[0] = sizeof(pos);
+	d.size[1] = sizeof(attr);
+	d.prim = GFX_TRIANGLELIST;
+	d.count = 2;
+	d.indices = idx;
+	d.index_size = 2;
+	d.tex[0] = gfx_tex_create(GFX_TEX_2D, 21, 1, 1, 1, GFX_USE_SAMPLE);
+	gfx_tex_upload(d.tex[0], 0, 0, &blue, 4);
+	d.samp[0] = linear;
+	for (int i = 0; i < 4; i++) {
+		pos[i][0] = i & 1 ? 1 : -1;
+		pos[i][1] = i < 2 ? -2 : 0;
+		pos[i][2] = .5f;
+		attr[i][4] = i & 1 ? .496f : .004f;
+		attr[i][5] = i < 2 ? .008f : .984f;
+	}
+	for (int i = 0; i < 5; i++) {
+		int stalks = 0, cards = 0;
+
+		d.u.wv[14] = i == 2 ? 40 : i == 1 ? 16 : 2;
+		if (i == 3)
+			attr[0][4] = .875f;
+		if (i == 4) {
+			attr[0][4] = .004f;
+			pos[0][0] += .4f;
+			pos[1][0] += .4f;
+		}
+		gfx_clear(0, NULL, 3, 0xff000000, 1, 0, VP);
+		gfx_draw(&d);
+		readback();
+		for (int j = 0; j < W * H; j++) {
+			stalks += !!(g_px[j] & 0xff00);
+			cards += g_px[j] == blue;
+		}
+		if (!i)
+			memcpy(still, g_px, sizeof(still));
+		if (i == 4)
+			CHECK(memcmp(still, g_px, sizeof(still) / 2),
+			      "reed tips did not move");
+		if (i < 2 || i == 4)
+			CHECK(stalks > 5 && stalks < W * H / 2 && !cards,
+			      "reed mesh %d, %d stalks, %d cards", i, stalks,
+			      cards);
+		else
+			CHECK(cards > W * H / 2 && !stalks,
+			      "reed fallback %d, %d cards", i, cards);
+	}
+
+	/* Look down on the roots and put a white floor under the plants. */
+	GfxScene scene = { 0 };
+	int shaded = 0;
+
+	identity(scene.view);
+	identity(scene.proj);
+	memcpy(scene.vp, VP, sizeof(VP));
+	d.u.wvp[5] = 0;
+	d.u.wvp[9] = 1;
+	d.u.wvp[13] = -.5f;
+	gfx_draw(&d);
+	gfx_clear(0, NULL, 3, 0xffffffff, 1, 0, VP);
+	gfx_scene_done(g_rt, &scene);
+	readback();
+	for (int i = 0; i < W * H; i++)
+		shaded += (g_px[i] & 255) < 245;
+	CHECK(shaded > 8 && shaded < W * H / 3, "reed shadows %d", shaded);
+	gfx_tex_destroy(d.tex[0]);
+}
+
+static void test_moving_leaf(GfxTex *tex, const void *verts, int leaf)
+{
+	const GfxElem position = { 1, 0, GFX_FLOAT3, 0 };
+	const GfxElem uv = { 1, 0, GFX_FLOAT2, 0 };
+	const GfxSampler linear = { 3, 3, 3, 2, 2, 0, 1, 0, 0 };
+	GfxDraw d;
+
+	defaults(&d);
+	d.vs.el[0] = position;
+	d.vs.el[7] = uv;
+	d.vs.ntex = 1;
+	d.u.stride[0] = 36;
+	d.u.offset[7] = 28;
+	d.u.params[1] = 24;
+	d.depth.zwrite = 1;
+	d.fs.alpha_func = 5;
+	d.fs.st[0].cop = 2;
+	d.fs.st[0].tex = 1;
+	d.data[0] = verts;
+	d.size[0] = 4 * d.u.stride[0];
+	d.prim = GFX_TRIANGLESTRIP;
+	d.count = 2;
+	d.tex[0] = tex;
+	d.samp[0] = linear;
+	for (int caster = 0; caster < 2; caster++) {
+		int smooth = leaf && caster;
+
+		d.caster = caster;
+		gfx_clear(0, NULL, 3, 0xff000000, 1, 0, VP);
+		gfx_draw(&d);
+		readback();
+		CHECK(!!(px(15, 7) & 255) == !smooth,
+		      "moving cutout grew %d %d", leaf, caster);
+		CHECK(!!(px(19, 12) & 255) == smooth,
+		      "moving cutout shrank %d %d", leaf, caster);
+	}
+}
+
+/* The leaf and the bark on this sheet have the same green channel. */
+static void test_leaf_sheet(const GfxWorldFrame *frame)
+{
+	GfxWorldFrame f = *frame;
+	GfxWorldInst inst = f.inst[0];
+	GfxWorldItem tile = f.item[0];
+	uint32_t pixels[] = { 0x77000001, 0x77000002 };
+
+	f.inst = &inst;
+	f.item = &tile;
+	tile.tex = gfx_tex_create(GFX_TEX_2D, 21, 2, 1, 1, GFX_USE_SAMPLE);
+	gfx_tex_upload(tile.tex, 0, 0, pixels, sizeof(pixels));
+	memset(inst.ambient, 0, sizeof(inst.ambient));
+	inst.sun_dir[3] = 1;
+	inst.sun_col[1] = 1;
+	for (int axis = 0; axis <= 2; axis += 2) {
+		int leaf, bark;
+
+		inst.sun_dir[axis] = 1;
+		pbr_pixel(&f);
+		leaf = (px(8, 16) >> 8) & 255;
+		bark = (px(24, 16) >> 8) & 255;
+		CHECK(leaf > bark + 12, "sun axis %d, leaf %d, bark %d", axis,
+		      leaf, bark);
+		tile.flags &= ~GFX_WORLD_ATEST;
+		pbr_pixel(&f);
+		leaf = (px(8, 16) >> 8) & 255;
+		bark = (px(24, 16) >> 8) & 255;
+		CHECK(abs(leaf - bark) <= 1, "opaque sheet %d, %d", leaf, bark);
+		tile.flags |= GFX_WORLD_ATEST;
+		inst.sun_dir[axis] = 0;
+	}
+	gfx_tex_destroy(tile.tex);
+}
+
+/* The card ends at mid-screen. Only the shoots can shade the upper half. */
+/* The unmarked half of a mixed sheet keeps its original shading. */
+static void test_bark(const GfxWorldFrame *frame)
+{
+	GfxWorldFrame f = *frame;
+	GfxWorldInst inst = f.inst[0];
+	GfxWorldItem tile = f.item[0];
+	uint32_t pixels[64];
+	int left = 0, right = 0;
+
+	f.inst = &inst;
+	f.item = &tile;
+	for (int i = 0; i < 64; i++)
+		pixels[i] = 0x77565656;
+	tile.tex = gfx_tex_create(GFX_TEX_2D, 21, 8, 8, 1, GFX_USE_SAMPLE);
+	gfx_tex_upload(tile.tex, 0, 0, pixels, 32);
+	for (int j = 0; j < 3; j++) {
+		inst.ambient[j] = .5f;
+		inst.sun_col[j] = inst.sun2_col[j] = 0;
+	}
+	for (int pass = 0; pass < 3; ++pass) {
+		int ref;
+
+		if (pass == 1) {
+			inst.world[0] = inst.world[5] = .125f;
+			inst.world_inv[0] = inst.world_inv[5] = 8;
+			f.view_proj[0] = f.view_proj[5] = 8;
+		}
+		tile.flags = GFX_WORLD_TWOSIDED | GFX_WORLD_CLAMP;
+		if (pass == 2)
+			tile.flags |= GFX_WORLD_ATEST;
+		pbr_pixel(&f);
+		ref = px(3, 3) & 255;
+		left = right = 0;
+		for (int y = 1; y < H - 1; ++y) {
+			for (int x = 1; x < W / 2 - 1; ++x) {
+				int a = px(x, y) & 255;
+				int b = px(W - x - 1, y) & 255;
+
+				left += abs(a - ref) > 1;
+				right += abs(b - ref) > 3;
+			}
+		}
+		CHECK(ref && !left && (pass ? right > 30 : !right),
+		      "bark mask %d, %d %d %d", pass, ref, left, right);
+	}
+	gfx_tex_destroy(tile.tex);
+}
+
+/* An oblique projection makes the curl visible in the silhouette. */
+static void test_frond(const GfxWorldFrame *frame)
+{
+	GfxWorldFrame f = *frame;
+	GfxWorldItem tile = f.item[0];
+	uint32_t texel = 0x7754923a;
+	int changed = 0, folded = 0;
+	uint8_t flat[H][W];
+
+	f.item = &tile;
+	f.view_proj[0] = .55f;
+	f.view_proj[8] = 1;
+	f.view_proj[12] = -.5f;
+	tile.flags |= GFX_WORLD_TWOSIDED;
+	tile.tex = gfx_tex_create(GFX_TEX_2D, 21, 1, 1, 1, GFX_USE_SAMPLE);
+	gfx_tex_upload(tile.tex, 0, 0, &texel, 4);
+	for (int pass = 0; pass < 3; ++pass) {
+		f.view[14] = pass ? 0 : -24;
+		if (pass == 2)
+			tile.flags &= ~GFX_WORLD_ATEST;
+		pbr_pixel(&f);
+		for (int y = 0; y < H; ++y) {
+			for (int x = 0; x < W; ++x) {
+				int lit = !!(px(x, y) & 0xffffff);
+
+				if (!pass)
+					flat[y][x] = lit;
+				else if (pass == 1)
+					folded += flat[y][x] != lit;
+				else
+					changed += flat[y][x] != lit;
+			}
+		}
+	}
+	CHECK(folded > 16 && !changed, "frond %d, opaque %d", folded, changed);
+	gfx_tex_destroy(tile.tex);
+}
+
+static void test_canopy_shadow(const GfxWorldFrame *frame,
+			       const GfxWorldItem *caster)
+{
+	GfxWorldFrame f = *frame;
+	GfxWorldInst inst = f.inst[0];
+	GfxWorldItem tile = f.item[0];
+	GfxShadowFrame sh = { 0 };
+	uint32_t white = 0xff808080;
+	float probe = gfx_fx_get("scene_shadow_probe");
+	float mode = gfx_fx_get("scene");
+
+	gfx_fx_set("scene", 2);
+	gfx_fx_set("scene_shadow_probe", 2);
+	sh.size = 512;
+	sh.ncascades = 1;
+	sh.strength = 1;
+	sh.nworld = sh.nitem = 1;
+	sh.world = frame->inst[0].world;
+	sh.item = caster;
+	sh.c[0].valid = 1;
+	sh.c[0].radius = 20;
+	sh.c[0].depth = 1;
+	sh.c[0].texel = 2.f / sh.size;
+	identity(sh.c[0].lmat);
+	sh.c[0].lmat[0] = .25f;
+	sh.c[0].lmat[5] = 3;
+	sh.dir[2] = sh.sdir[2] = -1;
+	sh.dir[3] = sh.sdir[3] = 1;
+	f.inst = &inst;
+	f.item = &tile;
+	tile.flags = GFX_WORLD_TWOSIDED;
+	tile.tex = gfx_tex_create(GFX_TEX_2D, 21, 1, 1, 1, GFX_USE_SAMPLE);
+	gfx_tex_upload(tile.tex, 0, 0, &white, 4);
+	inst.world[0] = 4;
+	inst.world[5] = 1.f / 3;
+	inst.world[14] = .45f;
+	inst.world_inv[0] = .25f;
+	inst.world_inv[5] = 3;
+	inst.world_inv[14] = -.45f;
+	f.proj[0] = f.view_proj[0] = .25f;
+	f.proj[5] = f.view_proj[5] = 3;
+	memset(inst.ambient, 0, sizeof(inst.ambient));
+	inst.sun_dir[2] = -1;
+	inst.sun_dir[3] = inst.sun_col[1] = 1;
+	for (int i = 0; i < 3; i++) {
+		int left = 0, right = 0;
+
+		sh.redraw = i == 1 ? -1 : 0;
+		sh.nitem = i == 0;
+		gfx_shadow_begin(&sh);
+		pbr_pixel(&f);
+		for (int y = 0; y < 15; y++) {
+			for (int x = 1; x < 14; x++) {
+				left += ((px(x, y) >> 8) & 255) < 220;
+				right += ((px(31 - x, y) >> 8) & 255) < 220;
+			}
+		}
+		CHECK(!!left == (i < 2) && !right,
+		      "canopy shadow pass %d, %d %d", i, left, right);
+	}
+	gfx_shadow_begin(NULL);
+	gfx_fx_set("scene_shadow_probe", probe);
+	gfx_fx_set("scene", mode);
+	gfx_tex_destroy(tile.tex);
+}
+
+/* Only the left half of this sheet can grow past the card. */
+static void test_canopy(const GfxWorldFrame *frame)
+{
+	GfxWorldFrame f = *frame;
+	GfxWorldItem tile = f.item[0];
+	struct {
+		float x, y, z, nx, ny, nz;
+		uint32_t color;
+		float u, v;
+	} verts[4] = { 0 };
+	uint32_t pixels[] = { 0xff307222, 0xff307223, 0, 0 };
+
+	f.item = &tile;
+	f.proj[0] = f.view_proj[0] = .25f;
+	f.proj[5] = f.view_proj[5] = 3;
+	tile.vb = gfx_buf_create(sizeof(verts));
+	tile.tex = gfx_tex_create(GFX_TEX_2D, 21, 2, 2, 1, GFX_USE_SAMPLE);
+	gfx_tex_upload(tile.tex, 0, 0, pixels, 8);
+	for (int i = 0; i < 4; i++) {
+		verts[i].x = (i & 1) ? 4 : -4;
+		verts[i].y = (i & 2) ? -1 : 0;
+		verts[i].z = .5f;
+		verts[i].nz = -1;
+		verts[i].color = 0xffffffff;
+		verts[i].u = i & 1;
+		verts[i].v = (i & 2) ? .25f : .5f;
+	}
+	gfx_buf_upload(tile.vb, verts, sizeof(verts));
+	test_canopy_shadow(frame, &tile);
+	for (int pass = 0; pass < 4; pass++) {
+		int left = 0, right = 0;
+
+		if (pass == 1)
+			f.view[14] = -25;
+		if (pass == 2) {
+			f.view[14] = 0;
+			tile.flags &= ~GFX_WORLD_ATEST;
+		}
+		if (pass == 3) {
+			tile.flags |= GFX_WORLD_ATEST;
+			for (int i = 0; i < 4; i++)
+				verts[i].u = .75f;
+			gfx_buf_upload(tile.vb, verts, sizeof(verts));
+		}
+		pbr_pixel(&f);
+		for (int y = 0; y < 15; y++) {
+			for (int x = 0; x < 14; x++) {
+				left += !!(px(x, y) & 0xffffff);
+				right += !!(px(W - 1 - x, y) & 0xffffff);
+			}
+		}
+		CHECK(!!left == !pass && !right, "moss pass %d, %d %d", pass,
+		      left, right);
+	}
+	gfx_tex_destroy(tile.tex);
+	gfx_buf_destroy(tile.vb);
+}
+
+/* A staircase across four texels should resolve into a diagonal. */
+static void test_leaf_edge(const GfxWorldFrame *frame)
+{
+	GfxWorldFrame f = *frame;
+	GfxWorldItem tile = f.item[0];
+	struct {
+		float x, y, z, nx, ny, nz;
+		uint32_t color;
+		float u, v;
+	} verts[4] = { 0 };
+	uint32_t pixels[16];
+
+	f.item = &tile;
+	f.ninst = f.nitem = 1;
+	f.alpha_ref = 96;
+	identity(f.proj);
+	identity(f.view_proj);
+	tile.flags |= GFX_WORLD_ATEST | GFX_WORLD_CLAMP;
+	tile.vb = gfx_buf_create(sizeof(verts));
+	for (int i = 0; i < 4; i++) {
+		verts[i].x = (i & 1) ? 1 : -1;
+		verts[i].y = (i & 2) ? -1 : 1;
+		verts[i].z = 0.5f;
+		verts[i].nz = -1;
+		verts[i].color = 0xffffffff;
+		verts[i].u = i & 1;
+		verts[i].v = i >> 1;
+	}
+	gfx_buf_upload(tile.vb, verts, sizeof(verts));
+	test_leaf_sheet(&f);
+	test_bark(&f);
+	test_frond(&f);
+	test_canopy(&f);
+	for (int leaf = 0; leaf <= 1; leaf++) {
+		for (int i = 0; i < 16; i++)
+			pixels[i] = (i % 4 <= i / 4 ? 0x77000000u : 0) |
+				    (1u + leaf);
+		tile.tex =
+			gfx_tex_create(GFX_TEX_2D, 21, 4, 4, 1, GFX_USE_SAMPLE);
+		gfx_tex_upload(tile.tex, 0, 0, pixels, 16);
+		test_moving_leaf(tile.tex, verts, leaf);
+		pbr_pixel(&f);
+		if (!leaf) {
+			CHECK(px(15, 7) & 0xff0000, "ordinary cutout shrank");
+			CHECK(!(px(19, 12) & 0xff0000), "ordinary cutout grew");
+		} else {
+			for (int y = 7; y <= 18; y++) {
+				CHECK(px(y + 7, y) & 0xff0000,
+				      "missing leaf at row %d", y);
+				CHECK(!(px(y + 8, y) & 0xff0000),
+				      "extra leaf at row %d", y);
+			}
+			/* Keep the same UV at x=15 while shrinking the leaf. */
+			for (int i = 0; i < 4; i++)
+				verts[i].u = 8 * verts[i].u - 7 * 15.0f / W;
+			gfx_buf_upload(tile.vb, verts, sizeof(verts));
+			pbr_pixel(&f);
+			CHECK(px(15, 7) & 0xff0000, "distant leaf shrank");
+		}
+		gfx_tex_destroy(tile.tex);
+	}
+	gfx_buf_destroy(tile.vb);
+}
+
+static void test_fixed_albedo(GfxTex *tex)
+{
+	const GfxElem position = { 1, 0, GFX_FLOAT3, 0 };
+	const GfxElem uv = { 1, 0, GFX_FLOAT2, 0 };
+	GfxDraw d;
+	UiVert ui[4];
+	uint32_t blue = 0xff0000ff;
+	GfxTex *plain = gfx_tex_create(GFX_TEX_2D, 21, 1, 1, 1, GFX_USE_SAMPLE);
+	float verts[4][5] = { { -1, 1, 0.5f, 0, 0 },
+			      { 1, 1, 0.5f, 1, 0 },
+			      { -1, -1, 0.5f, 0, 1 },
+			      { 1, -1, 0.5f, 1, 1 } };
+
+	gfx_tex_upload(plain, 0, 0, &blue, 4);
+	defaults(&d);
+	d.vs.el[0] = position;
+	d.vs.el[7] = uv;
+	d.vs.ntex = 1;
+	d.u.stride[0] = sizeof(verts[0]);
+	d.u.offset[7] = 12;
+	d.fs.st[0].cop = 2;
+	d.fs.st[0].tex = 1;
+	d.data[0] = verts;
+	d.size[0] = sizeof(verts);
+	d.prim = GFX_TRIANGLESTRIP;
+	d.count = 2;
+	d.pipe.src = 2;
+	d.pipe.dst = 1;
+	d.pipe.op = 1;
+	for (int i = 0; i < 6; ++i) {
+		uint32_t expected = i ? blue : 0xffff0000;
+
+		d.fs.alpha_func = i == 1 ? 5 : 0;
+		d.caster = i != 2;
+		d.pipe.blend = i == 3;
+		d.depth.zwrite = i != 4;
+		d.tex[0] = i == 5 ? plain : tex;
+		gfx_clear(0, NULL, 3, 0xff000000, 1, 0, VP);
+		gfx_draw(&d);
+		readback();
+		CHECK(px(16, 16) == expected, "fixed material %d: %08x", i,
+		      px(16, 16));
+	}
+	d.tex[0] = tex;
+	layout_ui(&d);
+	quad(ui, 0, 0, W, H, 0xffffffff, 0.5f);
+	gfx_clear(0, NULL, 3, 0xff000000, 1, 0, VP);
+	draw_ui(&d, ui);
+	readback();
+	CHECK(px(16, 16) == blue, "UI material %08x", px(16, 16));
+	gfx_tex_destroy(plain);
+}
+
+static void test_marsh(GfxWorldFrame *frame)
+{
+	const uint32_t bed = 0xffa09060;
+	const int zones[] = { 0, 5, 0, 6 };
+	uint32_t dry = 0;
+	GfxScene scene = { 0 };
+
+	identity(scene.view);
+	identity(scene.proj);
+	scene.proj[11] = 1;
+	scene.proj[14] = -.5f;
+	scene.proj[15] = 0;
+	memcpy(scene.vp, VP, sizeof(VP));
+	for (int i = 0; i < 4; i++) {
+		gfx_pbr_pack_set_zone(zones[i]);
+		pbr_pixel(frame);
+		/* At unit depth only the top right is inside the pool. */
+		gfx_clear(0, NULL, 3, bed, .5f, 0, VP);
+		readback();
+		gfx_scene_done(g_rt, &scene);
+		readback();
+		if (!i)
+			dry = px(24, 7);
+		CHECK((px(24, 7) != dry) == (zones[i] == 5),
+		      "marsh zone %d, bed %08x", zones[i], px(24, 7));
+		CHECK(px(8, 7) == dry, "marsh crossed bank %08x", px(8, 7));
+		CHECK(px(24, 16) == dry, "marsh covered foreground %08x",
+		      px(24, 16));
+	}
+	/* Only the right half of the map has ground above water. */
+	scene.view[5] = -1;
+	uint32_t sky = 0;
+
+	const int banks[] = { 0, 7, 7, 8, 0 };
+
+	for (int i = 0; i < 5; i++) {
+		int blades = 0;
+
+		gfx_pbr_pack_set_zone(banks[i]);
+		pbr_pixel(frame);
+		gfx_clear(0, NULL, 3, bed, i == 2 ? 0 : 1, 0, VP);
+		readback();
+		gfx_scene_done(g_rt, &scene);
+		readback();
+		if (!i)
+			sky = px(3, 22);
+		uint32_t background = i == 2 ? dry : sky;
+
+		for (int j = 0; j < W * H; j++)
+			blades += g_px[j] != background;
+		CHECK(banks[i] && i != 2 ? blades > 8 : !blades,
+		      "bank %d, pixels %d", i, blades);
+		CHECK(px(3, 22) == background, "grass off bank %08x",
+		      px(3, 22));
+	}
+}
+
+/* The pack in pbr_render_test.py replaces a blue tile and two meshes. */
+static void test_pbr(GfxWorldFrame *f, GfxWorldItem *tile)
+{
+	uint32_t blue = 0xff0000ff;
+	uint32_t data[] = { blue, blue, 0, blue, blue, 0 };
+	GfxTex *t = gfx_tex_create(GFX_TEX_2D, 21, 2, 2, 1, GFX_USE_SAMPLE);
+	uint32_t c;
+	GfxCharState state = { 0 };
+	GfxCharItem item = { .mesh_hash = 2, .nbones = 2 };
+	float bones[32];
+	GfxCharFrame cf = { .palette = bones,
+			    .nbones = 2,
+			    .state = &state,
+			    .nstate = 1,
+			    .item = &item,
+			    .nitem = 1 };
+
+	f->mode = 2;
+	f->nitem = 1;
+	tile->tex = t;
+	gfx_tex_upload(t, 0, 0, data, 12);
+	c = pbr_pixel(f);
+	CHECK(((c >> 16) & 255) > 128 && (c & 255) < 64,
+	      "padded upload missed red material %08x", c);
+	test_pbr_normals(f);
+	test_pbr_leaf(f);
+	test_leaf_edge(f);
+	test_reeds();
+	test_marsh(f);
+	test_fixed_albedo(t);
+	gfx_tex_upload_rect(t, 0, 0, 0, 0, 1, 1, &blue, 4);
+	c = pbr_pixel(f);
+	CHECK((c & 255) > 128 && ((c >> 16) & 255) < 64,
+	      "partial upload kept stale material %08x", c);
+
+	identity(f->proj);
+	identity(f->view_proj);
+	tile->mesh_hash = 1;
+	tile->center[2] = 0.5f;
+	tile->extent[0] = tile->extent[1] = 1;
+	c = pbr_pixel(f);
+	CHECK(((c >> 8) & 255) > 128 && (c & 255) < 64,
+	      "missing green prop %08x", c);
+	gfx_pbr_pack_set_zone(3);
+	c = pbr_pixel(f);
+	CHECK((c & 255) > 128 && ((c >> 8) & 255) < 64,
+	      "missing blue zone %08x", c);
+	gfx_pbr_pack_set_zone(4);
+	c = pbr_pixel(f);
+	CHECK(((c >> 8) & 255) > 128, "incomplete zone hid prop %08x", c);
+	gfx_pbr_pack_set_zone(0);
+	c = pbr_pixel(f);
+	CHECK(((c >> 8) & 255) > 128, "prop lost on exit %08x", c);
+	gfx_tex_destroy(t);
+
+	identity(bones);
+	identity(bones + 16);
+	identity(state.wvp);
+	identity(state.world);
+	memcpy(cf.vp, VP, sizeof(VP));
+	for (int i = 0; i < 4; i++) {
+		state.ambient[i] = state.mat_ambient[i] = 1;
+		state.tfactor[i] = 0.5f;
+	}
+	gfx_clear(0, NULL, 3, 0xff000000, 1, 0, VP);
+	CHECK(gfx_chars_draw(&cf), "character did not draw");
+	readback();
+	c = px(16, 16);
+	CHECK(((c >> 8) & 255) > 128 && (c & 255) < 64,
+	      "missing green character %08x", c);
+	item.nbones = 1;
+	CHECK(!gfx_chars_draw(&cf), "model used another actor's bone");
+}
+
+/* The 256x256 replacement has mips. Its one-pixel source has none. */
+static void test_pbr_mips(GfxWorldFrame *f)
+{
+	GfxTex *rt = gfx_tex_create(GFX_TEX_2D, 21, 128, 128, 1, GFX_USE_RT);
+	GfxTex *ds = gfx_tex_create(GFX_TEX_2D, 75, 128, 128, 1, GFX_USE_DEPTH);
+	GfxTex *bb = gfx_tex_create(GFX_TEX_2D, 21, 128, 128, 1, GFX_USE_RT);
+	GfxScene scene = { 0 };
+	float scale = gfx_fx_get("render_scale"), mode = gfx_fx_get("upscale");
+
+	f->mode = 2;
+	f->nitem = 1;
+	identity(f->proj);
+	identity(f->view_proj);
+	f->vp[2] = f->vp[3] = 128;
+	f->pixel[0] = f->pixel[1] = 1.f / 128;
+	identity(scene.view);
+	identity(scene.proj);
+	memcpy(scene.vp, f->vp, sizeof(scene.vp));
+	gfx_set_targets(rt, 0, 0, ds);
+	gfx_clear(0, NULL, 3, 0, 1, 0, f->vp);
+	gfx_scene_done(rt, &scene);
+	for (int i = 0; i <= 2; i++) {
+		gfx_fx_set("render_scale", i ? .5f : 1);
+		gfx_fx_set("upscale", i);
+		gfx_present(bb);
+		if (i == 1 && (!gfx_trace.scaler ||
+			       strncmp(gfx_trace.scaler, "MetalFX", 7))) {
+			puts("SKIP PBR mip scaling without MetalFX");
+			break;
+		}
+		CHECK(!i || (gfx_trace.drawn_w == 64 &&
+			     gfx_trace.drawn_h == 64),
+		      "PBR mip mode %d did not halve the target", i);
+		gfx_clear(0, NULL, 3, 0, 1, 0, f->vp);
+		CHECK(gfx_world_draw(f), "mip test draw failed");
+		/* Read the world before the scaler filters it. */
+		gfx_copy(rt, 0, 0, 64, 64, 2, 2, g_rt, 0, 0, 0, 0);
+		readback();
+		uint32_t c = px(0, 0);
+
+		/* Spatial picks green at 64. Native and temporal pick red. */
+		CHECK(near(c, i == 1 ? 0xff00ff00 : 0xffff0000, 64),
+		      "PBR mip mode %d got %08x", i, c);
+	}
+	gfx_fx_set("render_scale", scale);
+	gfx_fx_set("upscale", mode);
+	gfx_set_targets(g_rt, 0, 0, g_ds);
+	gfx_tex_destroy(rt);
+	gfx_tex_destroy(ds);
+	gfx_tex_destroy(bb);
+}
+#endif
+
 /*
  * Mirrored tiles miss the middle pixel by 0.0002 units on each side.
  * Red and green both exceed white under MODULATE2X. Blue stays below
  * the shoulder and alpha uses MODULATE4X.
  */
-static void test_world_tiles(void)
+static void test_world_tiles(int pbr)
 {
 	struct {
 		float x, y, z, nx, ny, nz;
@@ -207,6 +957,8 @@ static void test_world_tiles(void)
 		verts[i].z = 0.5f;
 		verts[i].nz = -1;
 		verts[i].color = 0xffffffff;
+		verts[i].u = verts[i].x;
+		verts[i].v = -verts[i].y;
 	}
 	vb = gfx_buf_create(sizeof(verts));
 	gfx_buf_upload(vb, verts, sizeof(verts));
@@ -245,6 +997,22 @@ static void test_world_tiles(void)
 		CHECK(px(16, 16) == px(8, 16) && px(24, 16) == px(8, 16),
 		      "world edge %u: %08x", f.mode, px(16, 16));
 	}
+#ifdef __APPLE__
+	if (pbr) {
+		test_pbr(&f, item);
+		texel = 0xff0067ff;
+		gfx_tex_upload(tex, 0, 0, &texel, 4);
+		item[0].tex = tex;
+		item[0].mesh_hash = 0;
+		for (int i = 0; i < 4; ++i) {
+			verts[i].x = (i & 1) ? 1 : -1;
+			verts[i].u = i & 1;
+			verts[i].v = i >> 1;
+		}
+		gfx_buf_upload(vb, verts, sizeof(verts));
+		test_pbr_mips(&f);
+	}
+#endif
 	gfx_buf_destroy(vb);
 	gfx_tex_destroy(tex);
 }
@@ -944,6 +1712,108 @@ static void test_scene_fog(void)
 	gfx_fx_set("fog_falloff", 0.08f), gfx_fx_set("fog_height", 2.0f),
 		gfx_fx_set("fog_max", 0.5f);
 }
+
+#ifdef __APPLE__
+/*
+ * Both walls lie beyond the shadow march. The one-pixel post at
+ * column 75 falls between the rays at both resolutions.
+ */
+static void draw_fog_skyline(int q)
+{
+	GfxShadowFrame sh = { .size = 64,
+			      .ncascades = 1,
+			      .dir = { 0, -1, 0, 1 },
+			      .strength = 1,
+			      .c = { { .radius = 100, .valid = 1 } } };
+	GfxScene sc = { .fog = { 0, 30, 1 },
+			.fogcolor = { 1, 0, 0 },
+			.sun_color = { 0, 1, 0 },
+			.sun_dir = { 0, -1, 0, 1 } };
+	float back[4][3] = {
+		{ -90, 90, 90 }, { 0, 90, 90 }, { -90, -90, 90 }, { 0, -90, 90 }
+	};
+	float wall[4][3] = {
+		{ -8, 64, 64 }, { 0, 64, 64 }, { -8, -64, 64 }, { 0, -64, 64 }
+	};
+	float post[4][3] = {
+		{ 11, 64, 64 }, { 12, 64, 64 }, { 11, -64, 64 }, { 12, -64, 64 }
+	};
+
+	identity(sc.view);
+	memcpy(sc.vp, SVP, sizeof(SVP));
+	if (q)
+		gfx_fx_set("shafts_q", q);
+	scene_begin(1, 0xFF000000u);
+	memcpy(sc.proj, g_sproj, sizeof(g_sproj));
+	gfx_shadow_begin(q ? &sh : NULL);
+	scene_quad(back, 0xFF0000FFu);
+	scene_quad(wall, 0xFF0000FFu);
+	scene_quad(post, 0xFF0000FFu);
+	gfx_scene_done(g_srt, &sc);
+	gfx_tex_read(g_srt, 0, 0, g_spx, SS * 4);
+}
+
+static void test_fog_skyline(void)
+{
+	const uint32_t *row = &g_spx[64 * SS];
+
+	if (gfx_window_flags() & SDL_WINDOW_VULKAN)
+		return;
+	fx_only(NULL, 0);
+	gfx_fx_set("aa", 0);
+	gfx_fx_set("fog_modern", 1);
+	gfx_fx_set("fog_thin", 0);
+	gfx_fx_set("fog_ground", 0);
+	gfx_fx_set("post_shafts", 1);
+	gfx_fx_set("shafts_g", 0);
+	for (int q = 0; q <= 2; ++q) {
+		gfx_fx_set("fog_density", 1);
+		draw_fog_skyline(q);
+		/* Red air over blue walls. Only the walls supply blue. */
+		for (int x = 55; x <= 63; x += 8) {
+			float z = x == 55 ? 90.0f : 64.0f;
+			float dx = (x - 63.5f) / 64.0f;
+			float dist = z * sqrtf(1.0f + dx * dx);
+			int blue = (int)roundf(255 * exp2f(-dist / 30.0f));
+			int b = spx(x, 64, 0), r = spx(x, 64, 16);
+
+			CHECK(abs(b - blue) <= 2 && abs(r + blue - 255) <= 2,
+			      "fog %d wall at %.1f got %#x, want %d blue", q,
+			      dist, row[x], blue);
+		}
+		CHECK(near(row[75], row[63], 4),
+		      "fog %d post %#x differs from wall %#x", q, row[75],
+		      row[63]);
+		gfx_present(NULL);
+		if (!q)
+			continue;
+		gfx_fx_set("fog_density", 3);
+		draw_fog_skyline(q);
+		/* Full sun overhead with an isotropic phase gives 0.35 / 4. */
+		CHECK(spx(64, 64, 16) < 5 && abs((int)spx(64, 64, 8) - 22) < 3,
+		      "fog %d sky %#x (want only green shafts)", q, row[64]);
+		CHECK(spx(63, 64, 16) > 130 && spx(63, 64, 0) < 30,
+		      "fog %d missed the wall edge %#x", q, row[63]);
+		CHECK(near(row[75], row[63], 10),
+		      "fog %d post %#x differs from wall %#x", q, row[75],
+		      row[63]);
+		gfx_present(NULL);
+	}
+	gfx_fx_set("fog_density", 0);
+	draw_fog_skyline(2);
+	CHECK(near(row[63], 0xFF0000FFu, 1) && near(row[64], 0xFF000000u, 1),
+	      "zero density wall %#x sky %#x", row[63], row[64]);
+	gfx_present(NULL);
+	gfx_shadow_begin(NULL);
+	gfx_fx_set("shafts_g", 0.6f);
+	gfx_fx_set("fog_density", 1);
+	gfx_fx_set("fog_thin", 0.03f);
+	gfx_fx_set("fog_ground", 0.5f);
+	gfx_fx_set("post_shafts", 0);
+	gfx_fx_set("fog_modern", 0);
+	gfx_fx_set("aa", 1);
+}
+#endif
 
 /* Bloom: a bright square glows onto the dark wall around it. */
 static void test_scene_bloom(void)
@@ -1949,6 +2819,9 @@ static void test_scene_effects(void)
 	test_scene_gi();
 	test_scene_rt();
 	test_scene_rt_alpha();
+#ifdef __APPLE__
+	test_fog_skyline();
+#endif
 	CHECK(gfx_failures() == 0, "scene effects: %u failures",
 	      gfx_failures());
 	gfx_set_targets(g_rt, 0, 0, g_ds);
@@ -1999,12 +2872,20 @@ int main(int argc, char **argv)
 	g_rt = gfx_tex_create(GFX_TEX_2D, 21, W, H, 1, GFX_USE_RT);
 	g_ds = gfx_tex_create(GFX_TEX_2D, 75, W, H, 1, GFX_USE_DEPTH);
 	gfx_set_targets(g_rt, 0, 0, g_ds);
+#ifdef __APPLE__
+	if (argc > 1 && !strcmp(argv[1], "--pbr")) {
+		test_world_tiles(1);
+		gfx_present(NULL);
+		printf("PBR readback failures %d\n", g_fails);
+		return g_fails != 0;
+	}
+#endif
 	test_fx_settings();
 	test_fx_file();
 	test_clear();
 	test_rhw_edges();
 	test_cull();
-	test_world_tiles();
+	test_world_tiles(0);
 	test_texture();
 	test_sdf();
 	test_alpha();
