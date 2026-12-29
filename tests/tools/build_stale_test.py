@@ -119,6 +119,20 @@ class PosixStale(Stale, unittest.TestCase):
     def build(self):
         self.module.compile_stale(['one.c', 'two.c'], OBJDIR, [])
 
+    def test_parallel_limit(self):
+        with mock.patch.object(os, 'cpu_count', return_value=8), \
+                mock.patch.dict(os.environ):
+            os.environ.pop('XI_BUILD_JOBS', None)
+            self.assertEqual(self.module.compile_workers(), 8)
+            os.environ['XI_BUILD_JOBS'] = '2'
+            self.assertEqual(self.module.compile_workers(), 2)
+            os.environ['XI_BUILD_JOBS'] = '20'
+            self.assertEqual(self.module.compile_workers(), 8)
+            for value in ('0', '-1', 'lots'):
+                os.environ['XI_BUILD_JOBS'] = value
+                with self.assertRaisesRegex(SystemExit, 'XI_BUILD_JOBS'):
+                    self.module.compile_workers()
+
 
 if __name__ == '__main__':
     unittest.main()

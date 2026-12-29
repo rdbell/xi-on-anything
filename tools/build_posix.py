@@ -362,6 +362,17 @@ def tls():
     return thirdparty.flags('mbedtls'), thirdparty.libs('mbedtls')
 
 
+def compile_workers():
+    """Limit compiler processes when several builds share a machine."""
+    available = os.cpu_count() or 4
+    value = os.environ.get('XI_BUILD_JOBS')
+    if value is None:
+        return available
+    if not value.isdecimal() or int(value) < 1:
+        raise SystemExit('Set XI_BUILD_JOBS to a positive integer')
+    return min(available, int(value))
+
+
 def compile_stale(sources, objdir, extra):
     """Compiles every out-of-date source in parallel and returns the objects.
 
@@ -415,7 +426,8 @@ def compile_stale(sources, objdir, extra):
         print('compiling %d of %d' % (len(jobs), len(sources)))
         t0 = time.monotonic()
         failed = []
-        with concurrent.futures.ThreadPoolExecutor(max_workers=os.cpu_count() or 4) as ex:
+        workers = compile_workers()
+        with concurrent.futures.ThreadPoolExecutor(max_workers=workers) as ex:
             for n, (cmd, rc) in enumerate(zip(jobs, ex.map(lambda c: subprocess.call(c, cwd=ROOT), jobs)), 1):
                 if rc:
                     failed.append(cmd[-3])

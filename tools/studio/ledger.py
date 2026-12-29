@@ -19,6 +19,11 @@ CREATE TABLE IF NOT EXISTS tasks(
 CREATE TABLE IF NOT EXISTS events(
     id INTEGER PRIMARY KEY, task TEXT REFERENCES tasks, stamp INTEGER,
     actor TEXT, action TEXT, note TEXT);
+CREATE TABLE IF NOT EXISTS batches(
+    id TEXT PRIMARY KEY, plan TEXT NOT NULL);
+CREATE TABLE IF NOT EXISTS assignments(
+    task TEXT PRIMARY KEY REFERENCES tasks, batch TEXT REFERENCES batches,
+    role TEXT NOT NULL);
 CREATE TABLE IF NOT EXISTS experiments(
     key TEXT PRIMARY KEY, title TEXT, hypothesis TEXT, method TEXT,
     status TEXT, reason TEXT, report TEXT);
@@ -98,7 +103,8 @@ def _overlap(left, right):
 def queue(db, now):
     """A submitted change keeps its files reserved during review."""
     rows = [dict(r) for r in db.execute(
-        'SELECT * FROM tasks ORDER BY priority DESC,id')]
+        'SELECT t.*,a.batch,a.role FROM tasks t LEFT JOIN assignments a '
+        'ON a.task=t.id ORDER BY priority DESC,t.id')]
     done = {r['id'] for r in rows if r['state'] == 'done'}
     for row in rows:
         if row['owner'] and row['expires'] <= now:
@@ -126,17 +132,26 @@ def act(db, action, actor, key=None, note='', minutes=30, review=False):
     if not actor.strip() or minutes < 1:
         raise ValueError('Supply an owner and a positive lease')
     rows = queue(db, now)
-    if action == 'claim':
+    claiming = action in ('claim', 'dispatch')
+    if claiming:
         state = 'review' if review else 'ready'
         rows = [r for r in rows if r['state'] == state and not r['owner']
+                and (review or bool(r['batch']) == (action == 'dispatch'))
                 and not r['blocked'] and (not review or r['author'] != actor)]
     row = next((r for r in rows if key is None or r['id'] == key), None)
-    if not row or (action != 'claim' and row['owner'] != actor):
+    if not row or (not claiming and row['owner'] != actor):
         raise ValueError('No eligible task or lease for this owner')
     key = row['id']
     state, author = row['state'], row['author']
     owner, expires = None, None
-    if action in ('claim', 'renew'):
+    if row['batch'] and state == 'active' and action != 'release':
+        last = db.execute('SELECT action FROM events WHERE task=? '
+                          'ORDER BY id DESC LIMIT 1', (key,)).fetchone()
+        if (last[0] == 'dispatch') != (action == 'start'):
+            raise ValueError('Acknowledge a dispatch exactly once')
+    elif action == 'start':
+        raise ValueError('Expected a dispatched task')
+    if action in ('claim', 'dispatch', 'start', 'renew'):
         owner, expires = actor, now + minutes * 60
         if state == 'ready':
             state = 'active'

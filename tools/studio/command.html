@@ -94,7 +94,9 @@ const date=n=>new Date(n*1000).toLocaleString();
 const label=z=>zones.find(x=>x.zone===z)?.name||'Zone '+z;
 const focus=[235,230,241,104,123];
 const openIssues=issues.filter(i=>!i.resolution);
-const active=new Set(tasks.map(t=>t.owner).filter(Boolean));
+const latest=new Map(data.events.slice().reverse().map(e=>[e.task,e.action]));
+const pending=t=>t.owner && latest.get(t.id)==='dispatch';
+const active=new Set(tasks.filter(t=>!pending(t)).map(t=>t.owner).filter(Boolean));
 const visible=v=>v.before && v.after;
 const evidence=views.filter(visible);
 const stamp=$('#stamp');
@@ -297,10 +299,10 @@ function inbox(){
  }).join('')+'</div>';
 }
 function queue(){
- page.innerHTML=head('Work queue',active.size+' active workers')+
+ page.innerHTML=head('Work queue',active.size+' active · '+tasks.filter(pending).length+' awaiting start')+
  '<p>Claims and decisions use the local CLI. Refresh this file to load a new snapshot.</p>'+
- '<div class="cards">'+tasks.map(t=>`<section class="box pad"><div class="bar"><code>${t.priority} · ${esc(t.id)}</code>${pill(t.blocked?'Waiting for '+t.blocked:t.state,!!t.blocked)}</div>
- <h3>${esc(t.title)}</h3><p>${esc(t.criteria)}</p><small>${esc(t.scope)}</small>
+ '<div class="cards">'+tasks.map(t=>`<section class="box pad"><div class="bar"><code>${t.priority} · ${esc(t.id)}</code>${pill(t.blocked?'Waiting for '+t.blocked:pending(t)?'dispatched':t.state,!!t.blocked)}</div>
+ ${t.role?pill(t.role):''}<h3>${esc(t.title)}</h3><p>${esc(t.criteria)}</p><small>${esc(t.scope)}</small>
  ${t.owner?esc(t.owner)+' until '+date(t.expires):t.expired?'Expired · '+esc(t.expired):''}
  ${t.note?'<p>'+esc(t.note)+'</p>':''}</section>`).join('')+'</div>'+
  head('Activity')+table(['When','Task','Owner','Action','Evidence'],data.events.map(e=>[date(e.stamp),esc(e.task),esc(e.actor),esc(e.action),esc(e.note)]));

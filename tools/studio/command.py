@@ -12,6 +12,7 @@ import tempfile
 import time
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+from studio import batch  # pylint: disable=wrong-import-position
 from studio import evidence  # pylint: disable=wrong-import-position
 from studio import ledger  # pylint: disable=wrong-import-position
 
@@ -147,6 +148,21 @@ def _options():
                       default=ledger.ROOT / 'build/atlas/catalog.db')
     sync.add_argument('--names', type=Path, help='Local Windower zones.lua')
     commands.add_parser('status')
+    dispatch = commands.add_parser('dispatch', help='Prepare a wave of tasks')
+    dispatch.add_argument('plan', type=Path)
+    dispatch.add_argument('--minutes', type=int, default=60)
+    dispatch.add_argument('--limit', type=int, default=sys.maxsize)
+    dispatch.add_argument('--preview', action='store_true')
+    dispatch.add_argument('--prepare', action='store_true',
+                          help='Check Studio tools and include worker setup')
+    dispatch.add_argument('--retry-expired', action='store_true')
+    start = commands.add_parser('start', help='Acknowledge a dispatch')
+    start.add_argument('key')
+    start.add_argument('ticket', type=int)
+    start.add_argument('--minutes', type=int, default=60)
+    check = commands.add_parser('integrate', help='Check a local shortlist')
+    check.add_argument('batch')
+    check.add_argument('jobs', nargs='+')
     commands.add_parser('backup').add_argument('out', type=Path)
     study = commands.add_parser('import')
     study.add_argument('folder', type=Path)
@@ -227,16 +243,32 @@ def main(argv=None):
     home = args.home.resolve()
     try:
         with contextlib.closing(ledger.connect(home)) as db:
+            if args.action == 'integrate':
+                print(json.dumps(batch.integrate(db, args), indent=2))
+                return
             if args.action == 'backup':
                 args.out.touch(exist_ok=False)
                 with contextlib.closing(sqlite3.connect(args.out)) as backup:
                     db.backup(backup)
                 return
             db.execute('BEGIN IMMEDIATE')
+            if args.action == 'start':
+                with db:
+                    brief = batch.start(db, args)
+                print(brief)
+                return
+            if args.action == 'dispatch':
+                with db:
+                    packets = batch.dispatch(db, args)
+                print(json.dumps(packets, indent=2))
+                if not args.preview:
+                    publish(db, home)
+                return
             with db:
                 key = _update(db, args)
             data = publish(db, home, args.action == 'sync')
-    except (OSError, ValueError, KeyError, TypeError, sqlite3.Error) as exc:
+    except (OSError, ValueError, KeyError, TypeError, ImportError,
+            sqlite3.Error) as exc:
         parser.error(str(exc))
     if key:
         print(json.dumps(next(t for t in data['tasks'] if t['id'] == key)))

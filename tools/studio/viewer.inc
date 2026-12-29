@@ -415,7 +415,10 @@ static void write_image(NSData *pixels, NSString *file)
 
 #include "live.inc"
 
-static void render_route(NSString *path, NSString *folder, int frames, int mode)
+static double number(const char *value, double lo, double hi);
+
+static void render_route(NSString *path, NSString *folder, int frames, int mode,
+			 int wind_only)
 {
 	NSString *csv = [NSString stringWithContentsOfFile:path
 						  encoding:NSUTF8StringEncoding
@@ -441,8 +444,25 @@ static void render_route(NSString *path, NSString *folder, int frames, int mode)
 			NSString *file =
 				[folder stringByAppendingPathComponent:name];
 
-			set_eye(row);
-			relight(hour);
+			/* Match a fresh replay without rebuilding the zone. */
+			if (!standalone && count > 1) {
+				studio_pose_start = g_serial - 1;
+				g_cam_seen = 0;
+				g_gi.clear = g_gi.warm = 1;
+				g_gi.phase = g_gi.seed = 0;
+				g_gi.updated = 0;
+				g_ao.frame = g_ao.made = 0;
+				g_post.sh_serial = 0;
+				g_fx.prev_serial = g_fx.gih_serial = 0;
+			}
+			if (wind_only) {
+				wind = number(row.UTF8String, 0, 3600);
+			} else {
+				set_eye(row);
+				/* Preserve the captured sun and shadow maps. */
+				if (hour >= 0)
+					relight(hour);
+			}
 			studio_debug = 0;
 			settle(frames - 1);
 			studio_debug = mode;
@@ -519,7 +539,8 @@ static void usage(void)
 		"  [--debug=0..7] [--inspect=x,y] [--camera=x,y,z,heading,pitch]\n"
 		"  [--hour=0..24] [--weather=ID] [--fog=N] [--wind=SECONDS] [--frames=N]\n"
 		"  [--shader=FILE] [--watch=FILE] [--benchmark=N] [--draw-ids]\n"
-		"scene-studio ZONE NEW_FOLDER --route=FILE [--frames=N] [--draw-ids]\n"
+		"scene-studio SCENE NEW_FOLDER --route=FILE [--frames=N] [--draw-ids]\n"
+		"scene-studio SCENE NEW_FOLDER --wind-route=FILE [--frames=N]\n"
 		"scene-studio --export-shader FILE\n");
 }
 
@@ -539,6 +560,7 @@ static int run_studio(int argc, char **argv)
 	const char *pick = NULL;
 	int interactive = 0, limit = 0, frames = 16, bench = 0;
 	int mode = 0, weather = -1, ids = 0;
+	int wind_only = 0;
 	float fog = -1;
 	float sun = -1, clock = -1;
 	SDL_Window *window = NULL;
@@ -578,9 +600,12 @@ static int run_studio(int argc, char **argv)
 			weather = number(arg + 10, 0, 255);
 		else if (!strncmp(arg, "--benchmark=", 12))
 			bench = number(arg + 12, 1, 10000);
-		else if (!strncmp(arg, "--route=", 8))
-			route = @(arg + 8);
-		else if (!strcmp(arg, "--draw-ids"))
+		else if (!strncmp(arg, "--route=", 8) ||
+			 !strncmp(arg, "--wind-route=", 13)) {
+			require(!route, @"one route per run");
+			wind_only = arg[2] == 'w';
+			route = @(arg + (wind_only ? 13 : 8));
+		} else if (!strcmp(arg, "--draw-ids"))
 			ids = 1;
 		else if (!strncmp(arg, "--camera=", 9))
 			camera = @(arg + 9);
@@ -610,9 +635,9 @@ static int run_studio(int argc, char **argv)
 	require([snapshot[@"version"] intValue] == STUDIO_VERSION,
 		@"scene version");
 	standalone = snapshot[@"placements"] != nil;
-	require(!route || (standalone && !camera && !reference && !pick &&
-			   !bench && !interactive),
-		@"DAT route options");
+	require(!route || (!camera && !reference && !pick && !bench &&
+			   !interactive && (!wind_only || clock < 0)),
+		@"route options");
 	require(!standalone || !reference, @"DAT has no client reference");
 	setenv("FFXI_PBR_SYNC", "1", 1);
 	setenv("FFXI_FX_FILE", "/dev/null", 1);
@@ -658,7 +683,7 @@ static int run_studio(int argc, char **argv)
 	double ready = CACurrentMediaTime();
 
 	if (route) {
-		render_route(route, file, frames, mode);
+		render_route(route, file, frames, mode, wind_only);
 		goto done;
 	}
 	settle(frames - 1);

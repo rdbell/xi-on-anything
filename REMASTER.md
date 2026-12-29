@@ -1,18 +1,19 @@
 # Vana’diel HD remaster
 
-Keep XI recognizable at a glance. Judge improvements at normal play
-distance, in motion and at full resolution. Use crops to diagnose defects.
+Keep XI recognizable at a glance. Aim for changes that transform a scene
+at normal play distance. Rebuild forms, materials and light where needed.
+Keep the identity of each place. Use crops to diagnose defects.
 
 ## Art direction
 
-- Keep original fixtures, silhouettes, painted markings and weathering.
+- Keep original fixtures, landmark silhouettes, markings and weathering.
   Light the existing lamps. Preserve the warm Bastok sunset.
 - Keep distant architecture legible through haze. Avoid halos, flat grey
   buildings and overbright doors in shade.
 - Preserve mortar depth and the direction of relief. Check smooth pavement,
   wood grain and brick edges under grazing light. Avoid sharpening halos.
-- Fit repeated shapes to the original mesh. Respect UV seams, alpha masks,
-  animation, transforms and collision. Decline uncertain assemblies.
+- Rebuild repeated shapes around their original anchors. Respect UV seams,
+  alpha masks, animation, transforms and collision. Check joins in motion.
 - Preserve canopy shapes and terrain colors at distance. Check thin grass,
   foliage cutouts and water edges for shimmer and popping.
 
@@ -36,21 +37,27 @@ Keep trial packs separate until an independent reviewer checks them.
 ## Working agreement
 
 Read the [Command Center guide](tools/studio/README.md#command-center).
+For continuous work across several lanes, follow the
+[sprint operating guide](REMASTER_SPRINT.md).
 Check the queue, prior decisions and overlapping files before starting.
 Use fresh output directories. Leave the catalog and game files intact.
 
-1. Record the hypothesis, test route and acceptance criteria. Look for a
-   recipe that applies to a family of assets. Estimate reach from distinct
-   placements and confirm visibility with actual cameras.
-2. Compare matched HD and trial views with identical settings outside the
-   change. Include negative controls. A DAT preview can omit water, ground
-   and sky. Confirm important results with a captured scene or client replay.
-3. Check bright and dim lighting, movement and a second zone. Explain alerts
-   and failed alternatives. Keep reproducible before and after evidence.
-4. Time profiles in alternating order, one benchmark at a time. Record
-   resolution, frames, hardware and variance. Studio reports GPU busy time.
-   Use the client for frame rate. Measure any impact on the 60 FPS target.
-5. Submit evidence for review. Record the decision and reason. A clean
-   test run alone cannot approve a visual change.
+1. **Prototype.** Pick a visible problem and a recipe with broad reach.
+   Compare three matched full frames against the same frozen build. Try
+   distinct approaches in isolation. If the gain needs a crop, save it
+   for polish. A clear failure can stop at the first view.
+2. **Candidate.** Have an independent reviewer judge full frames before
+   reading the recipe. Check a second route, different light, motion and
+   unaffected controls. A DAT preview can omit water, ground and sky.
+   Confirm the result with a captured scene or offline client replay.
+3. **Integration.** Verify the combined build against the latest accepted
+   build. Run affected tests, cross-zone controls, movement and alternating
+   timings. Record resolution, frames, hardware and variance. Studio reports
+   GPU busy time. Check the 60 FPS target in the client. Resolve alerts and
+   obtain independent approval before advancing the baseline.
+
+Save the settings, evidence and decision for each attempt. Keep prototype
+results distinct from accepted changes. Record correctness fixes separately
+from visual gains.
 
 Keep game data, generated packs, captured frames and the ledger local.

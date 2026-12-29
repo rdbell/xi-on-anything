@@ -84,6 +84,7 @@ static void relight(float h)
 		memcpy(inst[i].sun_col, bounce.sun_col, 16);
 		memset(inst[i].sun2_dir, 0, 16);
 		memset(inst[i].sun2_col, 0, 16);
+		inst[i].fog[3] = 0;
 	}
 	memcpy(scene.sun_color, bounce.sun_col, 16);
 	memcpy(scene.ambient, bounce.ambient, 16);

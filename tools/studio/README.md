@@ -222,6 +222,32 @@ To scout one asset without a trial, replace `--report FILE` with
 `scout.py` with the same zone, mesh, game, database and output options.
 Omit `--game` for a faster estimate from bounds alone.
 
+## Screen a prototype
+
+Use a frozen local baseline for the first look. Its JSON records the
+absolute viewer path in `viewer`, its SHA-256 in `binary` and the full
+environment in `flags`, including `FFXI_PBR_PACKS` and `FFXI_PBR_GEOMETRY`.
+Alongside it, keep `reference/manifest.json` keyed by view name. Each row
+has a zone number, absolute scene `path`, scene SHA-256 `digest` and
+the SHA-256 `png` of the corresponding `NAME.png` in that folder.
+Freeze the references at 32 frames with the same camera and build.
+Save the SHA-256 of the baseline JSON alone in `reference/baseline.sha256`.
+If present, the tool checks it before rendering. Use `--reference DIR` to
+choose a separate set of matched captures. Keep earlier captures intact.
+
+```sh
+python3 tools/studio/prototype.py --against build/base/accepted.json \
+    --out build/first-look --pack build/trial/pack grove street roots
+```
+
+Choose three distinct views. Use `--viewer` for a private build,
+`--switch NAME=VALUE` for a feature, or `--geometry` for a complete
+replacement folder. Each `--pack` goes before the frozen packs. The tool
+checks input hashes and mount counts, copies the reference and renders
+each trial once. Inspect the three HD.png and Trial.png pairs at play
+distance. Keep prototype.json with the change. Reserve repeated benchmarks,
+motion and the full comparison below for shortlisted work.
+
 ## Review a batch
 
 Save profiles.json under the study folder. Use your own pack paths
@@ -277,6 +303,78 @@ GPU timing or increases above 0.5 ms, brightness drift above 3 levels,
 clipping increases above 0.5 percentage points and repeat error above
 0.05 levels. Adjust the last four limits with `--gpu`, `--brightness`,
 `--clipping` and `--noise`. Inspect the art before adopting a trial.
+
+## Check motion along a route
+
+Use a client capture to generate a short pan, strafe or wind test.
+Each path has nine steps and two stationary repeats. The viewer loads the
+scene once per side and settles each captured pose independently.
+Motion reviews default to 32 frames per pose.
+
+```sh
+python3 tools/studio/motion_review.py build/quay.xiscene \
+    --path strafe --frames 32 --add-pack build/leaves/pack \
+    --region leaves=1240,48,1840,348 --region trunk=1560,400,1710,635 \
+    --check depth --check albedo --out build/leaf-review
+```
+
+`--add-pack` checks the trial against the current packs and prepends it
+on the candidate side. Keep the baseline environment active. Use
+`--path pan` for quarter-pixel steps or `--path strafe` for 15 mm steps.
+Moving the camera keeps the captured sun but omits the sky and extra
+draws. Use `--path wind` to keep the captured camera and step wind time
+by 1/30 second.
+
+For a custom route, supply two or more nearby poses in a headerless CSV.
+Use five camera values per line or one wind time in seconds (0 to 3600).
+The viewer accepts these as `--route=FILE` and `--wind-route=FILE`.
+Manual routes also work on DAT previews. Their lighting history carries
+between poses, so check stationary drift even when two runs match.
+
+```sh
+python3 tools/studio/motion_review.py build/markets.xiscene \
+    --route build/strafe.csv --frames 32 --viewer build/scene-studio \
+    --profiles build/profiles.json --out build/strafe-review
+```
+
+For explicit settings, supply two [study profiles](#review-a-batch),
+baseline first. Use `--candidate-viewer PATH` to compare binaries.
+It also works alone with the inherited environment. Pass the same binary
+twice with `--control` to require identical RGB at every pose.
+`--check depth` compares the compressed depth view (mode 3).
+`--check albedo` compares unlit color (mode 7). A control or requested
+diagnostic mismatch returns 1 after writing the report.
+
+Open the output's index.html to scrub the comparisons. The first map
+shows differences at the same pose. The second compares the signed RGB
+changes since the previous pose. Both maps amplify differences fivefold.
+The final pose repeats to show drift with a stationary camera. Moving
+edges and changed silhouettes can also produce strong signals. Confirm
+suspected shimmer or popping in a client replay.
+
+Define crops with `--region name=left,top,right,bottom`. Right and bottom
+are exclusive. The report flags lower local contrast and more brightness
+reversals across three moving poses. Both steps must change by at least
+eight luma levels in opposite directions. Holds are checked separately.
+Review the crops and controls before accepting a change.
+
+### Preserve foliage silhouettes on Metal
+
+For single-level world textures, put `source_cutout=1` in the exact
+mesh material. For example, pair
+`materials/b3cf3f96c896b575-b5d0b74534d48983.mat` with
+`materials/b3cf3f96c896b575-b5d0b74534d48983_normal.dds` in one pack.
+Keep the default alpha settings. Only `normal_scale` is optional.
+Use exactly one map, including any inherited slots.
+
+- Albedo must match the original dimensions and have one level.
+  The shader reads the original alpha. Omit the albedo check for this case.
+- Normals fade back to the original surface at distance.
+- An ORM map shades ambient light using its red channel.
+
+All three reuse the original sampler. Check depth in motion for every
+trial. Keep sampler changes with one renderer owner and assign individual
+materials as pack work.
 
 ## Cook and review a trial
 
@@ -405,6 +503,112 @@ A claim lasts 30 minutes by default. Use `release OWNER KEY` to give it
 back or `return REVIEWER KEY "reason"` to request changes. Submitted work
 reserves its scope until reviewed. Its author cannot claim the review.
 Check expired owners before resuming interrupted work.
+
+### Dispatch a batch
+
+Keep a local plan such as `build/plan.json`. Use a fresh batch ID and
+an existing folder of matched reference views. Write each task as a goal
+with acceptance criteria. Give long jobs higher priority.
+
+```json
+{
+  "id": "grove",
+  "reference": "build/reference",
+  "brief": "Use matched cameras. Keep the warm sunset.",
+  "jobs": [
+    {"id": "sun", "role": "implementation", "stage": "prototype",
+     "priority": 90,
+     "task": "Reduce terrace leaks. Preserve the warm street sunset.",
+     "constants": ["world"], "patch": "change.patch"},
+    {"id": "moss", "role": "implementation", "stage": "candidate",
+     "task": "Preserve moss strands through a pan without shimmer.",
+     "constants": ["world"], "scope": "metal/world/site/canopy_surface",
+     "patch": "change.patch"},
+    {"id": "forest", "role": "review",
+     "task": "Mark existing flicker and identify unaffected control views."}
+  ]
+}
+```
+
+```sh
+python3 "$cc_tool" dispatch build/plan.json --preview
+python3 "$cc_tool" dispatch build/plan.json --limit 3 > build/wave-1.json
+```
+
+Preview shows the proposed scopes and blockers without claiming jobs.
+Dispatch reserves up to the requested number of new jobs in one transaction.
+Pass each JSON packet in order to T3's `delegate_task`. The CLI launches
+no workers. Keep the packet file until every worker has acknowledged it.
+
+For isolated workers on the same Mac, run `python3 tools/lint.py --setup`
+once in the coordinator checkout. Use a Python environment with NumPy
+and Pillow. Add `--prepare` to the preview and every dispatch of that plan.
+It checks the pinned tools before reserving jobs and records the Python
+executable. Keep that environment available until the batch finishes.
+
+Implementation briefs include one setup command to run at the root of
+the clean checkout. It checks HEAD and the patch digest, stages the
+baseline once and copies lint launchers and checkpatch files into the
+worker's private build directory. Use the normal build command for SDL.
+Leave the baseline staged and save only the worker's changes.
+On POSIX, set `XI_BUILD_JOBS=2` to cap a worker at two concurrent
+compiler processes. The default uses the CPU count. For a frozen older
+checkout, check that its build driver supports this option first.
+Load settings before making scratch directories. Use project-specific
+names in environment scripts. Keep scratch under the job output and
+leave shared inputs and previous outputs intact.
+
+Reviewers go first. They inspect references immediately and define
+rejection criteria. Their baseline work is separate from approval.
+Implementation packets request isolated worktrees. Review, research and
+test packets use the shared checkout and write only in their output folders.
+Each packet includes a single-use `start` command that returns the brief
+and records the actual start. Refresh with `status` to see starts in Activity.
+
+- The first dispatch pins HEAD and the optional top-level baseline `patch`.
+  Supply baseline `packs` in mount order and `geometry` as a directory.
+  Keep these inputs stable. Paths are relative to the main repository.
+- Each job writes under `build/BATCH/JOB`. Declare its `patch`, `pack` and
+  `geometry` relative to that folder. Include only the outputs it produces.
+- Use `stage` to request a `prototype`, `candidate` or `integration` check.
+  The prototype brief defers motion. Prepared pack jobs without a stage
+  keep the depth and motion check. See the
+  [sprint guide](../../REMASTER_SPRINT.md) for the approval steps.
+- Each entry in `constants` reserves a free Metal function constant in
+  `world` or `chars`. Repeat a name for more slots. Use matching `scope`
+  names for exclusive call sites, textures, samplers and buffers. For
+  example, use `metal/world/fragment/texture/13` in both competing jobs.
+- Set `needs` to an earlier job ID for work that requires its approval.
+  Reviewers need independent work with no dependencies or shared scopes.
+  Repeat dispatch with the same plan for newly eligible jobs.
+- Dispatch leases default to 60 minutes. Use `--minutes` to adjust them.
+  The full task ID, such as `grove.sun`, is also its worker name.
+  Release an unlaunched packet before replacing it. Check that expired
+  workers have stopped before using `--retry-expired`.
+
+### Check a shortlist
+
+```sh
+python3 "$cc_tool" integrate grove sun moss
+```
+
+List jobs in merge order. The check applies each patch alone and then
+together in temporary Git indexes. It checks literal world and character
+function constants and host setters in `gfx_metal.m`. It reports patch
+hashes on success and stops at the first conflict.
+
+For material packs it checks file priority, exact and default bindings
+and conflicting trial bytes. A pack can supply water alone. Studio checks
+the zone number, strip table, vertices and priority of each water file.
+When a job produces several packs, list them in mount order in the job
+definition as `"pack": ["river", "basin"]`. A single path still works.
+For geometry use Studio's Python environment
+with NumPy and Pillow. Supply complete zone sets. The check combines
+changes against the baseline and validates vertices and pack readback.
+
+The check leaves the checkout and review decisions alone. Build the
+selected changes, run matched controls and serialized benchmarks, then
+request independent visual review.
 
 ### Register evidence
 

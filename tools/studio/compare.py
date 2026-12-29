@@ -68,12 +68,17 @@ def _environment(overrides):
     return env
 
 
-def _render(command, overrides, log, benchmark, expected):
+def _render(command, overrides, log, benchmark, expected, *, timeout=None,
+            clean=False):
     env = _environment(overrides)
+    if clean:
+        env = {k: v for k, v in env.items()
+               if not k.startswith('FFXI_') or k in overrides}
     start = time.monotonic()
     with log.open('xb') as output:
         result = subprocess.run(command, env=env, stdout=output,
-                                stderr=subprocess.STDOUT, check=False)
+                                stderr=subprocess.STDOUT, check=False,
+                                timeout=timeout)
     wall = time.monotonic() - start
     message = log.read_text(encoding='utf-8', errors='replace')
     if result.returncode or _FAILURE.search(message):
