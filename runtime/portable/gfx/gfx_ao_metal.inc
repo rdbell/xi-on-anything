@@ -16,7 +16,8 @@
  *               within scene_ao_radius world units, and integrate the
  *               cosine-weighted visible arc between them. FFXI_AO_CONTACT=1
  *               also uses the steepest nearby rise in each slice to shade
- *               the ground at the foot of objects.
+ *               the ground at the foot of objects. FFXI_AO_GROUNDING=1
+ *               adds a wider horizon for solid objects on dry ground.
  *   ao_rays     or: short rays over the normal's hemisphere against the
  *               zone's structure (static geometry at its coarsest model,
  *               no characters). A hit within reach occludes by nearness.
@@ -35,15 +36,17 @@
 static const char AO_KERNELS_MSL[] =
 	"#include <metal_stdlib>\n"
 	"using namespace metal;\n"
-	"using namespace metal::raytracing;\n" AO_CONTACT_MSL
+	"using namespace metal::raytracing;\n" AO_CONTACT_MSL AO_GROUNDING_MSL
 	/*
 	 * vp: viewport in the target (x, y, w, h). hs: half size and its
 	 * inverse. pr: P00, P11, P20, P21 (D3D projection, row-major). pz: P22,
 	 * P32, P23 (+-1), far depth. prm: reach, steps, slices or rays, max
 	 * reach in half pixels. tp: min blend weight, has last result, frame,
-	 * max frames counted.
+	 * max frames counted. pool: XZ bounds of the packed water. water:
+	 * zone and pool heights, with Y increasing downward.
 	 */
-	"struct AoU { float4 vp, hs, pr, pz, prm, tp; float4x4 iv, pvp; };\n"
+	"struct AoU { float4 vp, hs, pr, pz, prm, tp; float4x4 iv, pvp;\n"
+	"             float4 pool, water; };\n"
 	"static float ao_ign(float2 p) { return fract(52.9829189 * fract(dot(p, float2(0.06711056, 0.00583715)))); }\n"
 	/* XeGTAO's, accurate to about 0.001 */
 	"static float ao_acos(float x) {\n"
@@ -64,15 +67,20 @@ static const char AO_KERNELS_MSL[] =
 	 * Normal from the neighbors, toward the eye. Each axis uses the side
 	 * whose depth is closer to this one, so edges stay sharp.
 	 */
-	"static float3 ao_normal(constant AoU& U, texture2d<float> hz, int2 p, float3 P) {\n"
+	"static float3 ao_normal(constant AoU& U, texture2d<float> hz,\n"
+	"                        int2 p, float3 P, int stride = 1) {\n"
 	"  int2 hi = int2(U.hs.xy) - 1;\n"
-	"  float zl = hz.read(uint2(clamp(p - int2(1, 0), int2(0), hi))).x, zr = hz.read(uint2(clamp(p + int2(1, 0), int2(0), hi))).x;\n"
-	"  float zu = hz.read(uint2(clamp(p - int2(0, 1), int2(0), hi))).x, zd = hz.read(uint2(clamp(p + int2(0, 1), int2(0), hi))).x;\n"
+	"  int2 x = int2(stride, 0), y = int2(0, stride);\n"
+	"  float zl = hz.read(uint2(clamp(p - x, int2(0), hi))).x;\n"
+	"  float zr = hz.read(uint2(clamp(p + x, int2(0), hi))).x;\n"
+	"  float zu = hz.read(uint2(clamp(p - y, int2(0), hi))).x;\n"
+	"  float zd = hz.read(uint2(clamp(p + y, int2(0), hi))).x;\n"
 	"  bool r = zr > 0.0 && (zl <= 0.0 || abs(zr - P.z) < abs(zl - P.z));\n"
 	"  bool d = zd > 0.0 && (zu <= 0.0 || abs(zd - P.z) < abs(zu - P.z));\n"
-	"  float2 h = float2(p);\n"
-	"  float3 dx = r ? ao_vpos(U, h + float2(1, 0), zr) - P : (zl > 0.0 ? P - ao_vpos(U, h - float2(1, 0), zl) : float3(1, 0, 0));\n"
-	"  float3 dy = d ? ao_vpos(U, h + float2(0, 1), zd) - P : (zu > 0.0 ? P - ao_vpos(U, h - float2(0, 1), zu) : float3(0, 1, 0));\n"
+	"  float3 dx = r ? ao_vpos(U, float2(p + x), zr) - P :\n"
+	"      (zl > 0. ? P - ao_vpos(U, float2(p - x), zl) : float3(1,0,0));\n"
+	"  float3 dy = d ? ao_vpos(U, float2(p + y), zd) - P :\n"
+	"      (zu > 0. ? P - ao_vpos(U, float2(p - y), zu) : float3(0,1,0));\n"
 	"  float3 n = normalize(cross(dx, dy));\n"
 	"  return dot(n, P) > 0.0 ? -n : n;\n"
 	"}\n"
@@ -118,8 +126,13 @@ static const char AO_KERNELS_MSL[] =
 	"  float ground = smoothstep(.45, .85, dot(N, up));\n"
 	"  float reach = min(.78, U.prm.x);\n"
 	"  float contact = 0.0;\n"
+	"  float radius = 1.75 * min(1., U.prm.x);\n"
+	/* A wider slope estimate smooths uneven rows of half-size depth. */
+	"  float3 slope = k_grounding ? ao_normal(U, hz, int2(p), P, 3) : N;\n"
+	"  float shade = 0.;\n"
 	"  for (int s = 0; s < slices; ++s) {\n"
 	"    float peak = 0.0;\n"
+	"    float2 prev = 0., horizon = 0., last = 0.;\n"
 	"    float phi = (float(s) + n0) * (3.14159265 / float(slices));\n"
 	"    float2 om = float2(cos(phi), -sin(phi));\n"
 	"    float3 dv = float3(cos(phi), sin(phi), 0.0), od = dv - dot(dv, V) * V, ax = normalize(cross(od, V));\n"
@@ -127,9 +140,11 @@ static const char AO_KERNELS_MSL[] =
 	"    float pl = length(pn);\n"
 	"    float cn = saturate(dot(pn, V) / max(pl, 1e-4)), n = (dot(od, pn) >= 0.0 ? 1.0 : -1.0) * ao_acos(cn);\n"
 	"    float lo0 = cos(n + 1.5707963), lo1 = cos(n - 1.5707963), h0c = lo0, h1c = lo1;\n"
-	"    for (int j = 0; j < steps; ++j) {\n"
+	/* Only the wide horizon uses the extra step beyond the GTAO radius. */
+	"    for (int j = 0; j < steps + int(k_grounding); ++j) {\n"
 	"      float t = (float(j) + fract(n1 + float(j) * 0.618034)) / float(steps);\n"
 	"      float2 off = om * (t * t * rpx + px1);\n"
+	"      float2 rise = 0.;\n"
 	"      for (int side = 0; side < 2; ++side) {\n"
 	"        float2 q = float2(p) + (side == 0 ? off : -off);\n"
 	"        if (any(q < 0.0) || any(q > hi)) continue;\n"
@@ -138,6 +153,10 @@ static const char AO_KERNELS_MSL[] =
 	"        float3 dd = ao_vpos(U, floor(q + 0.5), zq) - P;\n"
 	"        float l = length(dd);\n"
 	"        if (l < 1e-4) continue;\n"
+	"        if (k_grounding) {\n"
+	"          rise[side] = ao_rise(dd, l, up, slope, radius);\n"
+	"          if (j == steps) continue;\n"
+	"        }\n"
 	"        float w = saturate((R - l) / (0.4 * R));\n"
 	"        float c = dot(dd, V) / l;\n"
 	"        if (k_contact) {\n"
@@ -145,17 +164,32 @@ static const char AO_KERNELS_MSL[] =
 	"        }\n"
 	"        if (side == 0) h0c = max(h0c, mix(lo0, c, w)); else h1c = max(h1c, mix(lo1, c, w));\n"
 	"      }\n"
+	"      if (k_grounding) {\n"
+	/* Rounding can put consecutive steps on the same blade of grass. */
+	"        float2 tap = floor(off + .5);\n"
+	"        if (any(tap != last)) horizon = max(horizon, rise * prev);\n"
+	"        prev = rise;\n"
+	"        last = tap;\n"
+	"      }\n"
 	"    }\n"
 	"    float h0 = -ao_acos(clamp(h1c, -1.0, 1.0)), h1 = ao_acos(clamp(h0c, -1.0, 1.0));\n"
 	"    h0 = n + clamp(h0 - n, -1.5707963, 1.5707963), h1 = n + clamp(h1 - n, -1.5707963, 1.5707963);\n"
 	"    float sn = sin(n);\n"
 	"    contact += peak;\n"
+	"    shade += sqrt(horizon.x) + sqrt(horizon.y);\n"
 	"    vis += pl * ((cn + 2.0 * h0 * sn - cos(2.0 * h0 - n)) + (cn + 2.0 * h1 * sn - cos(2.0 * h1 - n))) * 0.25;\n"
 	"  }\n"
 	"  float ao = saturate(vis / float(slices));\n"
 	"  if (k_contact) {\n"
 	"    float mask = saturate(1.7 * contact / slices);\n"
 	"    ao *= 1. - .78 * ground * mask;\n"
+	"  }\n"
+	"  if (k_grounding) {\n"
+	"    float3 world = ao_world(U, P);\n"
+	"    float dry = ao_dry(world, U.pool, U.water.xy);\n"
+	"    float mask = saturate(2.45 * shade / slices);\n"
+	"    float face = smoothstep(.45, .85, dot(slope, up));\n"
+	"    ao *= ao_ground(mask, min(face, ground), dry, z, dot(P, up));\n"
 	"  }\n"
 	"  out.write(float4(ao), p);\n"
 	"}\n"
@@ -246,6 +280,7 @@ static const char AO_KERNELS_MSL[] =
 typedef struct AoU {
 	float vp[4], hs[4], pr[4], pz[4], prm[4], tp[4];
 	float iv[16], pvp[16];
+	float pool[4], water[4];
 } AoU;
 
 /* AU of AO_MSL */
@@ -257,6 +292,9 @@ typedef struct AoShadeU {
 
 static struct {
 	int tried;
+	bool grounding;
+	uint32_t pool_zone;
+	float pool[4], level;
 	id<MTLLibrary> lib;
 	id<MTLComputePipelineState> prep, gtao, rays, resolve;
 	id<MTLTexture> hz, raw, hist[2];
@@ -298,12 +336,17 @@ static int ao_init(void)
 		if (pp[i] == &g_ao.gtao) {
 			const char *v = getenv("FFXI_AO_CONTACT");
 			bool contact = v && atoi(v);
+			const char *g = getenv("FFXI_AO_GROUNDING");
+			g_ao.grounding = g && atoi(g);
 			MTLFunctionConstantValues *fc =
 				[[MTLFunctionConstantValues alloc] init];
 
 			[fc setConstantValue:&contact
 					type:MTLDataTypeBool
 				     atIndex:0];
+			[fc setConstantValue:&g_ao.grounding
+					type:MTLDataTypeBool
+				     atIndex:1];
 			fn = [g_ao.lib newFunctionWithName:names[i]
 					    constantValues:fc
 						     error:&err];
@@ -412,6 +455,43 @@ static void ao_runs(void)
 }
 
 /*
+ * Reflections draw over the floor without writing depth. A pool can sit
+ * above the zone water level. Keep its bounds while the zone is loaded.
+ */
+static void ao_water(AoU *u)
+{
+	const float (*v)[4] = g_pbr.shoreline.contents;
+	float *b = g_ao.pool;
+
+	u->water[0] = g_pbr.env.has_water_y ? g_pbr.env.water_y :
+		      g_pbr.cfg.has_water_y ? g_pbr.cfg.water_y :
+		      g_pbr.have_water	    ? g_pbr.water_y :
+					      1e6f;
+	if (!v) {
+		g_ao.pool_zone = 0;
+		u->water[1] = 1e6f;
+		return;
+	}
+	if (g_ao.pool_zone != g_pbr.zone) {
+		b[0] = b[2] = v[0][0];
+		b[1] = b[3] = v[0][2];
+		g_ao.level = v[0][1];
+		for (uint32_t i = 1; i < g_pbr.surface.nvertices; i++) {
+			b[0] = fminf(b[0], v[i][0]);
+			b[1] = fminf(b[1], v[i][2]);
+			b[2] = fmaxf(b[2], v[i][0]);
+			b[3] = fmaxf(b[3], v[i][2]);
+			g_ao.level = fminf(g_ao.level, v[i][1]);
+		}
+		g_ao.pool_zone = g_pbr.zone;
+	}
+	memcpy(u->pool, b, sizeof(u->pool));
+	u->water[1] = g_ao.level;
+	if (!g_pbr.surface.unlifted)
+		u->water[1] -= fmaxf(g_fxs.water_lift, 0);
+}
+
+/*
  * Scene done (gfx_scene_done): make this frame's AO from the zone's depth,
  * before post effects.
  */
@@ -492,6 +572,8 @@ static void ao_make(GfxTex *color)
 		u.tp[0] = 0.08f, u.tp[1] = same ? 1.0f : 0.0f,
 		u.tp[2] = (float)(g_ao.frame++ & 63), u.tp[3] = 16.0f;
 		memcpy(u.iv, iv, 64);
+		if (g_ao.grounding && !rays)
+			ao_water(&u);
 		memcpy(u.pvp, g_ao.made_vp, 64);
 		MTLComputePassDescriptor *cp =
 			[MTLComputePassDescriptor computePassDescriptor];

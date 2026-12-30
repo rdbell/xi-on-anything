@@ -1,8 +1,40 @@
 /*
- * Metal ambient occlusion helpers. gfx_ao_metal.inc uses AO_CONTACT_MSL
- * while tracing. The zone and character shaders read the result with AO_MSL.
+ * Metal ambient occlusion helpers for gfx_ao_metal.inc. The zone and
+ * character shaders read the result with AO_MSL.
  */
 #pragma once
+
+/*
+ * The wider horizon needs support from two samples along the same ray.
+ * A step toward the eye is likely a foreground cutout. Fade it quickly.
+ * Give a vertical rise half the weight of horizontal distance so the
+ * foot of a tall object casts a broader shadow. Exclude overhead leaves.
+ */
+#define AO_GROUNDING_MSL                                                     \
+	"constant bool k_grounding [[function_constant(1)]];\n"              \
+	"static float ao_dry(float3 p, float4 box, float2 water) {\n"        \
+	"  float2 edge = max(box.xy - p.xz, p.xz - box.zw);\n"               \
+	"  float bank = smoothstep(.1, .5, max(edge.x, edge.y));\n"          \
+	"  float2 dry = smoothstep(.28, .52, water - p.y);\n"                \
+	"  return dry.x * max(bank, dry.y);\n"                               \
+	"}\n"                                                                \
+	"static float ao_rise(float3 d, float l, float3 up,\n"               \
+	"                     float3 n, float radius) {\n"                   \
+	"  float y = dot(d, up);\n"                                          \
+	"  float h = min(y, dot(d, n) + .10 * l);\n"                         \
+	"  float arc = smoothstep(.17, .50, (h - .024) / l);\n"              \
+	"  float front = smoothstep(-.27, -.04, d.z);\n"                     \
+	"  float span = max(0., l * l - .75 * y * y) / (radius * radius);\n" \
+	"  float soft = saturate(1. - span);\n"                              \
+	"  float tight = saturate(1. - 14. * span);\n"                       \
+	"  return arc * front * (.78 * soft * soft + .22 * tight);\n"        \
+	"}\n"                                                                \
+	"static float ao_ground(float shade, float ground, float dry,\n"     \
+	"                       float z, float height) {\n"                  \
+	"  float near = 1. - smoothstep(18., 36., z);\n"                     \
+	"  float below = smoothstep(0., .45, -height);\n"                    \
+	"  return 1. - .56 * shade * ground * dry * near * below;\n"         \
+	"}\n"
 
 /*
  * A blocker must rise above both the ground and the local slope. Give
