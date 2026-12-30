@@ -7222,6 +7222,7 @@ static const char WORLD_MSL[] =
 	"constant bool k_lamp_pool [[function_constant(20)]];\n"
 	"constant bool k_lamp_atmosphere [[function_constant(24)]];\n"
 	"constant bool k_sun_wall [[function_constant(22)]];\n"
+	"constant bool k_sun_depth [[function_constant(25)]];\n"
 	"constant bool k_understory [[function_constant(19)]];\n"
 	"constant bool k_lamps [[function_constant(6)]];\n"
 	"constant int k_soft [[function_constant(7)]];\n" /* sh_variant */
@@ -7337,7 +7338,32 @@ static const char WORLD_MSL[] =
 	"struct VI { float3 pos [[attribute(0)]]; float3 nrm [[attribute(1)]]; float4 col [[attribute(2)]]; float2 uv [[attribute(3)]]; };\n"
 	"struct VO { float4 pos [[position]]; float2 uv; float4 col; float3 sun; float3 wpos; float3 nrm; float z;\n"
 	"            float4 fog [[flat]]; float3 fog_col [[flat]]; uint inst [[flat]]; float4 gi;\n"
-	"            float4 aop; float3 amb; float3 lmp; float2 blade; };\n"
+	"            float4 aop; float3 amb; float3 lmp; float2 blade;\n"
+	"            half4 air [[function_constant(k_sun_depth)]]; };\n"
+	/* Only the first light follows the sun. The moon can be overhead. */
+	"static half4 sun_depth(constant WI& w, float3 ray, float3 n) {\n"
+	"  if (w.sun_dir.w != 1. || w.fog.w > 0. || w.sun_col.g <= .25)\n"
+	"    return 0.;\n"
+	"  float day = smoothstep(.25,.86,w.sun_col.g);\n"
+	"  float d = length(ray);\n"
+	"  float3 v = ray/max(d,.001);\n"
+	"  float3 l = w.sun_dir.xyz;\n"
+	"  float low = 1.-smoothstep(.15,.65,-l.y);\n"
+	"  float toward = saturate(dot(v,l));\n"
+	"  float level = saturate(1.-2.*v.y*v.y);\n"
+	"  float far = mix(smoothstep(8.,26.,d),\n"
+	"                  smoothstep(16.,64.,d),.68)*level;\n"
+	"  float3 sky = w.fog_col.rgb*float3(1.32,1.65,2.15);\n"
+	"  float3 warm = w.sun_col.rgb*float3(1.,.78,.52);\n"
+	"  float3 air = mix(sky,warm,.18+.55*low+.24*toward);\n"
+	"  float scatter = far*(.058+.027*toward*toward);\n"
+	"  float ground = k_atest ? 0. : smoothstep(.55,.85,-n.y);\n"
+	"  scatter *= 1.-ground*(1.-smoothstep(18.,36.,d));\n"
+	"  float edge = 1.-saturate(abs(dot(n,v)));\n"
+	"  float rim = edge*edge*saturate(dot(n,l))*(1.-ground);\n"
+	"  rim *= .10*smoothstep(5.,11.,d)*(1.-far);\n"
+	"  return half4(day*float4(air*scatter,rim));\n"
+	"}\n"
 	/*
 	 * D3D's fixed function with COLORVERTEX: the vertex color is the
 	 * diffuse and ambient reflectance, no specular. saturate(vc * (ambient
@@ -7565,6 +7591,8 @@ static const char WORLD_MSL[] =
 	"  o.wpos = wp.xyz;\n"
 	"  o.nrm = n;\n"
 	"  o.inst = D.inst;\n"
+	"  if (k_sun_depth && k_shadow)\n"
+	"    o.air = sun_depth(in,wp.xyz-S.cam.xyz,n);\n"
 	"  o.fog = in.fog;\n"
 	"  o.fog_col = in.fog_col.rgb;\n"
 	"  o.col = v.col, o.sun = float3(0.0), o.gi = float4(0.0, 0.0, 0.0, 1.0), o.amb = float3(0.0), o.lmp = float3(0.0);\n"
@@ -7767,6 +7795,16 @@ static const char WORLD_MSL[] =
 	"    rgb = min(rgb, 0.75) + hi / (1.0 + 4.0 * hi);\n"
 	"  }\n"
 	"  float4 o = float4(rgb, alpha);\n" PBR_WORLD_MSL
+	"  if (k_sun_depth && k_pbr && dome.top.w > 0. && !r.water) {\n"
+	"    half rough = use_pbr ? half(r.rough) : (thin ? .55h : .84h);\n"
+	"    half rim = i.air.w*half(shv)*(1.h-rough);\n"
+	"    half3 rgb = half3(o.rgb);\n"
+	"    half y = dot(rgb,half3(.25h,.65h,.10h));\n"
+	"    half gain = saturate((y-.09h)*6.25h)*saturate(i.z*.25h-1.h);\n"
+	"    half3 light = .84h+.32h*half3(dome.horizon.rgb);\n"
+	"    half3 lift = i.air.rgb*light+half3(1.h,.78h,.49h)*rim;\n"
+	"    o.rgb += float3(gain*saturate(1.h-rgb)*lift);\n"
+	"  }\n"
 	"  o.rgb *= 1.+bark;\n"
 	"  if (k_canopy && i.blade.y >= 0.)\n"
 	"    o.rgb = blade_tint(i.blade,o.rgb);\n"
@@ -8895,6 +8933,13 @@ static void world_start(ScenePipe *e)
 		bool sun_wall = pbr && !ba && sun && atoi(sun);
 
 		[fc setConstantValue:&sun_wall type:MTLDataTypeBool atIndex:22];
+		const char *air = getenv("FFXI_SUN_DEPTH");
+		bool sun_depth = pbr && bs && !(k & 4) && air &&
+				 !strcmp(air, "1");
+
+		[fc setConstantValue:&sun_depth
+				type:MTLDataTypeBool
+			     atIndex:25];
 		bool canopy = (k & WK_CANOPY) != 0;
 		bool simple = (k & WK_SIMPLE) != 0;
 		const char *depth_env = getenv("FFXI_PBR_CANOPY_DEPTH");
