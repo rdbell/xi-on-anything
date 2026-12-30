@@ -6,6 +6,13 @@
 /* Store the bend stream first so the floats stay aligned. */
 #define CANOPY_STRIDE (sizeof(simd_float4) + sizeof(struct canopy_vertex))
 
+static int canopy_backlight_on(void)
+{
+	const char *setting = getenv("FFXI_CANOPY_BACKLIGHT");
+
+	return setting && atoi(setting);
+}
+
 /*
  * A few sheets cover most of the forest. Read each shared texture once
  * to avoid emitting a branch for every hole between leaves.
@@ -439,3 +446,46 @@ static uint32_t canopy_draw(id<MTLRenderCommandEncoder> e,
 	}
 	return drawn;
 }
+
+/*
+ * Solid leaf texels alternate between 7 and 8 in the four-bit alpha mask.
+ * Use the nearby gaps to soften the leaf side of each cutout. The painted
+ * holes, the depth buffer and the shadow casters keep the same coverage.
+ */
+#define CANOPY_BACKLIGHT_MSL                                                 \
+	"  if (k_backlight && k_pbr) {\n"                                    \
+	"    constant WI& wi = I[i.inst];\n"                                 \
+	"    float2 f = fract(i.uv);\n"                                      \
+	"    bool tips = f.x >= .75 && f.y < .25;\n"                         \
+	"    bool moss = f.x < .5 && f.y < .25;\n"                           \
+	"    bool roof = !k_simple && !(M.flags & 8192u);\n"                 \
+	"    float3 L = wi.sun_dir.xyz;\n"                                   \
+	"    float3 V = normalize(M.camera.xyz-i.wpos);\n"                   \
+	"    float through = saturate(-dot(V,L));\n"                         \
+	"    float above = smoothstep(.02,.35,V.y);\n"                       \
+	"    float nl = abs(dot(normalize(N),L));\n"                         \
+	"    float wrap = (.38+.62*nl)*(.52+.48*through*through);\n"         \
+	"    float day = smoothstep(.5,.95,wi.sun_col.r);\n"                 \
+	"    float green = smoothstep(.0,.045,tx.g-max(tx.r,tx.b));\n"       \
+	"    float leaf = roof ? 1. : green*above;\n"                        \
+	"    if (M.limbs && !tips && !moss) leaf = 0.;\n"                    \
+	"    float edge = 1.-smoothstep(.12,.48,tx.a);\n"                    \
+	"    float2 d = 1.5/float2(orig.get_width(),orig.get_height());\n"   \
+	"    float2 x = float2(d.x,0.), y = float2(0.,d.y);\n"               \
+	"    float cover = orig.sample(s,i.uv+x,level(0)).a\n"               \
+	"                + orig.sample(s,i.uv-x,level(0)).a\n"               \
+	"                + orig.sample(s,i.uv+y,level(0)).a\n"               \
+	"                + orig.sample(s,i.uv-y,level(0)).a;\n"              \
+	"    float open = 1.-smoothstep(.45,2.,cover);\n"                    \
+	"    float sky = .46*edge + (roof ? .85 : .32)*open;\n"              \
+	"    float direct = wrap*(roof ? .72 : .32*shv);\n"                  \
+	"    float3 tint = mix(tx.rgb,float3(tx.g),.35)*float3(1.,1.,.7);\n" \
+	"    float3 sun = pbr_linear(tint*wi.sun_col.rgb)*direct;\n"         \
+	"    float3 fill = pbr_linear(tint*wi.ambient.rgb*3.)*sky;\n"        \
+	"    float3 light = sun+fill;\n"                                     \
+	"    float3 Y = float3(.2126,.7152,.0722);\n"                        \
+	"    float cap = .035;\n"                                            \
+	"    light *= day/(1.+dot(light,Y)/cap);\n"                          \
+	"    float3 lit = pow(pbr_linear(o.rgb)+light,float3(1./2.2));\n"    \
+	"    o.rgb = mix(o.rgb,lit,leaf);\n"                                 \
+	"  }\n"

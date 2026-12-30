@@ -1,4 +1,4 @@
-/* Test the Metal canopy geometry on the CPU without creating a device. */
+/* Test canopy geometry and light selection without a Metal device. */
 #include <math.h>
 #include <stdint.h>
 #include <stdio.h>
@@ -26,6 +26,36 @@ static const struct canopy_vertex sheet[] = {
 static const float box[] = { 0, 0, 1, 1 };
 static const uint8_t opaque[] = { 255 };
 static struct canopy_vertex roots[CANOPY_ROOTS];
+
+static void test_backlight(void)
+{
+	const uint64_t roof = 0x5705f111f52b647cull;
+	const uint64_t fir = 0xc8c89b7359fb867dull;
+	uint32_t cut = GFX_WORLD_ATEST;
+	struct GfxWorldInst light = {
+		.sun_dir = { 0, -1, 0, 1 },
+		.sun_col = { 1, 1, 1, 1 },
+	};
+
+	CHECK(canopy_backlit(123, roof, cut, &light));
+	CHECK(canopy_backlit(104, fir, cut | GFX_WORLD_TWOSIDED, &light));
+	CHECK(!canopy_backlit(104, roof, cut, &light));
+	CHECK(!canopy_backlit(123, fir, cut, &light));
+	CHECK(!canopy_backlit(241, fir, cut, &light));
+	CHECK(!canopy_backlit(123, 0, cut, &light));
+	CHECK(!canopy_backlit(123, roof, 0, &light));
+	CHECK(!canopy_backlit(104, fir, cut | GFX_WORLD_BLEND, &light));
+	light.sun_dir[3] = 0;
+	CHECK(!canopy_backlit(123, roof, cut, &light));
+	light.sun_dir[3] = 1;
+	light.sun_dir[1] = .7f;
+	CHECK(!canopy_backlit(104, fir, cut, &light));
+	light.sun_dir[1] = -1;
+	light.sun_col[0] = .415f;
+	light.sun_col[1] = .432f;
+	light.sun_col[2] = .535f;
+	CHECK(!canopy_backlit(123, roof, cut, &light));
+}
 
 static void check_vertex(const struct canopy_vertex *p, int root)
 {
@@ -322,6 +352,7 @@ int main(void)
 		test_surface(steps[i], 1);
 	}
 	test_seeds();
+	test_backlight();
 	test_attachment();
 	test_frond_taper();
 	test_bounds();

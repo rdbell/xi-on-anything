@@ -3,7 +3,25 @@
 
 #include <simd/simd.h>
 
+#include "../gfx.h"
+
 #define CANOPY_ROOTS 24576
+
+/* The fixed overhead light still points up at night in Yuhtunga. */
+static inline int canopy_backlit(uint32_t zone, uint64_t sheet, uint32_t flags,
+				 const struct GfxWorldInst *light)
+{
+	if (!(flags & GFX_WORLD_ATEST) || (flags & GFX_WORLD_BLEND) ||
+	    light->sun_dir[3] <= 0 || light->sun_dir[1] >= 0 ||
+	    light->sun_col[0] <= .5f)
+		return 0;
+	if (zone == 123)
+		return sheet == 0x5705f111f52b647cull ||
+		       sheet == 0x3d0777ebdf090f1dull ||
+		       sheet == 0x2ee986fcf41c1373ull;
+	return zone == 104 && (sheet == 0xc8c89b7359fb867dull ||
+			       sheet == 0x53c9ced168c3f15bull);
+}
 
 struct canopy_vertex {
 	float pos[3], nrm[3];

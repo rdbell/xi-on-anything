@@ -7185,6 +7185,7 @@ static const char WORLD_MSL[] =
 	"constant bool k_canopy [[function_constant(12)]];\n"
 	"constant bool k_simple [[function_constant(13)]];\n"
 	"constant bool k_canopy_depth [[function_constant(14)]];\n"
+	"constant bool k_backlight [[function_constant(23)]];\n"
 	"constant bool k_wall_contact [[function_constant(15)]];\n"
 	"constant bool k_crowns [[function_constant(18)]];\n"
 	"constant bool k_limbs [[function_constant(16)]];\n"
@@ -7829,8 +7830,7 @@ static const char WORLD_MSL[] =
 	"        fade *= smoothstep(.6,1.6,reach);\n"
 	"    }\n"
 	"    o.rgb *= 1.+fade*clamp(light,-.42,.33);\n"
-	"  }\n"
-	"  if (k_crowns) {\n"
+	"  }\n" CANOPY_BACKLIGHT_MSL "  if (k_crowns) {\n"
 	"    float3 tone = mix(float3(.94,.98,1.06),float3(1.05,1.02,.92),\n"
 	"                      i.blade.y);\n"
 	"    float3 gain = i.blade.x*tone-1.;\n"
@@ -8217,6 +8217,7 @@ static ScenePipe *scene_pipe_find(ScenePipe *v, uint32_t n, uint64_t key)
 #define WK_CROWNS (1ull << 58)
 /* Other zones keep the plain shader, so their frames stay exact. */
 #define WK_UNDERSTORY (1ull << 57)
+#define WK_BACKLIGHT (1ull << 56)
 
 /*
  * Both keys have five effect bits after the fixed draw state. A fallback
@@ -8226,9 +8227,9 @@ static id<MTLRenderPipelineState> scene_pipe_near(ScenePipe *v, uint32_t n,
 						  uint64_t key, int fixed)
 {
 	uint64_t same = ((1ull << fixed) - 1) | WK_CANOPY;
-	uint64_t unbound =
-		((31ull << fixed) | WK_SIMPLE | WK_CROWNS | WK_UNDERSTORY) &
-		~key;
+	uint64_t unbound = ((31ull << fixed) | WK_SIMPLE | WK_CROWNS |
+			    WK_UNDERSTORY | WK_BACKLIGHT) &
+			   ~key;
 	void *best = NULL;
 	int score = -1;
 
@@ -8774,6 +8775,7 @@ static void world_start(ScenePipe *e)
 		bool simple = (k & WK_SIMPLE) != 0;
 		const char *depth_env = getenv("FFXI_PBR_CANOPY_DEPTH");
 		bool canopy_depth = depth_env && atoi(depth_env);
+		bool backlight = (k & WK_BACKLIGHT) != 0;
 		const char *wall = getenv("FFXI_SHADOW_WALL_CONTACT");
 		bool contact = pbr && !ba && wall && atoi(wall);
 
@@ -8782,6 +8784,9 @@ static void world_start(ScenePipe *e)
 		[fc setConstantValue:&canopy_depth
 				type:MTLDataTypeBool
 			     atIndex:14];
+		[fc setConstantValue:&backlight
+				type:MTLDataTypeBool
+			     atIndex:23];
 		[fc setConstantValue:&contact type:MTLDataTypeBool atIndex:15];
 		bool crowns = (k & WK_CROWNS) != 0;
 
@@ -9373,6 +9378,8 @@ static int world_draw(const GfxWorldFrame *f, int door)
 		float lod_bias = rt_upscaled() ? g_up.bias : 0.0f;
 		if (lamps && !door)
 			lamp_zone_collect(f);
+		int backlight = pixel && !door && g_pbr.have_view &&
+				canopy_backlight_on();
 		id<MTLRenderPipelineState> cur = nil;
 		id<MTLDepthStencilState> curds = nil;
 		int cull = -1, bias = INT_MIN;
@@ -9434,13 +9441,18 @@ static int world_draw(const GfxWorldFrame *f, int door)
 			else
 				[g_enc setFragmentTexture:it->tex->view
 						  atIndex:0];
+			uint64_t variant = pixel && simple ? WK_SIMPLE : 0;
+
+			if (pixel && m && crown_enabled(it))
+				variant |= WK_CROWNS;
+			if (backlight && m &&
+			    canopy_backlit(g_pbr.zone, it->tex->pbr_hash,
+					   it->flags, f->inst + it->inst))
+				variant |= WK_BACKLIGHT;
 			id<MTLRenderPipelineState> p = world_pipeline(
 				pixel, (it->flags & GFX_WORLD_ATEST) != 0,
 				blend, shadow, gi, ao, spec, lamps, cf, df, sf,
-				(pixel && simple ? WK_SIMPLE : 0) |
-					(pixel && m && crown_enabled(it) ?
-						 WK_CROWNS :
-						 0));
+				variant);
 			if (!p)
 				continue;
 			if (p != cur)
