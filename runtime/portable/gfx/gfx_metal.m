@@ -6959,7 +6959,7 @@ static void water_bind(void)
 	"                       constant float4x4* SMM,\n"                                                                                                                              \
 	"                       float3 Ps, bool soft, float3 V = 0.,\n"                                                                                                                 \
 	"                       float a2 = 0., float3 f0 = 0.,\n"                                                                                                                       \
-	"                       float pool = 0.) {\n"                                                                                                                                   \
+	"                       float pool = 0., bool atmosphere = false) {\n"                                                                                                          \
 	"  LampLobes out = {};\n"                                                                                                                                                       \
 	"  int2 t = int2((fp - U.vp.xy) / 64.0);\n"                                                                                                                                     \
 	"  if (any(t < 0) || t.x >= int(U.t.x) || t.y >= int(U.t.y)) return out;\n"                                                                                                     \
@@ -6971,6 +6971,20 @@ static void water_bind(void)
 	"    float d = length(v), q = d / l.pos.w;\n"                                                                                                                                   \
 	"    if (q >= 1.0) continue;\n"                                                                                                                                                 \
 	"    float w = saturate(1.0 - q * q * q * q);\n"                                                                                                                                \
+	"    if (atmosphere && l.col.w > 0.) {\n"                                                                                                                                       \
+	"      if (a2 > 0.) {\n"                                                                                                                                                        \
+	"        float3 dir = v / max(d, .01);\n"                                                                                                                                       \
+	"        float facing = saturate((dot(N, dir) + .42) / 1.42);\n"                                                                                                                \
+	"        float front = smoothstep(-1.8, -.45, dot(v.xz, l.att.xy));\n"                                                                                                          \
+	"        float falloff = w * w / (1.8 + d * d);\n"                                                                                                                              \
+	"        float down = saturate(-dir.y) * saturate(-N.y);\n"                                                                                                                     \
+	"        float spill = l.col.w * facing * falloff * (1. + 1.5 * down);\n"                                                                                                       \
+	"        float mask = front * smoothstep(.16, .32, d);\n"                                                                                                                       \
+	"        out.diffuse += float3(1., .42, .09) * spill * mask;\n"                                                                                                                 \
+	"        out.fire = max(out.fire, mask * w);\n"                                                                                                                                 \
+	"      }\n"                                                                                                                                                                     \
+	"      continue;\n"                                                                                                                                                             \
+	"    }\n"                                                                                                                                                                       \
 	"    float at = w * w / max(l.att.x + l.att.y * d + l.att.z * d * d, 1e-3);\n"                                                                                                  \
 	"    float fire = smoothstep(.05, .35, l.col.r - 1.5 * l.col.b);\n"                                                                                                             \
 	"    /* Y points down. Limit overlap on the path below warm lamps. */\n"                                                                                                        \
@@ -6992,6 +7006,14 @@ static void water_bind(void)
 	"      float gain = 4.5 * at / ((1. + .87 * at) * max(1., l.col.r));\n"                                                                                                         \
 	"      float3 flux = tint * (sh * gain);\n"                                                                                                                                     \
 	"      out.diffuse += flux * nl;\n"                                                                                                                                             \
+	"      if (atmosphere && l.col.w < 0.) {\n"                                                                                                                                     \
+	"        float edge = smoothstep(1.7, 2.7, d) * fire;\n"                                                                                                                        \
+	"        float wrap = (1. - nl) * smoothstep(0., .25, nl);\n"                                                                                                                   \
+	"        float below = saturate(-N.y) * saturate(-Ld.y);\n"                                                                                                                     \
+	"        float warm = edge * (.25 * wrap + .55 * below * nl * nl);\n"                                                                                                           \
+	"        out.diffuse += flux * float3(1., .52, .18) * warm *\n"                                                                                                                 \
+	"                       (1. - smoothstep(.4, .75, q));\n"                                                                                                                       \
+	"      }\n"                                                                                                                                                                     \
 	"      float3 H = normalize(V + Ld);\n"                                                                                                                                         \
 	"      float3 F = f0 + (1. - f0) * pow(1. - saturate(dot(V, H)), 5.);\n"                                                                                                        \
 	"      float w2 = clamp(a2 + .003 / max(.0625, d * d), .002, 1.);\n"                                                                                                            \
@@ -7198,6 +7220,7 @@ static const char WORLD_MSL[] =
 	"constant bool k_ao [[function_constant(4)]];\n"
 	"constant bool k_spec [[function_constant(5)]];\n"
 	"constant bool k_lamp_pool [[function_constant(20)]];\n"
+	"constant bool k_lamp_atmosphere [[function_constant(24)]];\n"
 	"constant bool k_sun_wall [[function_constant(22)]];\n"
 	"constant bool k_understory [[function_constant(19)]];\n"
 	"constant bool k_lamps [[function_constant(6)]];\n"
@@ -7666,7 +7689,7 @@ static const char WORLD_MSL[] =
 	"    lobes = lamp_light(LUc, LS, TL, i.pos.xy, i.wpos, normalize(N),\n"
 	"                       ld, la, lsm, zlsm, lsmm, i.wpos, true,\n"
 	"                       r.v, lamp_mix > 0. ? r.a2 : 0., r.f0,\n"
-	"                       k_lamp_pool ? lamp_mix : 0.);\n"
+	"                       k_lamp_pool ? lamp_mix : 0., k_lamp_atmosphere);\n"
 	"    lamp_mix *= lobes.fire;\n"
 	"    if (lamp_mix > 0.)\n"
 	"      lobes.diffuse += pow(max(la, 0.), float3(1.6)) * 2.4;\n"
@@ -8402,6 +8425,8 @@ static int world_init(void)
 static struct {
 	GfxWorldLight l[256];
 	uint32_t n;
+	GfxWorldLight fixtures[256];
+	uint32_t nfixtures;
 	uint64_t set, binned; /* the frames they were set, binned */
 	/* the lamps (LL), the tiles (32 ushort each: count, indices) */
 	id<MTLBuffer> lb, tb;
@@ -8437,8 +8462,21 @@ static struct {
 	uint64_t zc_serial;
 } g_lamps;
 
+static bool lamp_atmosphere(void)
+{
+	static int on = -1;
+
+	if (on < 0) {
+		const char *value = getenv("FFXI_LAMP_ATMOSPHERE");
+
+		on = value && !strcmp(value, "1");
+	}
+	return on;
+}
+
 static void lamp_zone_reset(void)
 {
+	g_lamps.nfixtures = 0;
 	/* The collected items borrow buffers from the current zone. */
 	g_lamps.nzi = g_lamps.nzw = 0;
 	memset(g_lamps.z_at, 0, sizeof g_lamps.z_at);
@@ -8468,6 +8506,68 @@ void gfx_lamps(const GfxWorldLight *l, uint32_t n)
 	g_lamps.n = n, g_lamps.set = g_serial;
 }
 
+/*
+ * San d'Oria's wall lamps have lit glass but no point light. In Bastok
+ * the lamp is inside the shop. Anchor its spill at the shuttered door.
+ * Keep the placements when they leave the view. Local Z points inside.
+ */
+static void lamp_fixtures(const GfxWorldFrame *f)
+{
+	bool shop = g_pbr.zone == 235;
+
+	if ((!shop && g_pbr.zone != 230) || !g_pbr.lamps || g_pbr.cfg.nlights ||
+	    !g_lamps.n || !lamp_atmosphere())
+		return;
+	uint64_t mesh = shop ? 0xf55fc07247c9de5eull : 0xaeb08823743e08c8ull;
+
+	for (uint32_t i = 0; i < f->nitem && g_lamps.nfixtures < 256; i++) {
+		const GfxWorldItem *it = &f->item[i];
+
+		if (it->mesh_hash != mesh)
+			continue;
+		const float *m = f->inst[it->inst].world;
+		GfxWorldLight l = { .att = { m[8], m[10] } };
+		float y = it->center[1] + (shop ? 2.3f : -.18f);
+		float z = it->center[2] - (shop ? .55f : .16f);
+
+		for (int j = 0; j < 3; j++)
+			l.pos[j] = m[12 + j] + it->center[0] * m[j] +
+				   y * m[4 + j] + z * m[8 + j];
+		l.pos[3] = shop ? 4.5f : 7.5f;
+		uint32_t j;
+
+		for (j = 0; j < g_lamps.nfixtures; j++)
+			if (!memcmp(l.pos, g_lamps.fixtures[j].pos, 12))
+				break;
+		if (j == g_lamps.nfixtures)
+			g_lamps.fixtures[g_lamps.nfixtures++] = l;
+	}
+}
+
+static float lamp_spill(const GfxWorldLight *fixture)
+{
+	if (g_pbr.zone == 230)
+		return 4.f;
+	/* Only a warm light behind the shutters can reach the entrance. */
+	float spill = 0;
+
+	for (uint32_t i = 0; i < g_lamps.n; i++) {
+		const GfxWorldLight *l = g_lamps.l + i;
+		float x = l->pos[0] - fixture->pos[0];
+		float y = l->pos[1] - fixture->pos[1];
+		float z = l->pos[2] - fixture->pos[2];
+		float depth = x * fixture->att[0] + z * fixture->att[1];
+		float d2 = x * x + y * y + z * z;
+
+		if (depth < 0 || d2 > 100 || depth * depth < .9f * d2)
+			continue;
+		float fire = l->diffuse[0] - 1.5f * l->diffuse[2];
+
+		spill = fmaxf(spill, fire / (1 + l->att[2] * d2));
+	}
+	return fminf(.55f, 4.f * spill);
+}
+
 static void lamps_bin(const float *view, const float *proj,
 		      const uint32_t vp[6])
 {
@@ -8483,13 +8583,18 @@ static void lamps_bin(const float *view, const float *proj,
 		return;
 	float k = fmaxf(g_fxs.scene_lamps, 0.0f),
 	      far2 = g_fxs.scene_lamp_far * g_fxs.scene_lamp_far;
-	float *L = (float *)ring((size_t)g_lamps.n * 64 + 64, 256, &g_lamps.lb,
+	bool town = g_pbr.zone == 230 || g_pbr.zone == 235 || g_pbr.zone == 241;
+	uint32_t count = g_lamps.n + g_lamps.nfixtures;
+	float *L = (float *)ring((size_t)count * 64 + 64, 256, &g_lamps.lb,
 				 &g_lamps.lo);
 	uint16_t *T = (uint16_t *)ring((size_t)tx * ty * 64, 256, &g_lamps.tb,
 				       &g_lamps.to);
 	memset(T, 0, (size_t)tx * ty * 64);
-	for (uint32_t i = 0; i < g_lamps.n; ++i) {
-		const GfxWorldLight *l = &g_lamps.l[i];
+	for (uint32_t i = 0; i < count; ++i) {
+		bool fixture = i >= g_lamps.n;
+		const GfxWorldLight *l =
+			fixture ? &g_lamps.fixtures[i - g_lamps.n] :
+				  &g_lamps.l[i];
 		float *o = L + 16 * i;
 		memcpy(o, l->pos, 16);
 		for (int c = 0; c < 3; ++c)
@@ -8497,7 +8602,8 @@ static void lamps_bin(const float *view, const float *proj,
 			      o[12 + c] = l->ambient[c] * k;
 		memcpy(o + 8, l->att, 16);
 		o[11] = 0.0f;
-		if (g_lamps.sh_serial && g_lamps.sh_serial + 1 == g_serial)
+		if (!fixture && g_lamps.sh_serial &&
+		    g_lamps.sh_serial + 1 == g_serial)
 			for (uint32_t k = 0; k < g_lamps.nsh; ++k) {
 				float ex = l->pos[0] - g_lamps.shpos[k][0],
 				      ey = l->pos[1] - g_lamps.shpos[k][1],
@@ -8509,6 +8615,20 @@ static void lamps_bin(const float *view, const float *proj,
 		float dx = l->pos[0] - g_lamps.cam[0],
 		      dy = l->pos[1] - g_lamps.cam[1],
 		      dz = l->pos[2] - g_lamps.cam[2];
+		/*
+		 * col.w marks town lights with -1. A positive value carries
+		 * fixture spill. Its RGB stays zero for fog and characters.
+		 */
+		o[7] = town ? -1 : 0;
+		if (fixture) {
+			float d = sqrtf(dx * dx + dy * dy + dz * dz);
+
+			if (d >= 32)
+				continue;
+			o[7] = k * fminf(1, (32 - d) / 14) * lamp_spill(l);
+			if (o[7] <= 0)
+				continue;
+		}
 		if (dx * dx + dy * dy + dz * dz >
 		    far2 + r * r + 2.0f * r * sqrtf(far2))
 			continue;
@@ -8755,7 +8875,11 @@ static void world_start(ScenePipe *e)
 		[fc setConstantValue:&bl type:MTLDataTypeBool atIndex:6];
 		const char *pool = getenv("FFXI_PBR_LAMP_POOL");
 		bool lamp_pool = pool && atoi(pool);
+		bool atmosphere = bl && !ba && g_pbr.lamps && lamp_atmosphere();
 
+		[fc setConstantValue:&atmosphere
+				type:MTLDataTypeBool
+			     atIndex:24];
 		[fc setConstantValue:&lamp_pool
 				type:MTLDataTypeBool
 			     atIndex:20];
@@ -9374,6 +9498,8 @@ static int world_draw(const GfxWorldFrame *f, int door)
 		int spec = spec_bind(g_enc, shadow && pixel);
 		if (!door)
 			zone_light(f);
+		if (pixel && !door)
+			lamp_fixtures(f);
 		int lamps = pixel && lamps_bind(g_enc, f->view, f->proj, fa.vp);
 		float lod_bias = rt_upscaled() ? g_up.bias : 0.0f;
 		if (lamps && !door)
