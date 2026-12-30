@@ -1,5 +1,6 @@
 """Test the scene cache, replay route and comparison metrics without Metal."""
 
+import math
 import pathlib
 import plistlib
 import shlex
@@ -80,6 +81,24 @@ class StudioTest(unittest.TestCase):
                 objects, _ = zone.zones.parse_mzb(record)
                 self.assertEqual(objects[0]['mode'], mode)
         self.assertEqual(zone.zones.parse_mzb(record[:-1])[0], [])
+
+    def test_render_placement_keeps_rotation_and_scale(self):
+        # Jeuno streets have unrotated matrices in the collision block.
+        collision = 32 + 100
+        matrix = collision + 32
+        record = bytearray(matrix + 192)
+        struct.pack_into('<II', record, 4, 1, collision)
+        struct.pack_into('<9f', record, 48, 10, 2, 4, 0, math.pi / 2, 0,
+                         -2, 1, 3)
+        struct.pack_into('<II', record, collision + 20, matrix, 1)
+        struct.pack_into('<16f', record, matrix, 1, 0, 0, 0, 0, 1, 0, 0,
+                         0, 0, 1, 0, 10, 2, 4, 1)
+        objects, _ = zone.zones.parse_mzb(record)
+        world = objects[0]['world']
+        point = zone.zones.row_xform_pt(world, (1, 1, 1))
+        for value, expected in zip(point, (13, 3, 6)):
+            self.assertAlmostEqual(value, expected, places=5)
+        self.assertAlmostEqual(zone.zones.mat3_det(world), -6)
 
     def test_compare_counts_pixels_once(self):
         with tempfile.TemporaryDirectory() as root:
