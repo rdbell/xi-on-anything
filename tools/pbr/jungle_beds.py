@@ -27,27 +27,43 @@ _ROUTES = {
         [(-522.8, 158.4, 1.6), (-521, 159.8, 1.4), (-518, 164, 1.9),
          (-527.5, 162.8, 1.8), (-529.4, 165.8, 1.4), (-526, 169, 1.6),
          (-525, 174, 1.8), (-517, 172, 1.8), (-521.5, 163.3, 1.7),
-         (-523.5, 158.5, 1.1), (-529.5, 171, 1.6)]),
+         (-523.5, 158.5, 1.1), (-529.5, 171, 1.6),
+         (-528.6, 161.3, 1.3), (-526, 166.9, 1.8), (-523.4, 171, 1.6),
+         (-519.1, 162, 1.5), (-516.5, 168.6, 2.2),
+         (-527.7, 163.6, .9), (-522.6, 159.6, 1.1)]),
     'fernbank': (
         [(24, 239), (23.6, 244), (21.5, 250), (19, 256), (18, 264)],
-        [(26.7, 243.6, 1.6), (27.8, 247, 2.1), (30.1, 250, 2.3),
+        [(26.9, 244.3, 1.5), (27.8, 247.8, 1.4), (30.1, 250, 2.3),
          (33, 252.8, 2.3), (29.8, 253.4, 1.6),
          (24.6, 252.9, 1.8), (22.4, 254, 1.6), (20.1, 246, 1.3),
          (18.5, 245, 1.8), (14.2, 251, 1.9), (24, 261, 2.5),
          (16.3, 248.7, 1.7), (27.9, 244.4, 1.6), (26.7, 251, 1.3),
-         (32.2, 249.6, 1.6), (28, 249, 1.1)]),
+         (32.2, 249.6, 1.6), (28, 249, 1.1), (25.8, 246.3, .9),
+         (29.3, 246, 1.8), (29.6, 255.7, 2.1), (25.4, 258.1, 1.5),
+         (20.8, 249.8, 1.7), (15.3, 255, 2.1), (12.2, 260, 2.2),
+         (26.5, 243.4, .85), (26.7, 246.8, .9), (17.5, 249.5, 1.3)]),
     'rootbend': (
         [(-500, 199), (-500.4, 205), (-501, 211), (-501, 224)],
-        [(-497, 203, 1.6), (-496.5, 206, 1.4), (-493.3, 209.5, 1.9),
+        [(-497.5, 203.6, 1.4), (-495.7, 206.8, 1.5), (-493.3, 209.5, 1.9),
          (-503.5, 206.3, 1.7), (-507, 207, 2.5), (-505, 215, 2.3),
          (-497, 217, 2.3), (-491, 219, 2.7), (-505, 223, 2.1),
          (-497.1, 202.4, 1.2), (-503.6, 209.2, 1.2),
-         (-506.6, 205.4, 1.2), (-490, 215, 1.8)]),
+         (-506.6, 205.4, 1.2), (-490, 215, 1.8),
+         (-497.4, 205.2, .8), (-497, 211.5, 1.9), (-494.7, 214.1, 2.2),
+         (-503.5, 207.9, 1.6), (-506.3, 211.4, 2.1), (-508, 217.5, 2.2),
+         (-497.7, 202.7, .9), (-503.5, 206.5, 1.2)]),
     'fronds': (
         [(9, 122), (13, 121), (20, 119), (26, 119)],
         [(12.8, 127.9, 1.05), (15.1, 127.5, 1.7), (17.7, 129, 1.8),
          (15.6, 124.7, 1.4), (18.6, 123.2, 1.3), (21.2, 123.5, 1.9),
-         (13.4, 125.0, 1.1), (15, 123.4, .9)]),
+         (13.4, 125.0, 1.1), (15, 123.4, .9), (11.5, 128.8, 1.6),
+         (12.7, 126.1, 1.2), (19, 126, 1.6), (22.5, 122.3, 1.6),
+         (24.9, 124, 2.1), (27.3, 126.1, 1.8)]),
+    'palms': (
+        [(365, 247), (380, 233), (389, 218), (391, 197)],
+        [(380.2, 247.4, 1.4), (387.2, 244.8, 1.4), (402.6, 248.3, 1.25),
+         (410.5, 246.6, 1.5), (413.5, 239.2, 1.4), (402.7, 214.7, 1.6),
+         (400.7, 211.7, 1.3), (398.7, 202.5, 1.6)]),
 }
 
 # The fern, split leaf and palm use separate strips of one atlas.
@@ -80,6 +96,8 @@ def leaf_sheet(textures):
 class Bank(beds.Terrain):
     """Check entire blades against roots that lean over the ground."""
 
+    bounds = None
+
     def _occupy(self, rows):
         self.bounds = rows.min(1), rows.max(1)
         self.corners = rows[:, 0]
@@ -89,6 +107,8 @@ class Bank(beds.Terrain):
 
     def crosses_prop(self, points):
         """Reject a blade if it spans a nearby triangle's plane."""
+        if self.bounds is None:
+            return False
         low, high = self.bounds
         near = ((low <= points.max(0)).all(1) &
                 (high >= points.min(0)).all(1))
@@ -99,9 +119,20 @@ class Bank(beds.Terrain):
         return ((sides.min(1) < 0) & (sides.max(1) > 0)).any()
 
 
-def terrain(source, groups):
+def _palm_floor(collision):
+    """Use the walkable shelf where the palm clearing lacks floor meshes."""
+    rows = np.asarray(collision).reshape(-1, 3, 3)
+    low, high = rows.min(1), rows.max(1)
+    shelf = rows[((low >= [380, 20, 192]) & (high <= [420, 22, 252])).all(1)]
+    points = [(p,) for p in shelf.reshape(-1, 3)]
+    faces = np.arange(len(points)).reshape(-1, 3).tolist()
+    return {'subs': [{'tex_key': ('model', 'kusa'), 'flags': 0,
+                      'verts': points, 'tris': faces}]}
+
+
+def terrain(source, groups, *, palms=False):
     """Use the visible floor for height and reserve space around props."""
-    objects, models, textures, _ = source
+    objects, models, textures, collision = source
     centers = np.array(groups)[:, :2]
     center = (centers.min(0) + centers.max(0)) / 2
     radius = np.max(abs(centers - center)) + 5
@@ -119,10 +150,13 @@ def terrain(source, groups):
     solid = {name: {'subs': [sub for sub in model['subs']
                              if not sub['flags'] & 0x8000]}
              for name, model in models.items()}
+    if palms:
+        solid['shelf'] = _palm_floor(collision)
+        nearby.append(dict(name='shelf', world=np.eye(4).ravel()))
     ground = Bank((nearby, solid, tags, None), center, radius)
     # Some cutouts have placements but no decoded triangles.
     for obj in nearby:
-        if obj['name'] not in models:
+        if obj['name'] not in solid:
             x, y, z = obj['world'][12:15]
             soil, _ = ground.height([x], [z])
             if abs(y - soil[0]) < 1:
@@ -157,10 +191,11 @@ def root_at(ground, point, size):
     return np.array([x, soil[0] + .07 * size, z])
 
 
-def blade(root, angle, length, spread, kind, twist):
-    """Curve a folded blade from a narrow stem to a hanging tip."""
-    t = np.linspace(0., 1., 4)[:, None]
-    side = np.array([-.5, 0., .5])
+def blade(root, angle, length, spread, kind, twist, *, sparse=False):
+    """Curve a single strip from a narrow stem to a hanging tip."""
+    t = np.array([0., .6, 1.]) if sparse else np.linspace(0., 1., 4)
+    t = t[:, None]
+    side = np.array([-.5, .5])
     ahead = np.array([math.cos(angle), 0., math.sin(angle)])
     across = np.array([-math.sin(angle), 0., math.cos(angle)])
     up = np.array([0., -1., 0.])
@@ -171,7 +206,7 @@ def blade(root, angle, length, spread, kind, twist):
     # Crop the transparent corners above the last pair of leaflets.
     taper = np.minimum(1., 2.46 - 2 * t)
     width *= taper
-    fold = width * (.21 * abs(side) + twist * side * t)
+    fold = width * twist * side * t
     points = (spine[:, None] + (width * side)[..., None] * across +
               fold[..., None] * up)
     normals = (up + (1.32 * t - .71)[..., None] * ahead -
@@ -182,8 +217,8 @@ def blade(root, angle, length, spread, kind, twist):
     return points, normals, u, np.broadcast_to(1 - t, u.shape)
 
 
-def _plant(mesh, ground, root, size, kind, rng):
-    count = rng.integers(7, 10)
+def _plant(mesh, ground, root, size, kind, rng, *, sparse=False):
+    count = rng.integers(5, 8) if sparse or size < .8 else rng.integers(7, 10)
     # The upper ridges sit under dense canopy. Give their leaves a
     # paler green than the exposed banks below.
     shade = np.clip(-root[1] / 5., 0., 1.)
@@ -193,7 +228,8 @@ def _plant(mesh, ground, root, size, kind, rng):
         angle = start + i * 2.4 + rng.uniform(-.22, .22)
         length = size * rng.uniform(.78, 1.13)
         spread = .61 - .4 * i / count + rng.uniform(-.055, .055)
-        leaf = blade(root, angle, length, spread, kind, rng.uniform(-.3, .3))
+        leaf = blade(root, angle, length, spread, kind, rng.uniform(-.3, .3),
+                     sparse=sparse)
         points = leaf[0]
         tint = min(1., tone * rng.uniform(.77, 1.18) * (.82 + .29 * i / count))
         if (ground.crosses_prop(points.reshape(-1, 3)) or
@@ -208,41 +244,56 @@ def _plant(mesh, ground, root, size, kind, rng):
             mesh.verts[j] = p, n, (tint, tint, tint, 1.), uv
 
 
-def grow(ground, trail, groups, rng):
+def _clump(x, z, radius, rng, palms):
+    """Vary the length and width of patches, with a taller center."""
+    start = rng.uniform(0, math.tau)
+    axis = np.array([math.cos(start), math.sin(start)])
+    across = np.array([-axis[1], axis[0]]) * rng.uniform(.5, 1.)
+    scale = rng.uniform(.85, 1.3) * (1.35 if palms else 1.)
+    spacing = .62 if palms else .35
+    for i in range(int((radius / spacing)**2)):
+        away = rng.random()**.65 if i else 0.
+        angle = rng.uniform(0, math.tau)
+        direction = axis * math.cos(angle) + across * math.sin(angle)
+        point = np.array([x, z]) + radius * away * direction
+        size = scale * rng.uniform(.85, 1.4) * (1 - .54 * away)
+        yield point, size
+
+
+def grow(ground, trail, groups, rng, *, palms=False):
     """Scatter smaller crowns around each group and leave the trail open."""
     mesh = beds._Mesh()  # pylint: disable=protected-access
     planted = []
-    for x, z, radius in groups:
-        start = rng.uniform(0, math.tau)
-        for i in range(int((radius / .42)**2)):
-            away = .42 * math.sqrt(i)
-            angle = start + i * 2.4 + rng.uniform(-.13, .13)
-            point = np.array([x, z]) + away * np.array(
-                [math.cos(angle), math.sin(angle)])
-            size = rng.uniform(.9, 1.4) * (1 - .46 * away / radius)
+    for group in groups:
+        for point, size in _clump(*group, rng, palms):
+            if not ground.clear(*point, 3) and rng.random() < .3:
+                size = min(2.1, size * 1.5)
             if (trail_distance(point, trail) < 1.06 + .96 * size or
-                    any(math.dist(point, p) < .42 for p in planted)):
+                    any(math.dist(point, p) < .22 * (size + other)
+                        for p, other in planted)):
                 continue
             root = root_at(ground, point, size)
             if root is None:
                 continue
-            kind = rng.choice(3, p=[.38, .36, .26])
+            mix = [.64, .12, .24] if size > 1.15 else [.38, .36, .26]
+            kind = rng.choice(3, p=mix)
             before = len(mesh.tris)
-            _plant(mesh, ground, root, size, kind, rng)
+            _plant(mesh, ground, root, size, kind, rng, sparse=palms)
             if len(mesh.tris) > before:
-                planted.append(point)
+                planted.append((point, size))
     return mesh, len(planted)
 
 
 def build(source):
-    """Share one cutout atlas across the four banks."""
+    """Share one cutout atlas across the banks and clearing."""
     # pylint: disable-next=protected-access
     sheet = beds._png(leaf_sheet(source[2]))
     prims = []
     for index, (name, (trail, groups)) in enumerate(_ROUTES.items()):
-        ground = terrain(source, groups)
+        palms = name == 'palms'
+        ground = terrain(source, groups, palms=palms)
         rng = np.random.default_rng(ZONE + index)
-        mesh, count = grow(ground, trail, groups, rng)
+        mesh, count = grow(ground, trail, groups, rng, palms=palms)
         if not count:
             raise ValueError(f'No usable ground at {name}')
         print(f'{name}  {count} plants  {len(mesh.tris)} triangles')
@@ -267,7 +318,7 @@ def write_pack(terrain_pack, out, prims):
     shutil.copyfile(base / 'marsh.png', folder / 'marsh.png')
     (folder / 'zone.json').write_text(json.dumps(config, indent=2) + '\n',
                                       encoding='utf-8')
-    pack = {'name': 'Yuhtunga plant beds', 'version': 1, 'priority': 215}
+    pack = {'name': 'Yuhtunga plant beds', 'version': 1, 'priority': 217}
     (out / 'pack.json').write_text(json.dumps(pack, indent=2) + '\n',
                                    encoding='utf-8')
 

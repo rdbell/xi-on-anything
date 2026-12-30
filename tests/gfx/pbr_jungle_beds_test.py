@@ -52,7 +52,8 @@ class JungleBedsTest(unittest.TestCase):
         root = jungle.root_at(self.bank, (2, 0), 1.)
         np.testing.assert_allclose(root, [2, .47, 0])
         points, normals, u, v = jungle.blade(root, .5, 1., .6, 0, .3)
-        np.testing.assert_allclose(points[0, 1], root)
+        self.assertEqual(points.shape, (4, 2, 3))
+        np.testing.assert_allclose(points[0].mean(0), root)
         soil, _ = self.bank.height(points[..., 0], points[..., 2])
         buried = points[..., 1] > soil.reshape(u.shape)
         self.assertTrue(buried[0].all())
@@ -61,6 +62,36 @@ class JungleBedsTest(unittest.TestCase):
         self.assertTrue((v[0] == 1).all())
         self.assertTrue((v[-1] == 0).all())
         self.assertLess(points[-2, 1, 1], points[-1, 1, 1])
+
+    def test_clearing_strip_keeps_the_arch_and_buried_stem(self):
+        root = jungle.root_at(self.bank, (2, 0), 1.)
+        points, normals, u, v = jungle.blade(
+            root, .5, 1., .65, 0, .3, sparse=True)
+        self.assertEqual(points.shape, (3, 2, 3))
+        np.testing.assert_allclose(points[0].mean(0), root)
+        np.testing.assert_allclose(np.linalg.norm(normals, axis=2), 1)
+        self.assertTrue((u[:, 0] < u[:, 1]).all())
+        self.assertTrue((np.diff(v, axis=0) < 0).all())
+        self.assertLess(points[1, :, 1].mean(), points[2, :, 1].mean())
+
+    def test_palm_shelf_uses_only_the_walkable_layer(self):
+        shelf = [(400, 21, 240), (408, 21, 240), (400, 21, 248)]
+        cliff = [(400, 17, 240), (408, 17, 240), (400, 17, 248)]
+        pool = [(400, 24, 240), (408, 24, 240), (408, 24, 248)]
+        textures = {('model', 'kusa'): (1, 1, 1, b'')}
+        source = ([], {}, textures, [shelf, cliff, pool])
+        groups = [(402, 242, 2)]
+        bank = jungle.terrain(source, groups, palms=True)
+        np.testing.assert_allclose(jungle.root_at(bank, (402, 242), 1.),
+                                   [402, 21.07, 242])
+        self.assertIsNone(jungle.root_at(bank, (407, 245), 1.))
+        mesh, count = jungle.grow(bank, [(395, 238), (395, 250)], groups,
+                                  np.random.default_rng(127), palms=True)
+        self.assertGreater(count, 1)
+        self.assertLessEqual(len(mesh.tris), 7 * 4 * count)
+        stems = [p for p, _, _, uv in mesh.verts if uv[1] == 1.]
+        self.assertTrue(stems)
+        self.assertTrue(all(y > 21 for _, y, _ in stems))
 
     def test_steep_ground_edges_and_props_are_reserved(self):
         for point in ((5, 0), (3.9, 0), (0, 9.9), (-4, -.5), (3, 4)):
@@ -112,6 +143,8 @@ class JungleBedsTest(unittest.TestCase):
             Image.new('RGBA', (2, 2), (1, 2, 3, 4)).save(folder / 'marsh.png')
             pack = pathlib.Path(tmp) / 'pack'
             jungle.write_pack(base, pack, [])
+            manifest = json.loads((pack / 'pack.json').read_text('utf-8'))
+            self.assertGreater(manifest['priority'], 215)
             zone = pack / 'zones/123'
             self.assertEqual(set((pack / 'zones').iterdir()), {zone})
             self.assertEqual({p.name for p in zone.iterdir()},
