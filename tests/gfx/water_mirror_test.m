@@ -30,6 +30,7 @@ struct uniform {
 struct sample {
 	float height, alpha, tint, foam;
 	int known; /* tell the shader about the tint */
+	float overlay, spray;
 };
 
 static id<MTLDevice> dev;
@@ -91,7 +92,8 @@ static void draw(struct sample s, float *out)
 		.settings = { 1, 0, 0, 1 },
 	};
 	float t = s.known ? s.tint : 0;
-	float tint[8] = { t, t, t, s.known ? 1 / s.alpha : 0, 1 };
+	float tint[8] = { t, t,		t,	s.known ? 1 / s.alpha : 0,
+			  1, s.overlay, s.spray };
 	id<MTLTexture> frame =
 		texture(MTLPixelFormatRGBA32Float, 1, .2f + s.tint + s.foam);
 	MTLRenderPassDescriptor *rp =
@@ -187,6 +189,26 @@ int main(void)
 		check(apart(other, plain, 0) > .01f, "tint is not foam");
 		draw((struct sample){ -2, .3f, .1f, .3f, 1 }, other);
 		check(apart(other, plain, .3f) < .001f, "foam over the tint");
+
+		struct sample pool = {
+			.height = -2, .alpha = .3f, .overlay = .85f, .spray = 1
+		};
+
+		draw(pool, plain);
+		check(apart(plain, flat, 0) > .005f, "pool reflects the sky");
+		pool.foam = .3f;
+		draw(pool, other);
+		check(apart(other, flat, .3f) < 1e-6f,
+		      "bright spray is intact");
+		pool.foam = 0;
+		pool.spray = 0;
+		pool.alpha = 0;
+		draw(pool, other);
+		check(apart(other, flat, 0) < 1e-6f, "channel bank is dry");
+		pool.alpha = .3f;
+		pool.height = 2;
+		draw(pool, other);
+		check(apart(other, flat, 0) < 1e-6f, "channel from below");
 	}
 	puts("Water mirror checks passed");
 	return 0;

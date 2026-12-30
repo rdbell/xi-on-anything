@@ -1,6 +1,7 @@
 """Check the optional river pack with synthetic effect and model records."""
 
 import json
+import math
 import pathlib
 import struct
 import sys
@@ -67,8 +68,9 @@ class StreamTest(unittest.TestCase):
         profile.start()
         self.addCleanup(profile.stop)
 
-    def add(self, table, tag, place, z, points, scale=1.):
+    def add(self, table, tag, place, z, points, scale=1., yaw=0.):
         data = _placement(tag, z, scale)
+        struct.pack_into('<f', data, 200, yaw)
         model, key = _model(points)
         self.parts[place] = _chunk(5, place, data)
         self.parts[tag] = _chunk(0x2e, tag, model)
@@ -94,14 +96,38 @@ class StreamTest(unittest.TestCase):
             self.assertAlmostEqual(vertex[3],
                                    0 if z == 104 else alpha / 255.)
 
+    def test_lower_channel_and_rotated_ring(self):
+        channel = [(x, 4., z, a) for x, _, z, a in _LEVEL]
+        self.add('SURFACES', b'wthc', b'col4', -20, channel)
+        ring = [(1, 3.12545, 0, 128), (0, 3.12545, 1, 70),
+                (2, 3.12545, 1, 0)]
+        inner = [(x, 2.3618, z, a) for x, _, z, a in ring]
+        points = ring + [ring[-1], inner[0]] + inner
+        angle = math.radians(20)
+        self.add('SURFACES', b'rgco', b'rcol', -64, points, yaw=angle)
+        blob = stream.extract(self.raw())
+        self.assertEqual(struct.unpack_from('<4sIII', blob),
+                         (b'XWTR', 1, 241, 4))
+        vertices = list(struct.iter_unpack('<4f', blob[144:]))
+        self.assertEqual(vertices[8][:3], (-20, 4, -20))
+        x, y, z, alpha = vertices[12]
+        self.assertAlmostEqual(x, -20 + math.cos(angle), places=5)
+        self.assertAlmostEqual(y, 3.12545, places=5)
+        self.assertAlmostEqual(z, -64 - math.sin(angle), places=5)
+        self.assertAlmostEqual(alpha, 128 / 255.)
+        self.assertAlmostEqual(vertices[-1][1], 2.3618, places=5)
+        self.add('SURFACES', b'rgco', b'rcol', -64, points)
+        with self.assertRaisesRegex(ValueError, 'placement'):
+            stream.extract(self.raw())
+
     def test_other_effects_stay_out(self):
         blob = stream.extract(self.raw())
         others = []
-        for tag in (b'wthc', b'04wt', b'07wt', b'10wt', b'wtha', b'ring',
-                    b'rgco', b'1tak', b'2col', b'awan', b'ltri'):
+        for tag in (b'04wt', b'07wt', b'10wt', b'wtha', b'ring', b'1tak',
+                    b'2col', b'awan', b'ltri'):
             others.append(_chunk(0x2e, tag, _model(_LEVEL)[0]))
         self.assertEqual(stream.extract(self.raw(*others)), blob)
-        for tag in (b'10wc', b'wthc', b'04wt', b'07wt'):
+        for tag in (b'10wc', b'04wt', b'07wt'):
             self.assertNotIn(tag, blob)
 
     def test_incomplete_or_changed_source(self):
@@ -150,9 +176,65 @@ class StreamTest(unittest.TestCase):
                                      pathlib.Path('zones/241/water.bin')])
             pack = json.loads((out / 'pack.json').read_bytes())
             self.assertEqual((pack['priority'], pack['zones_dir']),
-                             (215, 'zones'))
+                             (216, 'zones'))
             self.assertEqual((out / files[1]).read_bytes(),
                              stream.extract(dat.read_bytes()))
+
+
+class PoolTest(unittest.TestCase):
+    """Exercise the two strips without any game assets."""
+
+    def setUp(self):
+        self.place = bytearray(352)
+        struct.pack_into('<4s4x3f', self.place, 172, b'riv2', 420, 24, 260)
+        struct.pack_into('<f', self.place, 224, -math.pi / 2)
+        struct.pack_into('<3f', self.place, 236, 10, 10, 10)
+        struct.pack_into('<2f', self.place, 296, 190, 200)
+        water = [(1, 0, 2, 128), (0, 0, 1, 128), (1, 0, 1, 128)]
+        bank = [(1, 0, 1, 128), (2, 0, 2, 32), (1, 0, 4.39, 128)]
+        self.model, first = _model(water)
+        edge, second = _model(bank)
+        struct.pack_into('<I', self.model, 64, 2)
+        self.model[96:112] = edge[96:112] = b'effect  nami01  '
+        struct.pack_into('<H', edge, 114, 0x8000)
+        self.model.extend(b'\0\0' + edge[96:])
+        self.keys = first, second
+        profile = mock.patch.multiple(stream, _POOL_STRIPS=self.keys,
+                                      _POOL_PLACE=_fnv(self.place))
+        profile.start()
+        self.addCleanup(profile.stop)
+
+    def raw(self, folder=b'wate'):
+        head = b''.join(_chunk(1, d) for d in (b'f_yu', b'effe', folder))
+        return (head + _chunk(5, b'ra10', self.place) +
+                _chunk(0x2e, b'riv2', self.model) +
+                _chunk(0x2e, b'tak1', self.model) + _chunk(0, b'end') * 3)
+
+    def test_pool_and_soft_bank(self):
+        blob = stream.extract_pool(self.raw())
+        self.assertEqual(struct.unpack_from('<4sIII', blob),
+                         (b'XWTR', 1, 123, 2))
+        for i, key in enumerate(self.keys):
+            self.assertEqual(struct.unpack_from('<QII2f4sI', blob, 16 + 32 * i),
+                             (key, 3 * i, 3, 190, 200, b'riv2', 1))
+        vertices = list(struct.iter_unpack('<4f', blob[80:]))
+        self.assertEqual(len(vertices), 6)
+        self.assertEqual(vertices[0][:3], (400, 24, 270))
+        self.assertAlmostEqual(vertices[0][3], 128 / 255.)
+        self.assertEqual(vertices[2], vertices[3])
+        self.assertEqual(vertices[4][3], 0)
+        self.assertEqual(vertices[5][3], 0)
+
+    def test_changed_pool(self):
+        with self.assertRaises(ValueError):
+            stream.extract_pool(self.raw(b'inla'))
+        self.place[180] ^= 1
+        with self.assertRaisesRegex(ValueError, 'placement'):
+            stream.extract_pool(self.raw())
+        self.place[180] ^= 1
+        self.model[116] ^= 1
+        with self.assertRaisesRegex(ValueError, 'pool'):
+            stream.extract_pool(self.raw())
 
 
 if __name__ == '__main__':

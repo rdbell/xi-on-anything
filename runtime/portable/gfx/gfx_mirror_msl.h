@@ -1,5 +1,5 @@
 /*
- * A calm mirror for the Bastok fountain and the Windurst Woods river.
+ * A calm mirror for fountains, rivers and pools.
  * gfx_water_metal.inc adds it to the shoreline shader.
  *
  * Each pixel traces one ray and reads the image a few times around the hit.
@@ -87,7 +87,7 @@
 	"                           depth2d<float> dep,\n"                     \
 	"                           texture2d_array<float> sky, float2 uv,\n"  \
 	"                           float3 p, float3 v, float2 slope,\n"       \
-	"                           float span) {\n"                           \
+	"                           float span, bool flow) {\n"                \
 	"    float2 away = normalize(v.xz + 1e-5);\n"                          \
 	"    float2 side = float2(-away.y, away.x);\n"                         \
 	"    float calm = smoothstep(3., 22., -p.z);\n"                        \
@@ -96,6 +96,7 @@
 	"          + side * lean;\n"                                           \
 	"    float3 n = normalize(float3(side.x * lean, -1.,\n"                \
 	"                                side.y * lean));\n"                   \
+	"    if (flow) n = normalize(float3(slope.x, -1., slope.y));\n"        \
 	"    float3 q = reflect(-v, n);\n"                                     \
 	"    float reach = mirror_trace(u, dep, uv, p,\n"                      \
 	"                               (u.view * float4(q, 0.)).xyz);\n"      \
@@ -103,13 +104,14 @@
 	"    float3 sum = 0.;\n"                                               \
 	"    float total = 0.;\n"                                              \
 	"    float wide = .006 + .02 * smoothstep(.02, .4, span);\n"           \
+	"    if (flow) wide *= 1.65;\n"                                        \
 	"    const float shift[] = {.3, -.6, 0., .6, -.3};\n"                  \
 	"    for (int i = 0; i < 5; i++) {\n"                                  \
 	"        float k = float(i - 2) * .9;\n"                               \
 	"        float2 bend = slope + wide * (away * k + side * shift[i]);\n" \
 	"        n = normalize(float3(bend.x, -1., bend.y));\n"                \
 	"        float3 r = reflect(-v, n);\n"                                 \
-	"        r.y = min(r.y, -.01);\n"                                      \
+	"        r.y = min(r.y, flow ? .02 : -.01);\n"                         \
 	"        r = normalize(r);\n"                                          \
 	"        float w = exp(-.5 * k * k), in = 0.;\n"                       \
 	"        float3 seen = 0.;\n"                                          \
@@ -121,6 +123,8 @@
 	"            at = mirror_fold(at);\n"                                  \
 	"            float d = dep.read(uint2(at * size));\n"                  \
 	"            if (mirror_inv(u, d) >= -1. / p.z) continue;\n"           \
+	"            if (flow) w *= .18 + .82 * smoothstep(0., .12,\n"         \
+	"                1. + p.z * mirror_inv(u, d));\n"                      \
 	"            if (reach < MIRROR_FAR) in = 1.;\n"                       \
 	"            if (d >= 1.) in = 0.;\n"                                  \
 	"            if (in > 0.)\n"                                           \
@@ -138,11 +142,31 @@
 	"}\n"
 
 /*
- * col is the frame before the game's effects and now is the frame with them.
- * Their difference, less the game's own water color, is jets, foam and flow.
+ * The spray has no depth. Look along the surface for light from the impact.
+ * Stop at the bank so light cannot cross into a separate stretch of water.
  */
 static const char MIRROR_MSL[] = MIRROR_TRACE_MSL MIRROR_IMAGE_MSL
-	"struct Tint { float4 color; float keep; };\n"
+	"static float3 mirror_spray(constant Reflection& u, texture2d<float> col,\n"
+	"                           depth2d<float> dep, float3 p, float3 v,\n"
+	"                           float2 slope) {\n"
+	"    float3 ray = float3(-v.x, 0., -v.z);\n"
+	"    float3 delta = (u.view * float4(ray, 0.)).xyz;\n"
+	"    float2 size = float2(dep.get_width(), dep.get_height());\n"
+	"    float3 glow = 0.;\n"
+	"    for (int i = 1; i <= 4; i++) {\n"
+	"        float3 pt = p + delta * (float(i) * .18 * -p.z);\n"
+	"        if (pt.z >= -.01) break;\n"
+	"        float2 at = mirror_uv(u, pt);\n"
+	"        if (any(at < 0.) || any(at >= 1.)) break;\n"
+	"        float z = dep.read(uint2(at * size));\n"
+	"        if (z >= 1. || mirror_inv(u, z) > -1. / pt.z) break;\n"
+	"        float3 c = col.sample(linear_water, at, level(0)).rgb;\n"
+	"        glow += c * smoothstep(.22, .48, min(c.g, c.b));\n"
+	"    }\n"
+	"    float glint = smoothstep(-.015, .018, dot(slope, ray.xz));\n"
+	"    return glow * glint * .14;\n"
+	"}\n"
+	"struct Tint { float4 color; float keep, overlay, spray; };\n"
 	"fragment float4 mirror_fs(Surface in [[stage_in]],\n"
 	"    float4 now [[color(0)]],\n"
 	"    constant Reflection& u [[buffer(5)]],\n"
@@ -163,6 +187,26 @@ static const char MIRROR_MSL[] = MIRROR_TRACE_MSL MIRROR_IMAGE_MSL
 	"    float3 v = normalize(u.iv[3].xyz - pw);\n"
 	"    float view = smoothstep(0., .05, -v.y);\n"
 	"    if (d < in.pos.z || d >= 1. || a * view <= 0.) return now;\n"
+	/* Avoid bending the spray and the channel's painted flow. */
+	"    if (tint.overlay > 0.) {\n"
+	"        float foam = max(now.r, max(now.g, now.b));\n"
+	"        if (foam >= .245) return now;\n"
+	"        float4 image = mirror_image(u, col, dep, sky, uv, p, v,\n"
+	"                                    slope * 1.35, span, true);\n"
+	"        if (tint.spray > 0.)\n"
+	"            image.rgb += mirror_spray(u, col, dep, p, v, slope);\n"
+	"        float3 n = normalize(float3(slope.x, -1., slope.y));\n"
+	"        float f = 1. - saturate(dot(n, v));\n"
+	"        float gain = tint.overlay * (.12 + .88 * f * f * f);\n"
+	"        gain *= 1. - smoothstep(.145, .245, foam);\n"
+	"        gain *= smoothstep(0., .12, a) * view * image.a;\n"
+	"        gain *= smoothstep(0., .025, 1. + p.z * mirror_inv(u, d));\n"
+	"        float3 contrast = sqrt(image.rgb) - now.rgb;\n"
+	"        float3 soft = contrast / (1. + 3. * abs(contrast));\n"
+	"        float3 rgb = now.rgb + gain * soft;\n"
+	"        return float4(rgb, now.a);\n"
+	"    }\n"
+	/* Subtract the tint to isolate foam and jets in the blended frame. */
 	"    float4 color = float4(tint.color.rgb,\n"
 	"                          saturate(tint.color.a * in.alpha));\n"
 	"    float keep = tint.keep > 0. ? 1. : 1. - color.a;\n"
@@ -174,7 +218,8 @@ static const char MIRROR_MSL[] = MIRROR_TRACE_MSL MIRROR_IMAGE_MSL
 	"                           sky_water(sky, float3(0,-1,0)), color, keep);\n"
 	"    base = mix(base, bed, saturate(a * 2.) * view);\n"
 	"    slope *= mix(.9, 1.6, smoothstep(.002, .02, span));\n"
-	"    float4 image = mirror_image(u, col, dep, sky, uv, p, v, slope, span);\n"
+	"    float4 image = mirror_image(u, col, dep, sky, uv, p, v, slope,\n"
+	"                                span, false);\n"
 	"    n = normalize(float3(slope.x, -1., slope.y));\n"
 	"    float f = 1. - saturate(dot(v, n));\n"
 	"    f = smoothstep(0., .06, a) * view * image.a\n"

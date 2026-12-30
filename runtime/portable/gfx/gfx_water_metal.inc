@@ -28,10 +28,24 @@ static const char POND_MSL[] =
 	"    return reflect_water(u, col, dep, sky, in.pos, a, 1., 0.);\n"
 	"}\n";
 
-/* Only the Bastok fountain and the Windurst Woods river use the mirror. */
 static int pond_mirror(void)
 {
-	return g_pbr.mirror && (g_pbr.zone == 235 || g_pbr.zone == 241);
+	return g_pbr.mirror &&
+	       (g_pbr.zone == 123 || g_pbr.zone == 235 || g_pbr.zone == 241);
+}
+
+/*
+ * The pool has textured water. The two channels have distinct tints.
+ * Keep their finished color instead of sharing the river's tint.
+ */
+static float pond_overlay(const struct GfxPbrWaterStrip *s)
+{
+	if (g_pbr.zone == 123)
+		return .85f;
+	if (g_pbr.zone == 241 && (s->hash == 0x99f74ab9e889f75aull ||
+				  s->hash == 0xe4c43bbba8f0aab7ull))
+		return .68f;
+	return 0;
 }
 
 static id<MTLRenderPipelineState> pond_pipeline(MTLPixelFormat fmt)
@@ -82,6 +96,8 @@ static int pond_ready(GfxTex *color)
 {
 	const GfxWorldFrame *f = &g_pbr.frame;
 
+	if (g_pbr.zone == 123 && !pond_mirror())
+		return 0;
 	if (!g_pbr.shoreline || g_fxs.water <= 0 || !color ||
 	    color != g_pbr.zone_target || !g_pbr.have_view ||
 	    g_pbr.zone_at != g_serial || g_cloud.bound != g_serial ||
@@ -111,7 +127,7 @@ static int pond_visible(void)
 	gfx_mat_mul(m, g_pbr.frame.view, g_pbr.frame.proj);
 	for (uint32_t i = 0; i < water->nstrips; i++) {
 		const struct GfxPbrWaterStrip *s = &water->strips[i];
-		int out = 31;
+		int out = 63;
 
 		for (uint32_t j = 0; j < s->count && out; j++) {
 			const float *p = v[s->first + j];
@@ -125,7 +141,7 @@ static int pond_visible(void)
 
 			out &= (c[0] < -w) | (c[0] > w) << 1 |
 			       (c[1] < -w) << 2 | (c[1] > w) << 3 |
-			       (c[3] < -1) << 4;
+			       (c[3] < -1) << 4 | (c[3] > 101) << 5;
 		}
 		if (!out) {
 			visible = 1;
@@ -148,8 +164,16 @@ static void pond_tint(const GfxDraw *d)
 	if (d->prim != GFX_TRIANGLESTRIP || d->u.stride[0] != 36)
 		return;
 	const uint8_t *v = pbr_stream(d, 0, n);
+	struct GfxPbrWater strip = { .nstrips = 1 };
+	uint32_t i;
 
-	if (!gfx_pbr_water_matches(&g_pbr.surface, d->prim, d->count, v, n))
+	for (i = 0; i < g_pbr.surface.nstrips; i++) {
+		strip.strips = &g_pbr.surface.strips[i];
+		if (!pond_overlay(strip.strips) &&
+		    gfx_pbr_water_matches(&strip, d->prim, d->count, v, n))
+			break;
+	}
+	if (i == g_pbr.surface.nstrips)
 		return;
 	/* D3DCOLOR is stored as BGRA. The stage doubles it. */
 	for (int i = 0; i < 3; i++)
@@ -175,13 +199,14 @@ static int pond_copy(id<MTLTexture> ct)
 }
 
 /*
- * The mirror reflects the frame as it is before the first blended draw. That
- * one copy also shows what the jets and foam add later.
+ * Capture the waterfall after blending so the spray appears in the pool.
+ * Elsewhere the earlier copy separates jets and foam from the water.
  */
 static void pond_before(const GfxDraw *d)
 {
-	if (!pond_mirror() || !d->pipe.blend || d->vs.rhw || g_rt_face ||
-	    g_rt_level || !g_rt || g_rt != g_pbr.zone_target)
+	if (!pond_mirror() || g_pbr.zone == 123 || !d->pipe.blend ||
+	    d->vs.rhw || g_rt_face || g_rt_level || !g_rt ||
+	    g_rt != g_pbr.zone_target)
 		return;
 	if (g_pbr.before_at != g_serial) {
 		if (!pond_ready(g_rt) || !pond_visible() ||
@@ -264,16 +289,24 @@ static void pond_reflections(GfxTex *color)
 		[e setVertexBuffer:g_pbr.shoreline offset:0 atIndex:0];
 		[e setVertexBytes:&u length:sizeof(u) atIndex:1];
 		reflection_set(e, 0, mirror ? g_pbr.before : g_fx.wcol, depth);
-		if (mirror) {
-			float tint[8] = { g_pbr.tint[0], g_pbr.tint[1],
-					  g_pbr.tint[2], g_pbr.tint[3],
-					  g_pbr.tint_keep };
-
-			[e setFragmentBytes:tint length:sizeof(tint) atIndex:6];
-		}
 		for (uint32_t i = 0; i < water->nstrips; i++) {
 			const struct GfxPbrWaterStrip *s = &water->strips[i];
+			float overlay = pond_overlay(s);
 
+			if (!mirror && overlay)
+				continue;
+			if (mirror) {
+				float tint[8] = {
+					g_pbr.tint[0],	  g_pbr.tint[1],
+					g_pbr.tint[2],	  g_pbr.tint[3],
+					g_pbr.tint_keep,  overlay,
+					g_pbr.zone == 123
+				};
+
+				[e setFragmentBytes:tint
+					     length:sizeof(tint)
+					    atIndex:6];
+			}
 			[e drawPrimitives:MTLPrimitiveTypeTriangleStrip
 				vertexStart:s->first
 				vertexCount:s->count];
