@@ -252,13 +252,6 @@ def parse_mzb(mzb):
     hdr = struct.unpack_from('<8I', mzb, 0)
     nobj = hdr[1] & 0xffffff
     col_off = hdr[2]
-    use_precomp = False
-    pre_off = 0
-    if 0 < col_off <= len(mzb) - 32:
-        chdr = struct.unpack_from('<8I', mzb, col_off)
-        if chdr[6] == nobj and chdr[5] + nobj * 192 <= len(mzb):
-            use_precomp = True
-            pre_off = chdr[5]
     objs = []
     for i in range(nobj):
         o = 32 + i * 100
@@ -268,10 +261,8 @@ def parse_mzb(mzb):
         nm = raw_nm.decode('latin1', 'replace').rstrip('\x00 ')
         tx, ty, tz, rx, ry, rz, sx, sy, sz = struct.unpack_from(
             '<9f', mzb, o + 16)
-        if use_precomp:
-            mat = list(struct.unpack_from('<16f', mzb, pre_off + i * 192))
-        else:
-            mat = make_trs_row(tx, ty, tz, rx, ry, rz, sx, sy, sz)
+        # Collision matrices can omit rotations used by the visible model.
+        mat = make_trs_row(tx, ty, tz, rx, ry, rz, sx, sy, sz)
         # The leading underscore marks cutouts in client draws.
         mode = 1 if nm.startswith('_') else 0
         objs.append({
