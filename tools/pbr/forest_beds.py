@@ -26,11 +26,28 @@ from pbr import pbr_zone_export as zone  # pylint: disable=wrong-import-position
 ZONE = 104
 GROUND = 0xec6b58f0691e21c8
 LEAVES = 0xc8c89b7359fb867d
-# Trial areas as x, z. Each one covers the first steps of a review route.
+# Broad beds also thin the grass along their trails.
 AREAS = {'grove': (348., 193.), 'mosslog': (497., -109.),
          'lakeline': (-350., -244.)}
 RADIUS = 30.
-# These two layouts give each route a trail and similar plant cover.
+# Smaller groups follow grassy shelves and gaps between the logs.
+CLUMPS = {
+    'jugner': [(-74.3, -284.9), (-74, -280), (-71, -280), (-70, -284),
+               (-69, -292), (-66, -281), (-64, -274), (-61, -292),
+               (-60, -275), (-55, -279), (-77, -270), (-84, -287)],
+    'caps': [(309, -157.5), (307, -157), (304, -158), (301, -159),
+             (297, -162), (293, -162), (313, -149), (320, -162)],
+    'fernbed': [(-500.5, 278.9), (-500, 277.6), (-498.5, 278), (-491, 280),
+                (-490, 282), (-484, 281.5), (-507, 269)],
+    'pinepath': [(36.5, -52), (36, -55), (31.5, -49.5), (29, -51),
+                 (30, -52.5), (36, -57), (37, -65), (32, -65),
+                 (27, -59), (22.5, -54), (20, -52), (31, -40), (42, -54)],
+    'mosspine': [(280, -546), (277, -544), (285, -543),
+                 (281, -536), (276, -533), (287, -555)],
+    'lowpass': [(-413, -311), (-407, -307), (-407, -305),
+                (-421, -309), (-411, -301), (-409, -299),
+                (-404, -296), (-400, -312)]}
+# Keep the broad beds first so their random layouts stay stable.
 _SEED = 570
 _BEDS = 434
 # Pixel boxes on the game's 512 pixel leaf sheet.
@@ -91,14 +108,19 @@ def _parts(model, textures):
 class Terrain:
     """The ground near one area, with a map of what stands on it."""
 
-    def __init__(self, source, center, radius):
+    def __init__(self, source, center, radius, *, mix_ferns=False):
         objects, models, textures, _ = source
         self.center = np.array(center)
         ground, props = [], []
+        crowns = set()
         parts = {}
         for item in objects:
             world = np.array(item['world'], dtype=float).reshape(4, 4)
             name = item['name']
+            # Short native fronds can overlap. Keep their crowns clear.
+            if mix_ferns and name == '_jag_w14_h':
+                crowns.add(tuple(np.floor(world[3, [0, 2]] * 2).astype(int)))
+                continue
             if name not in parts:
                 parts[name] = _parts(models.get(name), textures)
             for sheet, flags, rows in parts[name]:
@@ -116,7 +138,9 @@ class Terrain:
         self.up = abs(cross[:, 1])[size > 1e-6] / size[size > 1e-6]
         self.low = self.rows[..., [0, 2]].min(1)
         self.high = self.rows[..., [0, 2]].max(1)
-        self.blocked = self._occupy(np.concatenate(props))
+        self.blocked = crowns
+        if props:
+            self.blocked.update(self._occupy(np.concatenate(props)))
 
     def height(self, x, z):
         """Return the highest ground and its steepness. Y points down."""
@@ -198,36 +222,47 @@ def _leaf(root, angle, length, width, rise, droop, box):
     side = np.array([-math.sin(angle), 0, math.cos(angle)])
     ahead = np.array([math.cos(angle), 0, math.sin(angle)])
     spine = root + out[:, None] * ahead - up[:, None] * np.array([0, 1, 0])
-    across = np.array([-.5, 0, .5])
+    # One curved strip follows the average height of a folded frond.
+    across = np.array([-.5, .5])
+    spine[:, 1] += .05 * width
     points = spine[:, None] + across[None, :, None] * width * side
-    # A shallow keel keeps the leaf from reading as a flat card.
-    points[:, 1, 1] += .1 * width
     normal = -np.array([0, 1, 0]) + .25 * ahead * t[:, None]
     normals = normal[:, None] + .3 * across[None, :, None] * side
     normals /= np.linalg.norm(normals, axis=-1, keepdims=True)
     left, top, right, bottom = box
-    u = np.broadcast_to(left + (right - left) * (across + .5), (4, 3))
-    v = np.broadcast_to((bottom + (top - bottom) * t)[:, None], (4, 3))
+    u = np.broadcast_to(left + (right - left) * (across + .5), (4, 2))
+    v = np.broadcast_to((bottom + (top - bottom) * t)[:, None], (4, 2))
     return points, normals, u, v
 
 
-def _plant(mesh, ground, root, scale, rng):
-    count = rng.integers(6, 9)
+def _plant(mesh, ground, root, scale, rng, sparse=False):
+    count = rng.integers(5, 7) if sparse else rng.integers(6, 9)
     start = rng.uniform(0, math.tau)
     for i in range(count):
         angle = start + math.tau * (i + rng.uniform(-.3, .3)) / count
         size = scale * rng.uniform(.75, 1.15)
-        leaf = _leaf(root, angle, size, .37 * size, rng.uniform(.75, 1.15),
-                     rng.uniform(.45, .7), (0, 0, .5, 1))
+        if sparse:
+            # Alternate spreading leaves with upright ones in the tall grass.
+            rise = rng.uniform(.75, .95) + .31 * (i % 2)
+            size *= 1.1
+            width = .32 * size
+        else:
+            rise = rng.uniform(.75, 1.15)
+            width = .37 * size
+        droop = rng.uniform(.45, .7)
+        leaf = _leaf(root, angle, size, width, rise, droop, (0, 0, .5, 1))
         soil, _ = ground.height(leaf[0][..., 0], leaf[0][..., 2])
         mesh.add(*leaf, soil)
 
 
-def _grow(mesh, ground, rng, radius):
-    """Plant fern groups, tallest in the middle of each bed."""
+def _groups(ground, rng, radius, clumps):
+    """Use the chosen gaps on narrow shelves and scatter in broad beds."""
+    if clumps:
+        for x, z in clumps:
+            yield x, z, rng.integers(4, 8)
+        return
     pitch = 3.1
     count = int(radius / pitch)
-    total = 0
     for i in range(-count, count + 1):
         for j in range(-count, count + 1):
             x, z = ground.center + (np.array([i, j]) +
@@ -238,19 +273,26 @@ def _grow(mesh, ground, rng, radius):
             if (math.dist((x, z), ground.center) > radius or
                     bed(x, z) + shelter < .5):
                 continue
-            for k in range(members):
-                away = .5 * math.sqrt(k) * rng.uniform(.8, 1.3)
-                angle = 2.4 * k + rng.uniform(-.5, .5)
-                px, pz = x + away * math.cos(angle), z + away * math.sin(angle)
-                y, level = ground.height([px], [pz])
-                if (not np.isfinite(y[0]) or level[0] < .8 or
-                        trail(px, pz) > .15 or not ground.clear(px, pz)):
-                    continue
-                scale = rng.uniform(.75, 1.1) * (1.05 - .17 * away)
-                # Bury the crown so no leaf base shows on a slope.
-                _plant(mesh, ground, np.array([px, y[0] + .05, pz]),
-                       scale, rng)
-                total += 1
+            yield x, z, members
+
+
+def _grow(mesh, ground, rng, radius, clumps=()):
+    """Plant fern groups, tallest in the middle of each bed."""
+    total = 0
+    for x, z, members in _groups(ground, rng, radius, clumps):
+        for k in range(members):
+            away = .5 * math.sqrt(k) * rng.uniform(.8, 1.3)
+            angle = 2.4 * k + rng.uniform(-.5, .5)
+            px, pz = x + away * math.cos(angle), z + away * math.sin(angle)
+            y, level = ground.height([px], [pz])
+            if (not np.isfinite(y[0]) or level[0] < .8 or
+                    trail(px, pz) > .15 or not ground.clear(px, pz)):
+                continue
+            scale = rng.uniform(.75, 1.1) * (1.05 - .17 * away)
+            # Bury the crown so no leaf base shows on a slope.
+            _plant(mesh, ground, np.array([px, y[0] + .05, pz]),
+                   scale, rng, bool(clumps))
+            total += 1
     return total
 
 
@@ -295,7 +337,7 @@ def leaf_sheet(leaves):
 
 
 def grass(image):
-    """Thin the trails and vary the grass near each trial area."""
+    """Thin the trails and vary the grass in the broad beds."""
     data = np.array(image)
     half = data.shape[0] / 2
     for x, z in AREAS.values():
@@ -317,17 +359,19 @@ def _png(image):
 
 
 def build(source):
-    """Return one plant mesh for each trial area."""
+    """Return one plant mesh for each area."""
     _, _, textures, _ = source
     leaves = next(v for v in textures.values() if v and v[0] == LEAVES)
     leaves = Image.frombytes('RGBA', leaves[1:3], bytes(leaves[3]))
     sheet = _png(leaf_sheet(leaves))
     result = []
-    for index, (name, center) in enumerate(AREAS.items()):
+    for index, name in enumerate([*AREAS, *CLUMPS]):
+        clumps = CLUMPS.get(name, ())
+        center = np.mean(clumps, axis=0) if clumps else AREAS[name]
         rng = np.random.default_rng(_SEED + index)
-        ground = Terrain(source, center, RADIUS + 4)
+        ground = Terrain(source, center, RADIUS + 4, mix_ferns=bool(clumps))
         mesh = _Mesh()
-        total = _grow(mesh, ground, rng, RADIUS - 3)
+        total = _grow(mesh, ground, rng, RADIUS - 3, clumps)
         result.append({'verts': mesh.verts, 'tris': mesh.tris,
                        'mat_key': 'plants', 'mat_name': 'plants',
                        'node_name': name, 'albedo_png': sheet,
@@ -360,7 +404,7 @@ def main():
     (folder / 'zone.json').write_text(json.dumps(config, indent=2) + '\n',
                                       encoding='utf-8')
     (args.out / 'pack.json').write_text(json.dumps(
-        {'name': 'Jugner plant beds', 'version': 1, 'priority': 215},
+        {'name': 'Jugner plant beds', 'version': 1, 'priority': 216},
         indent=2) + '\n', encoding='utf-8')
 
 

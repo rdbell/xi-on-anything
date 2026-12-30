@@ -3,6 +3,7 @@
 from pathlib import Path
 import sys
 import unittest
+from unittest import mock
 
 import numpy as np
 from PIL import Image
@@ -73,12 +74,54 @@ class ForestBedsTest(unittest.TestCase):
         self.assertFalse(self.ground.clear(6.1, 0))
         self.assertTrue(self.ground.clear(-6, 0))
 
+    def test_native_fern_reserves_its_crown(self):
+        source = _source()
+        objects, models, _, _ = source
+        world = np.eye(4)
+        world[3, 0] = -6
+        objects.append({'name': '_jag_w14_h', 'world': world.ravel()})
+        models['_jag_w14_h'] = _model(
+            [(0, 1.2, 0), (2, .5, 0), (2, .5, .3)], [(0, 1, 2)], 'bark')
+        full = forest_beds.Terrain(source, (0, 0), 15)
+        mixed = forest_beds.Terrain(source, (0, 0), 15, mix_ferns=True)
+        self.assertFalse(full.clear(-4, 0))
+        self.assertTrue(mixed.clear(-4, 0))
+        self.assertFalse(mixed.clear(-6, 0))
+        self.assertFalse(mixed.clear(6, 0))
+
+    def test_clumps_check_each_root(self):
+        sites = [(-6, 0), (6, 0), (9, -6), (30, 0)]
+        self.assertGreater(forest_beds.trail(9, -6), .9)
+        with mock.patch.object(forest_beds, '_plant') as plant:
+            # pylint: disable-next=protected-access
+            total = forest_beds._grow(None, self.ground,
+                                      np.random.default_rng(2), 12, sites)
+        self.assertGreater(total, 0)
+        self.assertEqual(total, plant.call_count)
+        for call in plant.call_args_list:
+            x, y, z = call.args[2]
+            self.assertTrue(self.ground.clear(x, z))
+            self.assertLessEqual(forest_beds.trail(x, z), .15)
+            self.assertAlmostEqual(y, .2 * abs(x) + .05)
+
+    def test_clumps_skip_steep_ground(self):
+        source = _source()
+        world = np.eye(4)
+        world[1, 1] = 5
+        source[0][0]['world'] = world.ravel()
+        steep = forest_beds.Terrain(source, (0, 0), 15)
+        # pylint: disable-next=protected-access
+        total = forest_beds._grow(forest_beds._Mesh(), steep,
+                                  np.random.default_rng(2), 12, [(-6, 0)])
+        self.assertEqual(total, 0)
+
     def test_leaf_starts_at_its_root(self):
         root = np.array([1., 2, 3])
         # pylint: disable-next=protected-access
         points, normals, _, v = forest_beds._leaf(
             root, .7, 1, .4, .9, .5, (0, 0, .5, 1))
-        np.testing.assert_allclose(points[0, 1, [0, 2]], root[[0, 2]])
+        np.testing.assert_allclose(points[0].mean(0)[[0, 2]], root[[0, 2]])
+        self.assertEqual(points.shape, (4, 2, 3))
         self.assertEqual(v[0, 0], 1)
         self.assertTrue((normals[..., 1] < 0).all())
 
