@@ -43,7 +43,7 @@
 #pragma GCC diagnostic pop
 #endif
 
-#define PBR_MAX_PACKS 32
+#define PBR_MAX_PACKS 64
 #define PBR_QUEUE_CAP 512
 #define PBR_WORKERS 2
 #define PBR_FOURCC(a, b, c, d)                                          \

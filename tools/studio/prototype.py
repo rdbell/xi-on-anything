@@ -37,7 +37,7 @@ def _settings(args, base):
         packs.append(str(pack.resolve()))
     if flags['FFXI_PBR_PACKS']:
         packs.extend(flags['FFXI_PBR_PACKS'].split(os.pathsep))
-    if len(packs) > 32:
+    if len(packs) > 64:
         raise ValueError('Too many packs')
     flags['FFXI_PBR_PACKS'] = os.pathsep.join(packs)
     if args.geometry:
