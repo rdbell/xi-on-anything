@@ -28,6 +28,25 @@ MARKETS = {
     'night': (235, '-334.7,-10.02,-160.2,16', '20:56'),
 }
 
+VALKURM = {
+    'gate': (103, '71,-0.03,-41,70', '15:56'),
+    'wreck': (103, '253,1.098,-130,92', '11:56'),
+    'ridge': (103, '-189,2.447,-100,139', '17:05'),
+    'shallows': (103, '-747,-4.715,161,105', '11:56'),
+    'hull': (103, '240,2.87,-145,87', '14:30'),
+    'stockade': (103, '125,-8.03,82,219', '16:18'),
+}
+
+PALMS = {
+    'fronds': (103, '58,0,-38,12', '11:30'),
+    'grove': (103, '71,-0.03,-41,11', '14:56'),
+    'bark': (103, '83,0,-43,14', '10:56'),
+    'flowers': (103, '70,0,-36,191', '12:56'),
+    'lagoon': (103, '-757,-4.2,157,108', '12:56'),
+    'night': (103, '71,-0.03,-41,11', '21:56'),
+    'dynamis': (39, '334.05,-8.085,147.06,128', '11:56'),
+}
+
 
 def route(views, weather):
     scenes = ROOT / 'tools/replay/scenes'
@@ -87,8 +106,15 @@ def main():
     parser.add_argument('--control-port', type=int, default=55300)
     presets = parser.add_mutually_exclusive_group()
     presets.add_argument('--view', choices=VIEWS, action='append')
-    presets.add_argument('--markets', action='store_true',
+    presets.add_argument('--markets', dest='preset', action='store_const',
+                         const=MARKETS,
                          help='Capture five Bastok Markets reference views')
+    presets.add_argument('--valkurm', dest='preset', action='store_const',
+                         const=VALKURM,
+                         help='Capture six Valkurm Dunes reference views')
+    presets.add_argument('--palms', dest='preset', action='store_const',
+                         const=PALMS,
+                         help='Capture the grove and a shared palm in Dynamis')
     parser.add_argument('--zone', type=int)
     parser.add_argument('--at', help='Player x,y,z,heading')
     parser.add_argument('--hour', default='11:56')
@@ -99,11 +125,13 @@ def main():
     if not args.game or not args.huffman:
         parser.error('Give --game and --huffman')
     if args.zone is not None or args.at is not None:
-        if args.view or args.markets or not args.at or not args.zone:
+        if args.view or args.preset or not args.at or not args.zone:
             parser.error('Use --zone and --at together without a preset')
         views = {'custom': (args.zone, args.at, args.hour)}
-    elif args.markets:
-        views = MARKETS
+    elif args.preset:
+        views = args.preset
+        if views is PALMS:
+            os.environ['FFXI_STUDIO_PLANTS'] = '1'
     else:
         views = {k: VIEWS[k] for k in args.view or VIEWS}
     out = args.out = args.out.resolve()

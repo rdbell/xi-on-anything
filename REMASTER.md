@@ -31,6 +31,16 @@ and Yuhtunga Jungle. Use the Command Center gallery to find these references.
 | Jugner Forest, shaded grove | Ground transitions beneath the canopy |
 | Yuhtunga Jungle, understory | Large leaves and exposed soil |
 
+For the [Valkurm Dunes trial](tools/studio/README.md#compare-valkurm-dunes),
+check the sand at Selbina's gate, the chalk cliffs by the wreck at noon
+and the western ridge at sunset. Watch the foam recede at Hidden Beach.
+Move sideways past the hull and stockade to check for shimmer in the wood.
+
+With the [grove pack](tools/studio/README.md#compare-the-palm-grove), check
+the gaps between fronds against the sky. Walk under the trees at Selbina
+and watch the trunk bases, flower stems and tips of the moving leaves.
+The same palms in Dynamis must stay unchanged.
+
 These are checkpoints for comparison. The experiments log records decisions.
 Keep trial packs separate until an independent reviewer checks them.
 
