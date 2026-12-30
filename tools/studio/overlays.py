@@ -141,8 +141,8 @@ def _cutout(key, ranked):
 def materials(base, trials):
     """Reject competing trial bytes and overrides hidden by a baseline pack."""
     roots = trials + base
-    if len(roots) > 64 or len({p.resolve() for p in roots}) != len(roots):
-        raise ValueError('Use at most 64 distinct pack roots')
+    if len(roots) > 128 or len({p.resolve() for p in roots}) != len(roots):
+        raise ValueError('Use at most 128 distinct pack roots')
     packs = [scan(p, i < len(trials)) for i, p in enumerate(roots)]
     # The loader favors the last mount on ties.
     ranked = sorted(reversed(packs), key=lambda p: p.priority, reverse=True)
