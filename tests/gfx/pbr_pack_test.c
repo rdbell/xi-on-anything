@@ -5,6 +5,7 @@
 #define _DEFAULT_SOURCE
 #include "gfx_pbr_pack.h"
 #include "gfx_reed_beds.h"
+#include "gfx_palm.h"
 
 #include <assert.h>
 #include <stdio.h>
@@ -283,6 +284,108 @@ static void test_water(const char *base, const char *hero)
 	assert(gfx_pbr_load_water(238, &water));
 	assert(water.unlifted);
 	gfx_pbr_water_free(&water);
+}
+
+static void test_palm_sand(void)
+{
+	static const int u[] = { 112, 127, 1, 16, 32, 48, 63, 65, 80, 96 };
+	static const int starts[] = { 0, 4, 6, 8, 10, 14, 16, 18 };
+	struct palm_attr ring[20] = { 0 };
+	uint16_t idx[48];
+
+	for (int i = 0; i < 8; i++) {
+		int a = starts[i], b = (a + 2) % 20;
+		uint16_t quad[] = { a, a + 1, b, a + 1, b + 1, b };
+
+		memcpy(idx + i * 6, quad, sizeof(quad));
+	}
+	for (int start = 0; start <= 5; start += 5) {
+		for (int i = 0; i < 20; i++) {
+			ring[i].uv[0] = u[(start + i / 2) % 10] / 512.f;
+			ring[i].uv[1] = (i & 1 ? 95.f : 17.f) / 128.f;
+		}
+		assert(palm_sand(ring, idx));
+	}
+	assert(!palm_sand(NULL, idx));
+	assert(!palm_sand(ring, NULL));
+	idx[47] = 1;
+	assert(!palm_sand(ring, idx));
+	idx[47] = 0;
+	ring[19].uv[1] = 63.f / 128.f;
+	assert(!palm_sand(ring, idx));
+}
+
+static void test_palm(int base)
+{
+	static const uint8_t order[] = { 0, 1, 2, 1, 3, 2, 1, 4, 3, 4, 5, 3,
+					 6, 7, 1, 7, 4, 1, 8, 6, 0, 6, 1, 0 };
+	static const int u[] = { 63, 1, 63, 1, 63, 63, 1, 63, 63 };
+	static const int v[] = { 64, 64, 127, 127, 64, 127, 1, 1, 1 };
+	struct palm_mesh in = { 0 }, out;
+	int first = base ? 336 : 0;
+	int count = first / 3 + 96;
+	int n = base + 108;
+
+	for (int i = 0; i < 12; i++) {
+		int start = base + 9 * i;
+
+		for (int j = 0; j < 24; j++)
+			in.idx[first + 24 * i + j] = start + order[j];
+		for (int j = 0; j < 9; j++) {
+			int k = start + j;
+
+			in.pos[k][0] = i + (v[j] - 1) / 32.f;
+			in.pos[k][1] = -10;
+			in.pos[k][2] = (u[j] - 1) / 64.f;
+			in.attr[k].normal[0] = 1;
+			memset(in.attr[k].color, 128, 4);
+			in.attr[k].uv[0] = u[j] / 128.f;
+			in.attr[k].uv[1] = v[j] / 128.f;
+		}
+	}
+	assert(palm_build(&out, count, in.pos, in.attr, in.idx, 1));
+	assert(!memcmp(out.idx, in.idx, 6 * count));
+	assert(!memcmp(out.pos, in.pos, 12 * n));
+	assert(!memcmp(out.attr, in.attr, 24 * n));
+	for (int i = 0; i < 288; i++)
+		assert(out.idx[first + 288 + i] == in.idx[first + i] + 108);
+	for (int i = 0; i < 12; i++) {
+		int root = n + i * 9 + 6;
+		int tip = root - 3;
+		struct palm_attr *a = &out.attr[tip];
+
+		assert(!memcmp(out.pos[root], in.pos[root - 108], 12));
+		assert(out.pos[tip][0] > i && out.pos[tip][0] < i + 3.5f);
+		assert(out.pos[tip][1] > -10 && out.pos[tip][2] > 0);
+		assert(a->normal[2] > 0 && a->normal[0] < 1);
+		assert(a->color[0] < 128 && a->color[3] == 128);
+		assert(!memcmp(a->uv, in.attr[tip - 108].uv, 8));
+	}
+	assert(palm_build(&out, count, in.pos, in.attr, in.idx, 0));
+	assert(!memcmp(out.pos[n + 3], in.pos[base + 6], 12));
+	assert(palm_build(&out, count, in.pos, in.attr, in.idx, 1));
+	/* Follow a moving frond without shifting its neighbors. */
+	float x = out.pos[n + 3][0];
+
+	for (int i = 0; i < 9; i++)
+		in.pos[base + i][0] += 2;
+	assert(palm_build(&out, count, in.pos, in.attr, in.idx, 1));
+	assert(out.pos[n + 6][0] == 2 && out.pos[n + 15][0] == 1);
+	assert(fabsf(out.pos[n + 3][0] - x - 2) < 1e-5f);
+	assert(!palm_build(&out, 112, in.pos, in.attr, in.idx, 1));
+	assert(!palm_build(&out, count, NULL, in.attr, in.idx, 1));
+	assert(!palm_build(&out, count, in.pos, NULL, in.idx, 1));
+	assert(!palm_build(&out, count, in.pos, in.attr, NULL, 1));
+	in.idx[first + 287] = n;
+	assert(!palm_build(&out, count, in.pos, in.attr, in.idx, 1));
+	in.idx[first + 287] = n - 9;
+	in.attr[n - 1].uv[0] = .51f;
+	assert(!palm_build(&out, count, in.pos, in.attr, in.idx, 1));
+	if (base) {
+		in.attr[n - 1].uv[0] = 63.f / 128;
+		in.idx[0] = base;
+		assert(!palm_build(&out, count, in.pos, in.attr, in.idx, 1));
+	}
 }
 
 static void check_reed_mesh(const struct bed_mesh *mesh)
@@ -894,6 +997,9 @@ static void test_mesh_materials(void)
 
 int main(void)
 {
+	test_palm_sand();
+	test_palm(0);
+	test_palm(120);
 	test_dds_parser();
 	test_hash_and_env();
 	test_packs_and_async();

@@ -131,28 +131,53 @@ static GfxWorldItem *load_items(NSString *key, uint32_t *n, uint32_t instances)
 }
 
 static GfxDraw *extras;
-static NSUInteger nextras;
+static NSUInteger nextras, nbefore;
+
+static NSUInteger draw_index(NSNumber *value, NSUInteger limit, NSString *part)
+{
+	require(value && CFGetTypeID((CFTypeRef)value) == CFNumberGetTypeID() &&
+			!CFNumberIsFloatType((CFNumberRef)value) &&
+			value.unsignedIntegerValue <= limit,
+		part);
+	return value.unsignedIntegerValue;
+}
 
 static void load_extras(void)
 {
 	NSArray *extra = snapshot[@"extra"];
+	NSNumber *before = snapshot[@"before"];
 
+	require(!extra || [extra isKindOfClass:NSArray.class], @"draw list");
 	nextras = extra.count;
 	require(nextras <= 32768, @"draw count");
+	/* Older snapshots bake every draw before the world into the sky. */
+	nbefore = before ? draw_index(before, nextras, @"early draw count") : 0;
 	extras = calloc(nextras, sizeof(*extras));
 	require(!nextras || extras, @"draw allocation");
 	for (NSUInteger i = 0; i < nextras; i++) {
 		NSDictionary *part = extra[i];
+
+		require([part isKindOfClass:NSDictionary.class], @"draw");
 		NSData *data = part[@"state"], *idx = part[@"indices"];
+		NSArray *streams = part[@"streams"], *images = part[@"images"];
 		GfxDraw *d = &extras[i];
 
-		require(data.length == sizeof(*d), @"draw size");
+		require([data isKindOfClass:NSData.class] &&
+				data.length == sizeof(*d) &&
+				[idx isKindOfClass:NSData.class],
+			@"draw size");
+		require([streams isKindOfClass:NSArray.class] &&
+				streams.count == GFX_NSTREAMS &&
+				[images isKindOfClass:NSArray.class] &&
+				images.count == 8,
+			@"draw resources");
 		memcpy(d, data.bytes, sizeof(*d));
 		d->vs_tokens = d->ps_tokens = NULL;
 		d->ibuf = NULL;
 		require(!d->vs.prog && !d->fs.prog && d->fs.nstages <= 8 &&
 				d->vs.nlights <= GFX_NLIGHTS &&
-				d->vs.ntex <= 8 && d->count <= 1000000 &&
+				d->vs.ntex <= 8 && d->count &&
+				d->count <= 1000000 &&
 				d->prim >= GFX_POINTLIST &&
 				d->prim <= GFX_TRIANGLEFAN,
 			@"fixed draw");
@@ -161,25 +186,26 @@ static void load_extras(void)
 					d->vs.el[k].stream < GFX_NSTREAMS,
 				@"vertex layout");
 		for (int k = 0; k < GFX_NSTREAMS; k++) {
-			NSData *stream = part[@"streams"][k];
+			NSData *stream = streams[k];
 
-			require(stream.length == d->size[k], @"stream");
+			require([stream isKindOfClass:NSData.class] &&
+					stream.length == d->size[k],
+				@"stream");
 			d->buf[k] = NULL;
 			d->data[k] = stream.length ? stream.bytes : NULL;
 		}
 		for (int k = 0; k < 8; k++) {
-			NSUInteger id =
-				[part[@"images"][k] unsignedIntegerValue];
-
-			require(id <= [snapshot[@"textures"] count],
+			NSUInteger id = draw_index(
+				images[k], [snapshot[@"textures"] count],
 				@"texture index");
+
 			d->tex[k] = textures[id];
 		}
 		uint32_t n = d->prim == GFX_TRIANGLEFAN ?
 				     d->count + 2 :
 				     vertex_count(d->prim, d->count);
 
-		require(!idx.length ||
+		require((!idx.length && !d->index_size) ||
 				((d->index_size == 2 || d->index_size == 4) &&
 				 idx.length == n * d->index_size),
 			@"index count");
@@ -368,11 +394,14 @@ static void draw_scene(int refresh)
 			g_pbr.sky_at = g_serial;
 			g_pbr.sky_target = g_rt;
 		}
+		if (use_sky)
+			for (NSUInteger k = 0; k < nbefore; k++)
+				gfx_draw(&extras[k]);
 		require(gfx_world_draw(&world), @"world draw");
 		if (studio_debug)
 			return;
 		if (use_sky)
-			for (NSUInteger k = 0; k < nextras; k++)
+			for (NSUInteger k = nbefore; k < nextras; k++)
 				gfx_draw(&extras[k]);
 		gfx_scene_done(color, &scene);
 	}

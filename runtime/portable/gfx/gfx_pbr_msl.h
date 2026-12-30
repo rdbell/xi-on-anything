@@ -592,6 +592,10 @@
 	"    }\n"                                                            \
 	"    if (M.flags & 8192u)\n"                                         \
 	"      result = mix(pbr_linear(o.rgb), result, 0.55);\n"             \
+	"    if (k_dune == DUNE_SAND || k_dune == DUNE_FOOT)\n"              \
+	"      result = dune_shore(result, i.wpos, M, day);\n"               \
+	"    if (k_dune == DUNE_FOOT)\n"                                     \
+	"      result = mix(pbr_linear(o.rgb), result, foot);\n"             \
 	"    o.rgb = pow(max(result, 0.0), float3(1.0 / 2.2));\n"            \
 	"  }\n"
 

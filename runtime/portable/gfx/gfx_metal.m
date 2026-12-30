@@ -2223,7 +2223,7 @@ static id<MTLRenderPipelineState> pipeline_for(const PipeKey *k,
 
 static uint32_t pbr_fixed_leaf(const GfxDraw *d);
 static int pbr_draw_reeds(const GfxDraw *d);
-static int pbr_draw_bed(const GfxDraw *d);
+static int pbr_draw_plant(const GfxDraw *d);
 
 static id<MTLRenderPipelineState> pipeline(const GfxDraw *d, int *water,
 					   int leaf)
@@ -2789,6 +2789,7 @@ static void scene_mips(const GfxDraw *d)
 
 #ifdef XI_STUDIO_CAPTURE
 static void studio_extra(const GfxDraw *d);
+static void studio_clear(void);
 #endif
 
 static void cloud_note(const GfxDraw *d);
@@ -2809,7 +2810,10 @@ void gfx_draw(const GfxDraw *d)
 		pbr_sky(d);
 	else if (d->pipe.blend)
 		cloud_note(d);
-	if (d->count != 4 || !g_pbr_hashing || !pbr_draw_bed(d))
+	if (!g_pbr_hashing ||
+	    (d->count != 4 && d->count != 16 && d->count != 96 &&
+	     d->count != 208) ||
+	    !pbr_draw_plant(d))
 		draw_encode(d);
 	g_cmd_draws++;
 	gfx_trace.draws++;
@@ -2824,7 +2828,8 @@ void gfx_draw(const GfxDraw *d)
 		g_prof.draw_ns += gfx_now_ns() - t0, g_prof.draws++;
 }
 
-static id<MTLTexture> pbr_fixed_albedo(const GfxDraw *d, GfxSampler *sk);
+static id<MTLTexture> pbr_fixed_albedo(const GfxDraw *d, GfxSampler *sk,
+				       int *door);
 enum { WATER_OCEAN = GFX_WATER_REFLECTION + 1 };
 
 static int water_mode(const GfxDraw *d);
@@ -3046,13 +3051,13 @@ static int draw_encode(const GfxDraw *d)
 			}
 			if (g_pbr_hashing && i == 0 && t->pbr_hash &&
 			    view == t->view && t != g_rt) {
-				id<MTLTexture> art = pbr_fixed_albedo(d, &sk);
+				id<MTLTexture> art =
+					pbr_fixed_albedo(d, &sk, &door);
 
-				if (art) {
+				if (art)
 					view = art;
+				if (door)
 					door_sampler = sk;
-					door = 1;
-				}
 			}
 			if (g_bound.tex[i] != view)
 				[g_enc setFragmentTexture:view
@@ -3370,6 +3375,9 @@ void gfx_clear(uint32_t nrects, const int32_t *rects, uint32_t flags,
 		flags &= 1;
 	if (!flags)
 		return;
+#ifdef XI_STUDIO_CAPTURE
+	studio_clear();
+#endif
 	@autoreleasepool {
 		float c[4] = { ((color >> 16) & 255) / 255.0f,
 			       ((color >> 8) & 255) / 255.0f,
@@ -7223,6 +7231,7 @@ static const char WORLD_MSL[] =
 	"constant bool k_lamp_atmosphere [[function_constant(24)]];\n"
 	"constant bool k_sun_wall [[function_constant(22)]];\n"
 	"constant bool k_sun_depth [[function_constant(25)]];\n"
+	"constant int k_dune [[function_constant(26)]];\n"
 	"constant bool k_understory [[function_constant(19)]];\n"
 	"constant bool k_lamps [[function_constant(6)]];\n"
 	"constant int k_soft [[function_constant(7)]];\n" /* sh_variant */
@@ -7253,7 +7262,8 @@ static const char WORLD_MSL[] =
 	"  float tuft = smoothstep(.34,.70,patch+.45*(cell-.5));\n"
 	"  float3 tint = mix(float3(.99,.86,.81),float3(.98,1.04,.91),tuft);\n"
 	"  return base*tint*(.98+relief);\n"
-	"}\n"
+	"}\n" DUNE_MSL
+	"constant bool k_sand = k_dune == DUNE_SAND || k_dune == DUNE_FOOT;\n"
 	/* Carry the grain across separate patches of the same trunk. */
 	"static float bark_noise(texture2d<float> noise, float3 p) {\n"
 	"  constexpr sampler linear(address::repeat, filter::linear);\n"
@@ -7556,6 +7566,11 @@ static const char WORLD_MSL[] =
 	"  constant WI& in = I[D.inst];\n"
 	"  if (!k_atest && D.moss == 2u) deck_fade(v,in.world,D.eye.xyz);\n"
 	"  float4 wp = in.world * float4(v.pos, 1.0);\n"
+	/* Lower the leaves into the sand before the terrain disappears. */
+	"  if (!k_atest && D.moss == 3u) {\n"
+	"    float d = distance(wp.xyz, D.eye.xyz);\n"
+	"    wp.y += 1.7 * smoothstep(48., 80., d) + max(d - 80., 0.);\n"
+	"  }\n"
 	"  float3 n = (float4(v.nrm, 0.0) * in.world_inv).xyz;\n"
 	"  if (D.flags & 32u) n = normalize(n);\n"
 	"  VO o;\n"
@@ -7627,6 +7642,7 @@ static const char WORLD_MSL[] =
 	"                         depth2d_array<float> zlsm [[texture(8), function_constant(k_lamps)]],\n" PBR_TEXTURES_MSL
 	"    constant Sky& dome [[buffer(17), function_constant(k_pbr)]],\n"
 	"    texture2d<float> grain [[texture(12), function_constant(k_pbr)]],\n"
+	"    texture2d<float> roots [[texture(13), function_constant(k_sand)]],\n"
 	"                         constant float4x4* lsmm [[buffer(15), function_constant(k_lamps)]]) {\n"
 	"  float3 c = i.col.rgb, sun = i.sun, amb = i.amb, lmp = i.lmp;\n"
 	"  float shv = 1.0;\n"
@@ -7687,6 +7703,19 @@ static const char WORLD_MSL[] =
 	"  if (use_pbr) {\n"
 	"    float3 tint = (M.flags & 128u) ? i.col.rgb : float3(1.0);\n"
 	"    r = pbr_surface(M, i.wpos, normalize(N), i.uv, tint, t, s, nm, orm, orig, false, false, k_atest, k_spec ? SPc.k.w : 0.15, k_shadow ? S.dir.xyz : float3(0));\n"
+	"    if (k_dune == DUNE_GATE || k_dune == DUNE_WRECK ||\n"
+	"        k_dune == DUNE_OUTPOST) {\n"
+	"      float3 low = pbr_linear(t.sample(s, i.uv, bias(1.35)).rgb * tint);\n"
+	"      float weight = k_dune == DUNE_WRECK ? .65 : .53;\n"
+	"      r.base = mix(r.base, low * M.color.rgb, weight);\n"
+	"      dune_wood(r, i.uv, i.wpos, normalize(N), k_dune);\n"
+	"    }\n"
+	"    if (k_dune == DUNE_BEAM) {\n"
+	"      float mark = mud(i.wpos.xz * 1.23 + i.wpos.y * .45) - .5;\n"
+	"      float wear = smoothstep(.025, .23, r.base.g + .09 * mark);\n"
+	"      r.base *= mix(float3(.78, .55, .42), float3(2., 1.66, 1.32), wear);\n"
+	"      r.n = normalize(r.n - .14 * (r.n - normalize(N)));\n"
+	"    }\n"
 	/* Keep the game's MODULATE2X on diffuse color in linear light. */
 	"    if (door) r.base = saturate(2.0 * r.base);\n"
 	"    if ((M.flags & 512u) && !r.water) use_pbr = false;\n"
@@ -7699,6 +7728,44 @@ static const char WORLD_MSL[] =
 	"  float4 tx = t.sample(s, i.uv);\n"
 	"  if (cutout && (M.flags & 16u)) tx.a = orig.sample(s, i.uv).a;\n"
 	"  if (use_pbr) tx.a = r.alpha;\n"
+	"  float foot = 1.;\n"
+	/* Keep the moonlit cliffs lighter than the gate in front of them. */
+	"  if ((k_dune == DUNE_CLIFF || k_dune == DUNE_FOOT) && !use_pbr) {\n"
+	"    float day = pbr_day(I[i.inst].ambient.rgb);\n"
+	"    float3 cliff = dune_chalk(tx.rgb, N, i.wpos, i.uv, t, s);\n"
+	"    tx.rgb = mix(tx.rgb * 1.14, cliff, smoothstep(.15, .63, day));\n"
+	"  }\n"
+	/* The foot of the cliff shares a sheet with the sand below it. */
+	"  if (k_pbr && k_dune == DUNE_FOOT && !use_pbr) {\n"
+	"    foot = smoothstep(.62, .86, tx.g);\n"
+	"    r.base = pbr_linear(tx.rgb * .98);\n"
+	"    r.n = normalize(N);\n"
+	"    r.v = normalize(M.camera.xyz - i.wpos);\n"
+	"    r.rough = .59;\n"
+	"    r.a2 = pbr_a2(r.rough, r.n, k_spec ? SPc.k.w : .15);\n"
+	"    r.f0 = float3(.04);\n"
+	"    r.boost = .95;\n"
+	"    r.visibility = 1.;\n"
+	"    r.ao = .94;\n"
+	"    use_pbr = true;\n"
+	"  }\n"
+	"  if (use_pbr && k_sand) {\n"
+	"    constant WI& wi = I[i.inst];\n"
+	"    float sun = -wi.sun_dir.y * wi.sun_col.g;\n"
+	"    dune_sand(r, i.wpos, -normalize(geom).y,\n"
+	"              wi.sun_dir.w > 0. ? sun : 0.);\n"
+	"    if (roots.get_width() > 1) {\n"
+	"      constexpr sampler linear(filter::linear, mip_filter::linear);\n"
+	"      float2 uv = i.wpos.xz / float2(2048., 1024.) + .5;\n"
+	"      float4 bed = roots.sample(linear, uv);\n"
+	"      float dy = abs(i.wpos.y - (51. * bed.g - 32.));\n"
+	"      float dark = bed.a * (1. - smoothstep(1.2, 3., dy));\n"
+	"      dark *= smoothstep(.55, .92, -normalize(geom).y);\n"
+	"      r.base *= 1. - .64 * dark;\n"
+	"      r.ao *= 1. - .47 * dark;\n"
+	"    }\n"
+	"    N = mix(N, r.n, foot);\n"
+	"  }\n"
 	"  if (k_atest && (thin || (use_pbr && (M.flags & 8192u) &&\n"
 	"      (M.flags & 24u) == 24u)))\n"
 	"    tx.a = leaf_alpha(orig, s, i.uv, tx.a);\n"
@@ -8279,6 +8346,9 @@ static ScenePipe *scene_pipe_find(ScenePipe *v, uint32_t n, uint64_t key)
 /* Other zones keep the plain shader, so their frames stay exact. */
 #define WK_UNDERSTORY (1ull << 57)
 #define WK_BACKLIGHT (1ull << 56)
+/* One bit per material keeps fallback pipelines from exchanging them. */
+#define WK_DUNE_SHIFT 49
+#define WK_DUNES (127ull << WK_DUNE_SHIFT)
 
 /*
  * Both keys have five effect bits after the fixed draw state. A fallback
@@ -8289,7 +8359,7 @@ static id<MTLRenderPipelineState> scene_pipe_near(ScenePipe *v, uint32_t n,
 {
 	uint64_t same = ((1ull << fixed) - 1) | WK_CANOPY;
 	uint64_t unbound = ((31ull << fixed) | WK_SIMPLE | WK_CROWNS |
-			    WK_UNDERSTORY | WK_BACKLIGHT) &
+			    WK_UNDERSTORY | WK_BACKLIGHT | WK_DUNES) &
 			   ~key;
 	void *best = NULL;
 	int score = -1;
@@ -8390,6 +8460,8 @@ static void scene_pipes_prewarm(void)
 		return;
 	while (fread(h, 4, 2, f) == 2 && h[0] == SCENE_PIPE_MAGIC &&
 	       h[1] <= 1 && fread(&key, 8, 1, f) == 1) {
+		if (!h[1] && (key & WK_DUNES) && (!g_pbr.on || !g_pbr.valkurm))
+			continue;
 		if (h[1] == 0 && world_init())
 			world_pipe(key, 0), n++;
 		else if (h[1] == 1 && chars_init())
@@ -8945,9 +9017,11 @@ static void world_start(ScenePipe *e)
 		const char *depth_env = getenv("FFXI_PBR_CANOPY_DEPTH");
 		bool canopy_depth = depth_env && atoi(depth_env);
 		bool backlight = (k & WK_BACKLIGHT) != 0;
+		int32_t dune = pbr ? (k & WK_DUNES) >> WK_DUNE_SHIFT : 0;
 		const char *wall = getenv("FFXI_SHADOW_WALL_CONTACT");
 		bool contact = pbr && !ba && wall && atoi(wall);
 
+		[fc setConstantValue:&dune type:MTLDataTypeInt atIndex:26];
 		[fc setConstantValue:&canopy type:MTLDataTypeBool atIndex:12];
 		[fc setConstantValue:&simple type:MTLDataTypeBool atIndex:13];
 		[fc setConstantValue:&canopy_depth
@@ -9514,6 +9588,9 @@ static int world_draw(const GfxWorldFrame *f, int door)
 		/* Alpha-tested draws share the optional bend stream. */
 		[g_enc setVertexBuffer:fb offset:fo atIndex:5];
 		[g_enc setFragmentBuffer:fb offset:fo atIndex:1];
+		if (g_pbr.on && g_pbr.valkurm && g_pbr.zone == 103)
+			[g_enc setFragmentTexture:g_pbr.roots ?: g_pbr.white
+					  atIndex:13];
 		if (g_pbr.on)
 			cloud_bind();
 		[g_enc setVertexBuffer:ib offset:io atIndex:2];
@@ -9602,9 +9679,17 @@ static int world_draw(const GfxWorldFrame *f, int door)
 								 g_fxs.aniso);
 			const struct GfxPbrMatParams *m = NULL;
 			int simple = 0;
+			uint64_t dune = 0;
+
+			if (!door && pixel && g_pbr.on && g_pbr.valkurm &&
+			    g_pbr.zone == 103)
+				dune = valkurm_material(it->tex->pbr_hash);
+			/* Opaque and blended cliff faces share one sheet. */
+			bool cliff = dune == DUNE_CLIFF || dune == DUNE_FOOT;
 
 			if (g_pbr.on)
-				m = pbr_bind(it->tex, it->mesh_hash, !blend, 0,
+				m = pbr_bind(it->tex, it->mesh_hash,
+					     !blend && !cliff, 0,
 					     !blend && !door &&
 						     !(it->flags &
 						       GFX_WORLD_ATEST),
@@ -9614,6 +9699,8 @@ static int world_draw(const GfxWorldFrame *f, int door)
 						  atIndex:0];
 			uint64_t variant = pixel && simple ? WK_SIMPLE : 0;
 
+			if (cliff ? !m : !simple)
+				variant |= dune << WK_DUNE_SHIFT;
 			if (pixel && m && crown_enabled(it))
 				variant |= WK_CROWNS;
 			if (backlight && m &&
@@ -9643,8 +9730,11 @@ static int world_draw(const GfxWorldFrame *f, int door)
 				canopy_state(&dc, m, g_pbr.iv + 12);
 				dc.style |= mesh->taper << 31;
 			}
-			if (!door && g_pbr.have_view && geo_deck(it)) {
-				dc.moss = WORLD_DECK;
+			if (!door && g_pbr.have_view &&
+			    (it->tex == g_pbr.rosettes || geo_deck(it))) {
+				dc.moss = it->tex == g_pbr.rosettes ?
+						  WORLD_ROSETTES :
+						  WORLD_DECK;
 				memcpy(dc.eye, g_pbr.iv + 12, 12);
 			}
 			[g_enc setVertexBytes:&dc length:sizeof dc atIndex:4];

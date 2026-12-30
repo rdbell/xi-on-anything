@@ -85,20 +85,39 @@ static NSData *studio_depth(void)
 }
 
 static NSMutableDictionary *studio_pending;
-static GfxTex *studio_target;
+static GfxTex *studio_target, *studio_z;
 static uint64_t studio_serial;
 static NSString *studio_output;
 
-int gfx_studio_requested(void)
+static void studio_reset(void)
 {
-	static int checked;
+	[studio_pending release];
+	studio_pending = nil;
+	studio_target = studio_z = NULL;
+}
+
+/* Replaying early draws cannot reproduce a later clear of their target. */
+static void studio_clear(void)
+{
+	if (studio_pending && studio_target == g_rt &&
+	    !studio_pending[@"world"])
+		studio_reset();
+}
+
+/* Only the world batch can claim a request. A cutout may be offscreen. */
+static int studio_request(int claim)
+{
+	static int checked, plants;
 	static NSString *request;
+	static uint64_t missed;
 
 	@autoreleasepool {
 		if (!checked) {
 			const char *path = getenv("FFXI_STUDIO_DIR");
+			const char *flag = getenv("FFXI_STUDIO_PLANTS");
 
 			checked = 1;
+			plants = flag && !strcmp(flag, "1");
 			if (path && *path) {
 				NSString *dir = @(path);
 
@@ -110,18 +129,63 @@ int gfx_studio_requested(void)
 							@"frame.xiscene"] copy];
 			}
 		}
-		if (studio_pending && studio_serial != g_serial) {
-			[studio_pending release];
-			studio_pending = nil;
-		}
+		if (!request || (!claim && !plants) || missed == g_serial)
+			return 0;
 		NSFileManager *fm = NSFileManager.defaultManager;
 
-		if (!request || studio_pending ||
-		    ![fm fileExistsAtPath:request] ||
-		    [fm fileExistsAtPath:studio_output])
+		if (![fm fileExistsAtPath:request] ||
+		    [fm fileExistsAtPath:studio_output]) {
+			/* Late requests need the next frame's first plant. */
+			if (!claim)
+				missed = g_serial;
 			return 0;
-		return [fm removeItemAtPath:request error:NULL];
+		}
+		return !claim || [fm removeItemAtPath:request error:NULL];
 	}
+}
+
+static int studio_same_target(void)
+{
+	return studio_serial == g_serial && studio_target == g_rt &&
+	       studio_z == g_ds && !g_rt_face && !g_rt_level;
+}
+
+int gfx_studio_requested(void)
+{
+	if (studio_pending) {
+		if (studio_serial == g_serial && studio_pending[@"world"])
+			return 0;
+		if (!studio_same_target())
+			studio_reset();
+	}
+	if (studio_request(1))
+		return 1;
+	studio_reset();
+	return 0;
+}
+
+static int studio_backdrop(void)
+{
+	NSData *sky = studio_pixels(g_rt);
+
+	if (!sky)
+		return 0;
+	studio_pending = [@{
+		@"imageIDs": [NSMutableDictionary dictionary],
+		@"textures": [NSMutableArray array],
+		@"extra": [NSMutableArray array],
+		@"sky": sky
+	} mutableCopy];
+	NSData *z = studio_depth();
+
+	if (z)
+		studio_pending[@"backdropDepth"] = z;
+	if (g_ds && g_ds->fmt == F_D16)
+		studio_pending[@"depth16"] = @YES;
+	studio_serial = g_serial;
+	studio_target = g_rt;
+	studio_z = g_ds;
+	return 1;
 }
 
 static NSDictionary *studio_texture(GfxTex *t)
@@ -213,31 +277,39 @@ void gfx_studio_capture(const GfxWorldFrame *frame,
 		    g_rt->h != frame->vp[3]) {
 			fprintf(stderr,
 				"Studio needs a native-size viewport\n");
+			studio_reset();
 			return;
 		}
-		struct studio_table table = { [NSMutableDictionary dictionary],
-					      [NSMutableArray array],
+		if (studio_pending && !studio_same_target())
+			studio_reset();
+		if (!studio_pending && !studio_backdrop()) {
+			fprintf(stderr, "Studio cannot read the backdrop\n");
+			return;
+		}
+		struct studio_table table = { studio_pending[@"imageIDs"],
+					      studio_pending[@"textures"],
 					      [NSMutableArray array] };
-		NSData *sky = studio_pixels(g_rt);
 		NSData *draws = studio_items(&table, frame->item, frame->nitem);
 		NSData *casters =
 			studio_items(&table, shadow->item, shadow->nitem);
 		NSData *zone = studio_items(&table, items, nitems);
 		GfxGiFrame light = *gi;
 
-		if (!sky || !draws || !casters || !zone) {
+		if (!draws || !casters || !zone) {
+			studio_reset();
 			fprintf(stderr, "Studio cannot read scene resources\n");
 			return;
 		}
+		NSUInteger before = [studio_pending[@"extra"] count];
+
+		if (before)
+			studio_pending[@"before"] = @(before);
 		light.light = NULL;
-		studio_pending = [@{
+		[studio_pending addEntriesFromDictionary:@{
 			@"version": @(STUDIO_VERSION),
 			@"zone": @(gfx_pbr_pack_get_zone()),
 			@"weather": @(g_weather),
 			@"fixed": @(g_fixed_light),
-			@"textures": table.textures,
-			@"extra": [NSMutableArray array],
-			@"imageIDs": table.ids,
 			@"buffers": table.buffers,
 			@"world": [NSData
 				dataWithBytes:frame
@@ -268,17 +340,9 @@ void gfx_studio_capture(const GfxWorldFrame *frame,
 			@"cluster": [NSData
 				dataWithBytes:g_lamps.l
 				       length:g_lamps.n * sizeof(g_lamps.l[0])],
-			@"sky": sky,
 			@"effects": [NSData dataWithBytes:&g_fxs
 						   length:sizeof(g_fxs)]
-		} mutableCopy];
-		NSData *z = studio_depth();
-
-		if (z) {
-			studio_pending[@"backdropDepth"] = z;
-			if (g_ds->fmt == F_D16)
-				studio_pending[@"depth16"] = @YES;
-		}
+		}];
 		if (pbr_have_sky()) {
 			studio_pending[@"skylight"] = [NSData
 				dataWithBytes:&g_pbr.dome
@@ -288,19 +352,13 @@ void gfx_studio_capture(const GfxWorldFrame *frame,
 				       length:g_pbr.sky_count *
 					      sizeof(struct sky_vertex)];
 		}
-		studio_serial = g_serial;
-		studio_target = g_rt;
 	}
 }
 
-/* Clouds, doors and animated foliage follow the static world draw. */
-static void studio_extra(const GfxDraw *d)
+static int studio_save_draw(const GfxDraw *d)
 {
-	if (!studio_pending || studio_target != g_rt ||
-	    studio_serial != g_serial)
-		return;
 	if (d->vs.prog || d->fs.prog)
-		return;
+		return 0;
 	/* Sun flares blend over the world before the interface. */
 	if (d->vs.rhw &&
 	    (!d->pipe.blend || d->pipe.src != 5 || d->pipe.dst != 2 ||
@@ -309,7 +367,7 @@ static void studio_extra(const GfxDraw *d)
 	     g_rt_face || g_rt_level || !d->fs.nstages ||
 	     d->fs.st[0].tex != 1 ||
 	     (d->prim != GFX_TRIANGLELIST && d->prim != GFX_TRIANGLESTRIP)))
-		return;
+		return 0;
 	@autoreleasepool {
 		GfxDraw draw = *d;
 		NSMutableArray *streams = [NSMutableArray array];
@@ -327,7 +385,7 @@ static void studio_extra(const GfxDraw *d)
 				NSDictionary *image = studio_texture(t);
 
 				if (!image)
-					return;
+					return 0;
 				[textures addObject:image];
 				ids[key] = @(textures.count);
 			}
@@ -341,7 +399,7 @@ static void studio_extra(const GfxDraw *d)
 
 			if (b) {
 				if (d->buf_off[i] > b->size)
-					return;
+					return 0;
 				bytes = (uint8_t *)b->b.contents +
 					d->buf_off[i];
 				size = b->size - d->buf_off[i];
@@ -362,7 +420,7 @@ static void studio_extra(const GfxDraw *d)
 
 		if (d->ibuf) {
 			if (len + d->ibuf_off > d->ibuf->size)
-				return;
+				return 0;
 			idx = (uint8_t *)d->ibuf->b.contents + d->ibuf_off;
 		}
 		draw.indices = NULL;
@@ -380,13 +438,50 @@ static void studio_extra(const GfxDraw *d)
 				[NSData dataWithBytes:idx length:idx ? len : 0]
 		}];
 	}
+	return 1;
+}
+
+/* Save the backdrop before the first animated cutout on a native target. */
+static void studio_extra(const GfxDraw *d)
+{
+	static uint64_t checked;
+
+	if (studio_pending && studio_serial != g_serial)
+		studio_reset();
+	if (!studio_pending) {
+		if (checked == g_serial || !g_rt || g_rt->virt || g_rt_level ||
+		    g_rt_face || !d->caster || !d->tex[0] || !d->depth.zwrite ||
+		    d->fs.alpha_func != 5 || d->vs.rhw || d->vs.prog ||
+		    d->fs.prog)
+			return;
+		checked = g_serial;
+		if (!studio_request(0))
+			return;
+		@autoreleasepool {
+			if (!studio_backdrop())
+				return;
+		}
+	}
+	if (studio_target != g_rt)
+		return;
+	/* Fall back to the full backdrop if any early draw cannot replay. */
+	if (!studio_pending[@"world"] &&
+	    (!studio_same_target() || d->depth.stencil)) {
+		studio_reset();
+		return;
+	}
+	if (!studio_save_draw(d) && !studio_pending[@"world"])
+		studio_reset();
 }
 
 static void studio_finish(GfxTex *color, const GfxScene *s)
 {
-	if (!studio_pending || color != studio_target ||
-	    studio_serial != g_serial || !s)
+	if (!studio_pending || color != studio_target || !s)
 		return;
+	if (studio_serial != g_serial || !studio_pending[@"world"]) {
+		studio_reset();
+		return;
+	}
 	@autoreleasepool {
 		NSError *error = nil;
 
@@ -395,7 +490,14 @@ static void studio_finish(GfxTex *color, const GfxScene *s)
 		studio_pending[@"time"] = @(g_pbr.time);
 		studio_pending[@"scene"] =
 			[NSData dataWithBytes:s length:sizeof(*s)];
-		studio_pending[@"reference"] = studio_pixels(color);
+		NSData *reference = studio_pixels(color);
+
+		if (!reference) {
+			fprintf(stderr, "Studio cannot read the reference\n");
+			studio_reset();
+			return;
+		}
+		studio_pending[@"reference"] = reference;
 		NSData *data = [NSPropertyListSerialization
 			dataWithPropertyList:studio_pending
 				      format:NSPropertyListBinaryFormat_v1_0
@@ -410,8 +512,7 @@ static void studio_finish(GfxTex *color, const GfxScene *s)
 		else
 			fprintf(stderr, "Studio saved %lu bytes\n",
 				data.length);
-		[studio_pending release];
-		studio_pending = nil;
+		studio_reset();
 	}
 }
 #endif

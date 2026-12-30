@@ -7,7 +7,9 @@
 #include "gfx_pbr_model.h"
 #include "gfx_reeds.h"
 #include "gfx_reed_beds.h"
+#include "gfx_palm.h"
 #include "gfx_skylight.h"
+#include "gfx_dunes_msl.h"
 #include <float.h>
 
 struct metal_material {
@@ -58,11 +60,21 @@ struct metal_batch {
 	size_t nitems, ninst, nworld, ninv, nplacements;
 };
 
+/* Other zones share these textures. Keep the artwork local to Valkurm. */
+static const uint64_t valkurm_plants[] = {
+	0x0702817f8bb2d53eull,
+	0x123e6c3ddd305064ull,
+	0xef5b1defd050a8a1ull,
+	0x67ed6488d4403e49ull,
+};
+
+enum { PLANT_COUNT = sizeof(valkurm_plants) / sizeof(valkurm_plants[0]) };
+
 static struct {
 	struct GfxPbrEnvCfg env;
 	int on, global, sky, doors, clouds, lamps, reflect, ocean;
 	int mirror;
-	int door_shade, lamp_fade, paving_tint, town_shade;
+	int door_shade, lamp_fade, paving_tint, town_shade, valkurm;
 	struct sky_vertex sky_mesh[640 * 3];
 	unsigned int sky_count;
 	struct sky_light dome;
@@ -80,6 +92,8 @@ static struct {
 	struct GfxPbrZoneCfg cfg;
 	struct GfxPbrWater surface;
 	struct GfxPbrReedBeds beds;
+	id<MTLTexture> palms[PLANT_COUNT], roots;
+	GfxTex *rosettes;
 	id<MTLBuffer> shoreline;
 	id<MTLRenderPipelineState> surface_pipe, mirror_pipe;
 	MTLPixelFormat surface_format, mirror_format;
@@ -168,6 +182,7 @@ static void metal_pbr_init(void)
 	const char *lamp_fade = getenv("FFXI_PBR_LAMP_FADE");
 	const char *paving = getenv("FFXI_PBR_PAVING_TINT");
 	const char *town = getenv("FFXI_PBR_TOWN_SHADE");
+	const char *dunes = getenv("FFXI_PBR_VALKURM");
 	const char *water = getenv("FFXI_PBR_WATER");
 	const char *ocean = getenv("FFXI_PBR_OCEAN");
 	const char *mirror = getenv("FFXI_PBR_WATER_MIRROR");
@@ -178,6 +193,7 @@ static void metal_pbr_init(void)
 	g_pbr.door_shade = door_shade && atoi(door_shade);
 	g_pbr.paving_tint = paving && atoi(paving);
 	g_pbr.town_shade = town && atoi(town);
+	g_pbr.valkurm = dunes && !strcmp(dunes, "1");
 	g_pbr.lamps = lamps && atoi(lamps);
 	g_pbr.lamp_fade = lamp_fade && atoi(lamp_fade);
 	g_pbr.reflect = water && atoi(water);
@@ -410,7 +426,21 @@ static int pbr_element(const GfxDraw *d, int reg, int type, int offset)
 	       d->u.offset[reg] == offset;
 }
 
-static int pbr_draw_bed(const GfxDraw *d)
+static id<MTLTexture> pbr_valkurm_plant(const GfxDraw *d)
+{
+	if (!g_pbr.valkurm || g_pbr.zone != 103 || !d->tex[0] ||
+	    d->fs.alpha_func != 5 || d->vs.prog || d->water ||
+	    d->fs.nstages != 1 || d->fs.st[0].tex != 1 ||
+	    d->fs.st[0].projected || gfx_pbr_pack_get_zone() != 103)
+		return nil;
+	for (int i = 0; i < PLANT_COUNT; i++)
+		if (d->tex[0]->pbr_hash == valkurm_plants[i])
+			return g_pbr.palms[i];
+	return nil;
+}
+
+/* Animated palms and reed beds use the same two vertex streams. */
+static int pbr_draw_plant(const GfxDraw *d)
 {
 	static const GfxElem layout[GFX_NREGS] = {
 		[GFX_R_POSITION] = { 1, 0, GFX_FLOAT3, 0 },
@@ -420,48 +450,86 @@ static int pbr_draw_bed(const GfxDraw *d)
 	};
 	const GfxU *u = &d->u;
 	const void *idx = d->indices;
+	uint64_t key = d->tex[0] ? d->tex[0]->pbr_hash : 0;
+	int bed = d->count == 4;
 
-	if (!g_pbr.beds.count || g_pbr.zone != gfx_pbr_pack_get_zone() ||
-	    d->prim != GFX_TRIANGLELIST || !d->caster || d->vs.rhw ||
-	    d->vs.prog || !d->vs.lighting || d->fs.prog || d->pipe.blend ||
-	    !d->depth.zwrite || d->fs.alpha_func != 5 || !d->tex[0] ||
+	if (bed) {
+		if (!g_pbr.beds.count ||
+		    g_pbr.zone != gfx_pbr_pack_get_zone() ||
+		    (key != 0x96059e3042827bb6ull &&
+		     key != 0x4888f74970714b66ull))
+			return 0;
+	} else if (d->count == 16) {
+		if (key != 0x81a1b22490e61093ull || !g_pbr.valkurm ||
+		    !g_pbr.palms[0] || g_pbr.zone != 103 ||
+		    gfx_pbr_pack_get_zone() != 103 || !d->pipe.blend ||
+		    d->pipe.src != 5 || d->pipe.dst != 6 || d->depth.zwrite ||
+		    d->caster || d->water || d->fs.nstages != 1 ||
+		    d->fs.st[0].tex != 1 || d->fs.st[0].projected)
+			return 0;
+	} else if (key != valkurm_plants[0] || !pbr_valkurm_plant(d)) {
+		return 0;
+	}
+	if (d->prim != GFX_TRIANGLELIST || d->vs.rhw || d->vs.prog ||
+	    !d->vs.lighting || d->fs.prog || d->fs.alpha_func != 5 ||
 	    u->stride[0] != 12 || u->stride[1] != 24 || u->vofs ||
 	    d->index_size != 2 || d->vertex_start ||
 	    memcmp(d->vs.el, layout, sizeof(layout)) ||
 	    u->offset[GFX_R_POSITION] || u->offset[GFX_R_NORMAL] ||
 	    u->offset[GFX_R_DIFFUSE] != 12 || u->offset[GFX_R_TEXCOORD0] != 16)
 		return 0;
-	uint64_t key = d->tex[0]->pbr_hash;
-
-	if (key != 0x96059e3042827bb6ull && key != 0x4888f74970714b66ull)
-		return 0;
 	if (d->ibuf) {
 		if (d->ibuf_off > d->ibuf->size ||
-		    d->ibuf->size - d->ibuf_off < 24)
+		    d->ibuf->size - d->ibuf_off < d->count * 6)
 			return 0;
 		idx = (const uint8_t *)[d->ibuf->b contents] + d->ibuf_off;
 	}
-	struct bed_mesh mesh;
-	float pos[36][3];
-	uint8_t attr[36][24];
-
-	if (!bed_build(&mesh, &g_pbr.beds, u, pbr_stream(d, 0, 72),
-		       pbr_stream(d, 1, 144), idx))
+	if (d->count == 16)
+		return pbr_stream(d, 0, 20 * 12) &&
+		       palm_sand(pbr_stream(d, 1, 20 * 24), idx);
+	if (!d->caster || d->pipe.blend || !d->depth.zwrite)
 		return 0;
-	for (int i = 0; i < 36; i++) {
-		memcpy(pos[i], mesh.v[i].pos, 12);
-		memcpy(attr[i], (const uint8_t *)&mesh.v[i] + 12, 24);
-	}
+	struct palm_mesh mesh;
 	GfxDraw draw = *d;
+	unsigned int n;
 
+	if (bed) {
+		struct bed_mesh reeds;
+
+		if (!bed_build(&reeds, &g_pbr.beds, u, pbr_stream(d, 0, 72),
+			       pbr_stream(d, 1, 144), idx))
+			return 0;
+		for (int i = 0; i < 36; i++) {
+			memcpy(mesh.pos[i], reeds.v[i].pos, 12);
+			memcpy(&mesh.attr[i], (const uint8_t *)&reeds.v[i] + 12,
+			       24);
+		}
+		memcpy(mesh.idx, reeds.indices, sizeof(reeds.indices));
+		draw.count = 48;
+		n = 36;
+	} else {
+		/* Let the original crown take over against the horizon. */
+		const float *v = u->wv + 12;
+		float dist = sqrtf(v[0] * v[0] + v[1] * v[1] + v[2] * v[2]);
+		float t = fminf(1.f, (59.f - dist) / 36.f);
+
+		if (t <= 0.f)
+			return 0;
+		n = d->count == 208 ? 228 : 108;
+		if (!palm_build(&mesh, d->count, pbr_stream(d, 0, n * 12),
+				pbr_stream(d, 1, n * 24), idx,
+				t * t * (3.f - 2.f * t)))
+			return 0;
+		draw.count += 96;
+		n += 108;
+	}
 	draw.buf[0] = draw.buf[1] = draw.ibuf = NULL;
 	draw.ibuf_off = draw.buf_off[0] = draw.buf_off[1] = 0;
-	draw.indices = mesh.indices;
-	draw.count = 48;
-	draw.data[0] = pos;
-	draw.size[0] = sizeof(pos);
-	draw.data[1] = attr;
-	draw.size[1] = sizeof(attr);
+	draw.indices = mesh.idx;
+	draw.data[0] = mesh.pos;
+	draw.size[0] = n * 12;
+	draw.data[1] = mesh.attr;
+	draw.size[1] = n * 24;
 	return draw_encode(&draw);
 }
 
@@ -739,31 +807,40 @@ static void reed_shadows(GfxTex *color)
 	g_pbr.nshadows = 0;
 }
 
-/*
- * The game draws animated doors after the zone. Only opt-in, opaque
- * draws can use the replacement RGB or the zone lighting.
- */
-static id<MTLTexture> pbr_fixed_albedo(const GfxDraw *d, GfxSampler *sk)
+/* Animated plants and doors bypass the static zone batch. */
+static id<MTLTexture> pbr_fixed_albedo(const GfxDraw *d, GfxSampler *sk,
+				       int *door)
 {
-	struct metal_material *m;
+	id<MTLTexture> art;
 
 	if (!d->caster || d->water || !d->depth.zwrite || d->pipe.blend ||
 	    d->vs.prog || d->vs.rhw || d->fs.prog || d->fs.nstages != 1 ||
-	    d->fs.st[0].tex != 1 || d->fs.st[0].projected ||
-	    (d->fs.alpha_func && d->fs.alpha_func != 8))
+	    d->fs.st[0].tex != 1 || d->fs.st[0].projected)
 		return nil;
-	pbr_pump();
-	m = pbr_resolve(d->tex[0], 0);
-	if (!m || !m->albedo || !(m->params.flags & PBR_FIXED_ALBEDO))
-		return nil;
+	if (d->fs.alpha_func == 5) {
+		art = pbr_valkurm_plant(d);
+		if (!art)
+			return nil;
+	} else {
+		struct metal_material *m;
+
+		if (d->fs.alpha_func && d->fs.alpha_func != 8)
+			return nil;
+		pbr_pump();
+		m = pbr_resolve(d->tex[0], 0);
+		if (!m || !m->albedo || !(m->params.flags & PBR_FIXED_ALBEDO))
+			return nil;
+		art = m->albedo;
+		*door = 1;
+	}
 	sk->mag = sk->min = 2;
 	sk->max_level = sk->lod_cap = 0;
-	if (m->albedo.mipmapLevelCount > 1) {
+	if (art.mipmapLevelCount > 1) {
 		sk->mip = 2;
 		sk->min = 3;
 		sk->max_aniso = 8;
 	}
-	return m->albedo;
+	return art;
 }
 
 /* One upload per image, even when many GLB primitives refer to it. */
@@ -952,6 +1029,13 @@ static void pbr_clear_terrain_pipelines(void)
 static void pbr_zone_clear(void)
 {
 	geo_clear();
+	g_pbr.rosettes = NULL;
+	[g_pbr.roots release];
+	g_pbr.roots = nil;
+	for (int i = 0; i < PLANT_COUNT; i++) {
+		[g_pbr.palms[i] release];
+		g_pbr.palms[i] = nil;
+	}
 	for (uint32_t i = 0; i < g_pbr.cfg.nmeshes; i++)
 		pbr_free_model(&g_pbr.meshes[i]);
 	[g_pbr.shoreline release];
@@ -970,6 +1054,20 @@ static void pbr_zone_clear(void)
 static void lamp_zone_reset(void);
 static id<MTLLibrary> field_grass_library(void);
 
+static id<MTLTexture> pbr_zone_image(const char *name)
+{
+	char path[544];
+	struct GfxPbrImage image;
+	id<MTLTexture> texture;
+
+	snprintf(path, sizeof(path), "%s/%s", g_pbr.cfg.dir, name);
+	if (!gfx_pbr_load_image_file(path, &image))
+		return nil;
+	texture = pbr_upload(&image);
+	gfx_pbr_image_free(&image);
+	return texture;
+}
+
 static void pbr_zone_models(uint32_t id)
 {
 	if (!id || !gfx_pbr_pack_load_zone(id, &g_pbr.cfg))
@@ -980,9 +1078,17 @@ static void pbr_zone_models(uint32_t id)
 		pbr_zone_clear();
 		return;
 	}
-	for (uint32_t i = 0; i < g_pbr.cfg.nmeshes; i++) {
-		const struct GfxPbrZoneMesh *z = &g_pbr.cfg.meshes[i];
+	for (uint32_t i = 0; i < g_pbr.cfg.nmeshes;) {
+		struct GfxPbrZoneMesh *z = &g_pbr.cfg.meshes[i];
+		const char *name = strrchr(z->glb_path, '/');
+		int plants = id == 103 && name &&
+			     !strcmp(name + 1, "valkurm_beds.glb");
 
+		if (plants && !g_pbr.valkurm) {
+			g_pbr.cfg.nmeshes--;
+			memmove(z, z + 1, (g_pbr.cfg.nmeshes - i) * sizeof(*z));
+			continue;
+		}
 		if (!pbr_load_prop(&g_pbr.meshes[i], NULL, z)) {
 			fprintf(stderr, "[recomp] gfx: cannot load %s\n",
 				z->glb_path);
@@ -990,20 +1096,31 @@ static void pbr_zone_models(uint32_t id)
 			pbr_zone_clear();
 			return;
 		}
+		if (plants && g_pbr.meshes[i].count == 1)
+			g_pbr.rosettes = &g_pbr.meshes[i].prims[0].tex;
+		i++;
+	}
+	if (id == 103 && g_pbr.valkurm) {
+		for (int i = 0; i < PLANT_COUNT; i++) {
+			char name[24];
+
+			snprintf(name, sizeof(name), "%016llx.dds",
+				 (unsigned long long)valkurm_plants[i]);
+			g_pbr.palms[i] = pbr_zone_image(name);
+		}
+		if (g_pbr.palms[0])
+			g_pbr.roots = pbr_zone_image("roots.dds");
 	}
 	if (g_pbr.cfg.has_marsh_y ||
 	    (g_pbr.cfg.has_terrain_y && g_pbr.cfg.ngrass)) {
-		char path[544], zone[16];
+		char zone[16];
 		const char *grass = getenv("FFXI_PBR_GRASS_ZONE");
-		struct GfxPbrImage image;
 
-		snprintf(path, sizeof(path), "%s/marsh.png", g_pbr.cfg.dir);
-		if (gfx_pbr_load_image_file(path, &image)) {
-			g_pbr.marsh = pbr_upload(&image);
-			gfx_pbr_image_free(&image);
-		}
+		g_pbr.marsh = pbr_zone_image("marsh.png");
 		if (!g_pbr.marsh)
-			fprintf(stderr, "[recomp] gfx: cannot load %s\n", path);
+			fprintf(stderr,
+				"[recomp] gfx: cannot load %s/marsh.png\n",
+				g_pbr.cfg.dir);
 		snprintf(zone, sizeof(zone), "%u", id);
 		if (g_pbr.marsh && !g_pbr.cfg.has_marsh_y &&
 		    !g_pbr.cfg.short_grass && grass && !strcmp(grass, zone))
@@ -1408,6 +1525,37 @@ struct metal_pbr_uniform {
 	float mip_scale;
 	uint32_t door_shade, lamp_fade, limbs;
 };
+
+/* These sheets are shared with other zones, including Dynamis. */
+static int valkurm_material(uint64_t texture)
+{
+	switch (texture) {
+	case 0x7663a535604afea7ull:
+	case 0x55d24442f27949b8ull:
+	case 0xd16e37dedacd040eull:
+		return DUNE_SAND;
+	case 0xde308445b921978eull:
+	case 0x8427de3fbef51258ull:
+		return DUNE_CLIFF;
+	case 0x81a1b22490e61093ull:
+		return DUNE_FOOT;
+	case 0x6d572dfeb1b14cfbull:
+		return DUNE_GATE;
+	case 0x3e25d8f963e78150ull:
+		return DUNE_WRECK;
+	case 0x35a9326317fa28c2ull:
+		return DUNE_OUTPOST;
+	case 0x4e6c2004d6cfb541ull:
+	case 0xa560eaf0d1703958ull:
+	case 0x30760668740e9d84ull:
+	case 0xf1d4a5ca09b8815aull:
+	case 0xaa2a8452481b59a1ull:
+	case 0x5662a6635ef22bffull:
+		return DUNE_BEAM;
+	default:
+		return 0;
+	}
+}
 
 /* Solid surfaces in Bastok Markets and Windurst Woods share one shade. */
 static int town_shade(uint32_t flags)

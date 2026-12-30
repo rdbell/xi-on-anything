@@ -44,6 +44,27 @@ class StudioTest(unittest.TestCase):
             self.assertEqual(args[args.index('--hour') + 1],
                              capture.MARKETS[name][2])
 
+    def test_valkurm_views(self):
+        rows = capture.route(capture.VALKURM, 'sunshine').splitlines()[1:]
+        names = ('gate', 'wreck', 'ridge', 'shallows', 'hull', 'stockade')
+        self.assertEqual(len(rows), len(names))
+        for row, name in zip(rows, names):
+            args = shlex.split(row)
+            self.assertEqual(args[args.index('--label') + 1], name)
+            self.assertEqual(args[args.index('--zone') + 1], '103')
+            self.assertIn('--at=' + capture.VALKURM[name][1], args)
+            self.assertEqual(args[args.index('--hour') + 1],
+                             capture.VALKURM[name][2])
+
+    def test_palm_views(self):
+        rows = capture.route(capture.PALMS, 'sunshine').splitlines()[1:]
+        self.assertEqual(len(rows), 7)
+        self.assertTrue(all('--zone 103' in row for row in rows[:-1]))
+        self.assertIn('--zone 39', rows[-1])
+        self.assertEqual(capture.PALMS['grove'][1], capture.PALMS['night'][1])
+        self.assertNotEqual(capture.PALMS['grove'][2],
+                            capture.PALMS['night'][2])
+
     def test_materials_and_instances(self):
         vertex = ((1, 2, 3), (0, -1, 0), 0xffffffff, (0, 0))
         mesh = dict(tex_key='leaf', verts=[vertex] * 3,

@@ -87,6 +87,71 @@ can differ. Moving the camera or previewing another hour omits the captured
 background and extra draws. The capture only has the original view's world
 draws. Use a DAT for longer camera moves.
 
+### Compare Valkurm Dunes
+
+Set `FFXI_PBR_VALKURM=1` to try the coast on Metal. It is off by default
+and applies only to zone 103. It adds wind ripples and pebbles to the sand,
+relief to chalk and turf, weathering to timber and moving foam over wet sand.
+
+Use native 1920 × 1080 and an
+[HD world pack](../../docs/remaster.md#build-a-world-pack). Keep global
+lighting and pack order the same on both sides. The trial uses
+`FFXI_PBR_GLOBAL=0` and loads materials synchronously.
+
+```sh
+export FFXI_PBR_PACKS="$PWD/build/world"
+export FFXI_PBR_GLOBAL=0 FFXI_PBR_SYNC=1
+export FFXI_STUDIO_VALKURM="$PWD/build/valkurm-study"
+FFXI_PBR_VALKURM=0 python3 tools/studio/capture.py --valkurm \
+    --out "$FFXI_STUDIO_VALKURM" -- --lod near
+for view in gate wreck ridge shallows hull stockade; do
+    base="$FFXI_STUDIO_VALKURM/$view"
+    FFXI_PBR_VALKURM=0 build/scene-studio "$base.xiscene" \
+        "$base-off.png" --frames=32
+    FFXI_PBR_VALKURM=1 build/scene-studio "$base.xiscene" \
+        "$base-on.png" --frames=32
+done
+python3 tests/gfx/studio_valkurm_test.py
+```
+
+The Pillow tests check noon highlights, sand and cliff detail, timber color,
+sky and surf motion. Set `FFXI_STUDIO_CAPE` to a Cape Teriggan beach
+`.xiscene` to check the same sand texture outside Valkurm.
+
+In the shallows view, step from `--wind=1` to `--wind=1.5`. The foam
+should move while dry sand stays still. Studio freezes the original wave
+layers. Check their motion together with the foam in the offline client.
+
+### Compare the palm grove
+
+Build the optional pack from your game with NumPy and Pillow. Keep the
+same world packs and Metal settings as the coast trial above. The grove
+uses the zone 103 mesh slot. Check for another pack with a zone 103
+manifest before mounting it.
+
+```sh
+export FFXI_STUDIO_GROVE_PACK="$PWD/build/grove"
+export FFXI_STUDIO_PALMS="$PWD/build/palm-study"
+python3 tools/pbr/valkurm.py --game "$FFXI_GAME" --out "$FFXI_STUDIO_GROVE_PACK"
+export FFXI_PBR_VALKURM=1
+python3 tools/studio/capture.py --palms --out "$FFXI_STUDIO_PALMS" -- --lod near
+base="$FFXI_STUDIO_PALMS/grove"
+build/scene-studio "$base.xiscene" "$base-coast.png" --frames=32
+FFXI_PBR_PACKS="$FFXI_PBR_PACKS:$FFXI_STUDIO_GROVE_PACK" \
+    build/scene-studio "$base.xiscene" "$base-grove.png" --frames=32
+python3 tests/gfx/studio_valkurm_test.py
+```
+
+The game draws moving plants before the terrain. The palm preset enables
+`FFXI_STUDIO_PLANTS=1` to save those draws separately. Use the same flag
+for custom views. Older scenes include these plants in the backdrop.
+Studio holds the captured pose. Check wind in the offline client.
+
+The grove adds a lower tier of fronds, replaces bark, mangroves and two
+flower sheets, and plants low rosettes. It keeps the original tree
+positions, wind and collision. To play the coast alone, remove the grove
+folder from `FFXI_PBR_PACKS`.
+
 ## Edit and inspect
 
 ```sh
