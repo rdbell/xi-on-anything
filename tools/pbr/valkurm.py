@@ -1,4 +1,4 @@
-"""Build the Valkurm Dunes vegetation pack from a local game installation.
+"""Build the Valkurm Dunes scenery pack from a local game installation.
 
 Use python3 tools/pbr/valkurm.py --game GAME --out PACK with NumPy and Pillow.
 Mount PACK with FFXI_PBR_PACKS and enable FFXI_PBR_VALKURM=1 on Metal.
@@ -17,8 +17,14 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 import make_texpack  # pylint: disable=wrong-import-position
 from pbr import pbr_zone_export as zone  # pylint: disable=wrong-import-position
 from pbr import valkurm_beds  # pylint: disable=wrong-import-position
+from pbr import valkurm_coast  # pylint: disable=wrong-import-position
+from pbr import valkurm_craft  # pylint: disable=wrong-import-position
+from pbr import valkurm_groves  # pylint: disable=wrong-import-position
 from pbr import valkurm_leaves  # pylint: disable=wrong-import-position
 from pbr import valkurm_palm  # pylint: disable=wrong-import-position
+from pbr import valkurm_rock  # pylint: disable=wrong-import-position
+from pbr import valkurm_shade  # pylint: disable=wrong-import-position
+from pbr import valkurm_surf  # pylint: disable=wrong-import-position
 
 _SHEETS = {
     'kin_w02c': 0x0702817f8bb2d53e,
@@ -81,7 +87,7 @@ def _roots(folder, objects):
                                make_texpack.mip_chain(atlas))
 
 
-def _write(pack, source):
+def _write(pack, source, detail):
     folder = pack / 'zones' / '103'
     folder.mkdir(parents=True)
     for name, key in _SHEETS.items():
@@ -91,6 +97,9 @@ def _write(pack, source):
         palm = name == 'kin_w02c'
         if palm:
             image = valkurm_palm.build()
+            if detail:
+                shade = valkurm_shade.build(source, image)
+                zone.write_zone_glb(folder / 'shade.glb', shade, 'ffxi')
         else:
             _, width, height, rgba = source[2]['model', name]
             sheet = Image.frombytes('RGBA', (width, height), rgba)
@@ -98,15 +107,27 @@ def _write(pack, source):
         levels = mip_chain(image, palm)
         make_texpack.write_dds(folder / f'{key:016x}.dds', levels)
     _roots(folder, source[0])
-    mesh = 'valkurm_beds.glb'
-    zone.write_zone_glb(folder / mesh, valkurm_beds.build(source), 'ffxi')
-    cfg = {'meshes': [{'file': mesh, 'space': 'ffxi'}]}
-    meta = {'name': 'Valkurm grove', 'version': 1, 'priority': 219}
+    recipes = {'beds': valkurm_beds}
+    if detail:
+        recipes.update(groves=valkurm_groves, coast=valkurm_coast,
+                       craft=valkurm_craft, rock=valkurm_rock)
+    cfg = {'meshes': []}
+    for name, recipe in recipes.items():
+        mesh = f'valkurm_{name}.glb'
+        geometry = recipe.build(source)
+        if recipe is valkurm_coast:
+            wash = valkurm_surf.build(source, geometry)
+            wash.putalpha(valkurm_surf.contacts(geometry))
+            wash.save(folder / 'wash.png')
+        zone.write_zone_glb(folder / mesh, geometry, 'ffxi')
+        cfg['meshes'].append({'file': mesh, 'space': 'ffxi'})
+    title = 'Valkurm Dunes' if detail else 'Valkurm grove'
+    meta = {'name': title, 'version': 1, 'priority': 219}
     for path, data in ((folder / 'zone.json', cfg), (pack / 'pack.json', meta)):
         path.write_text(json.dumps(data, indent=2) + '\n', encoding='utf-8')
 
 
-def build(game, out):
+def build(game, out, detail=False):
     """Create a new pack outside the game folder, leaving the source intact."""
     if out.is_symlink() or out.exists():
         raise ValueError('Choose a new output folder')
@@ -117,7 +138,7 @@ def build(game, out):
     out.parent.mkdir(parents=True, exist_ok=True)
     with tempfile.TemporaryDirectory(dir=out.parent) as work:
         pack = Path(work) / 'grove'
-        _write(pack, source)
+        _write(pack, source, detail)
         pack.rename(out)
 
 
@@ -125,9 +146,11 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--game', type=Path, required=True)
     parser.add_argument('--out', type=Path, required=True)
+    parser.add_argument('--detail', action='store_true',
+                        help='Add groves, rock ledges, surf and timber details')
     args = parser.parse_args()
     try:
-        build(args.game, args.out)
+        build(args.game, args.out, args.detail)
     except (OSError, ValueError) as error:
         parser.error(str(error))
 

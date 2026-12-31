@@ -54,6 +54,7 @@
 
 #include "../cachedir.h"
 #include "../gfx.h"
+#include "gfx_breakers.h"
 #include "gfx_fx.h"
 #include "gfx_key.h"
 #include "gfx_msl.h"
@@ -2837,6 +2838,7 @@ static int water_capture(int mode);
 static void water_bind(void);
 static void reflection_bind(const GfxDraw *d, int ocean);
 static void pond_before(const GfxDraw *d);
+static void breakers_note(const GfxDraw *d);
 static void up_promote(GfxTex *t);
 static int up_bilinear(GfxTex *t);
 
@@ -2879,6 +2881,9 @@ static int draw_encode(const GfxDraw *d)
 				}
 			}
 		pond_before(d);
+		if (d->count == BREAKERS_COUNT || d->count == 122 ||
+		    d->count == 204)
+			breakers_note(d);
 		int mode = g_rt ? water_mode(d) : 0;
 		int water = mode > 0 && water_capture(mode) ? mode : 0;
 
@@ -7111,22 +7116,47 @@ static void water_bind(void)
 	"  return float2(q.x * r.x - q.y * r.y, q.x * r.y + q.y * r.x);\n"                                                                                                                                 \
 	"}\n"                                                                                                                                                                                              \
 	"static float sh_pcss(depth2d_array<float> t, sampler cs, float4x4 M, uint l, float2 uv, float z, float tx, float tl,\n"                                                                           \
-	"                     int nb, int nf, float2 rot, float nl, bool contact = false) {\n"                                                                                                             \
+	"                     int nb, int nf, float2 rot, float nl, bool contact = false, bool fronds = false) {\n"                                                                                        \
 	"  constexpr sampler ps(coord::normalized, filter::nearest, address::clamp_to_edge);\n"                                                                                                            \
 	"  float wpt = 2.0 * tx / length(float3(M[0][0], M[1][0], M[2][0]));\n"                                                                                                                            \
 	"  float wpd = 1.0 / length(float3(M[0][2], M[1][2], M[2][2]));\n"                                                                                                                                 \
 	"  float rs = clamp(tl * 6.0 / wpt, 1.0, 12.0);\n"                                                                                                                                                 \
-	"  float sl = sqrt(1.0 - nl * nl) / max(nl, 0.2), zs = z - min(rs * wpt * sl, 1.0) / wpd;\n" /* the slope's own fall */                                                                            \
+	"  float sl = sqrt(1.0 - nl * nl) / max(nl, 0.2), zs = z - min(rs * wpt * sl, 1.0) / wpd;\n"                                                                                                       \
+	"  /* Keep the pattern stable under fronds without aligning all taps. */\n"                                                                                                                        \
+	"  if (fronds) rot = normalize(float2(1., 0.) + .18 * rot);\n"                                                                                                                                     \
 	"  float sum = 0.0, n = 0.0;\n"                                                                                                                                                                    \
 	"  for (int i = 0; i < nb; ++i) {\n"                                                                                                                                                               \
 	"    float4 d = t.gather(ps, uv + sh_vogel(i, 4, rot) * (rs * tx), l);\n"                                                                                                                          \
 	"    float4 b = select(float4(0.0), float4(1.0), d < zs);\n"                                                                                                                                       \
 	"    sum += dot(d, b), n += b.x + b.y + b.z + b.w;\n"                                                                                                                                              \
 	"  }\n"                                                                                                                                                                                            \
+	"  /* A missed frond needs a soft edge even over bare sand. */\n"                                                                                                                                  \
+	"  if (fronds && n == 0.0) {\n"                                                                                                                                                                    \
+	"    float4 d = t.gather(ps, uv, l);\n"                                                                                                                                                            \
+	"    float4 b = select(float4(0.0), float4(1.0), d < zs - 1.2 / wpd);\n"                                                                                                                           \
+	"    sum = dot(d, b);\n"                                                                                                                                                                           \
+	"    n = b.x + b.y + b.z + b.w;\n"                                                                                                                                                                 \
+	"  }\n"                                                                                                                                                                                            \
 	"  if (n == 0.0) return contact ? t.sample_compare(cs, uv, l, z) : 1.0;\n"                                                                                                                         \
 	"  float pen = clamp((z - sum / n) * wpd * tl / wpt, 0.5, 12.0);\n"                                                                                                                                \
 	"  float zb = z - min(pen * wpt * sl, 0.5) / wpd;\n"                                                                                                                                               \
 	"  if (n == 4.0 * float(nb) && pen < 1.5) return t.sample_compare(cs, uv, l, zb);\n"                                                                                                               \
+	"  if (fronds && pen > 1.5) {\n"                                                                                                                                                                   \
+	"    float v = 0.;\n"                                                                                                                                                                              \
+	"    for (int i = 0; i < 16; ++i) {\n"                                                                                                                                                             \
+	"      float2 at = sh_vogel(i, 16, rot) * (pen * tx * .97);\n"                                                                                                                                     \
+	"      v += t.sample_compare(cs, uv + at, l, zb);\n"                                                                                                                                               \
+	"      v += t.sample_compare(cs, uv - at, l, zb);\n"                                                                                                                                               \
+	"    }\n"                                                                                                                                                                                          \
+	"    float fill = .148 * smoothstep(1.6, 5., pen);\n"                                                                                                                                              \
+	"    /* Keep the roots dark where long shadows cross bright sand. */\n"                                                                                                                            \
+	"    if (k_sand) {\n"                                                                                                                                                                              \
+	"      float gap = (z - sum / n) * wpd;\n"                                                                                                                                                         \
+	"      float low = 1. - smoothstep(.44, .68, nl);\n"                                                                                                                                               \
+	"      fill += .28 * low * smoothstep(4., 14., gap);\n"                                                                                                                                            \
+	"    }\n"                                                                                                                                                                                          \
+	"    return mix(v / 32., 1., fill);\n"                                                                                                                                                             \
+	"  }\n"                                                                                                                                                                                            \
 	"  float v = 0.0;\n"                                                                                                                                                                               \
 	"  for (int i = 0; i < nf; ++i) v += t.sample_compare(cs, uv + sh_vogel(i, nf, rot) * (pen * tx), l, zb);\n"                                                                                       \
 	"  return v / float(nf);\n"                                                                                                                                                                        \
@@ -7165,7 +7195,15 @@ static void water_bind(void)
 	"    int k = c == 0u ? 1 : c == 1u ? 2 : 4;\n"                                                                                                                                                     \
 	"    wall = k_wall_contact && abs(n.y) < S.pk.w;\n"                                                                                                                                                \
 	"    bool contact = (k_pbr && c == 0u) || wall;\n"                                                                                                                                                 \
-	"    v = sh_pcss(zm, cs, S.m[c], c, uv, h.z, S.info.w, S.pk.x, max(int(S.pk.y) / k, 1), max(int(S.pk.z) / k, 4), sh_turn(wp), nl, contact);\n"                                                     \
+	"    /* The grid used for distant shadows shows through close leaves. */\n"                                                                                                                        \
+	"    float2 rot = sh_turn(wp);\n"                                                                                                                                                                  \
+	"    if (k_grove) {\n"                                                                                                                                                                             \
+	"      float angle = dot(wp, float3(2.3, 1.81, -3.72));\n"                                                                                                                                         \
+	"      rot = float2(cos(angle), sin(angle));\n"                                                                                                                                                    \
+	"    }\n"                                                                                                                                                                                          \
+	"    bool fronds = (k_sand || k_grove) && c < 2u;\n"                                                                                                                                               \
+	"    v = sh_pcss(zm, cs, S.m[c], c, uv, h.z, S.info.w, S.pk.x,\n"                                                                                                                                  \
+	"                max(int(S.pk.y) / k, 1), max(int(S.pk.z) / k, 4), rot, nl, contact, fronds);\n"                                                                                                   \
 	"  } else\n"                                                                                                                                                                                       \
 	"    v = k_soft == 0 ? zm.sample_compare(cs, uv, c, h.z)\n" /* shadow_soft_q 0: hard */                                                                                                            \
 	"      : soft && S.ctx.z > 1.01 && c < 2u ? sh_cpcf(zm, cs, uv, c, h.z, S.info.w * S.ctx.z) : sh_pcf(zm, cs, uv, c, h.z, S.info.w);\n" /* the moon's wider */                                      \
@@ -7231,7 +7269,9 @@ static const char WORLD_MSL[] =
 	"constant bool k_lamp_atmosphere [[function_constant(24)]];\n"
 	"constant bool k_sun_wall [[function_constant(22)]];\n"
 	"constant bool k_sun_depth [[function_constant(25)]];\n"
-	"constant int k_dune [[function_constant(26)]];\n"
+	"constant int k_dune [[function_constant(26)]];\n" DUNE_MATERIALS_MSL
+	"constant bool k_sand = k_dune == DUNE_SAND || k_dune == DUNE_FOOT;\n"
+	"constant bool k_grove = k_dune == DUNE_PLANT;\n"
 	"constant bool k_understory [[function_constant(19)]];\n"
 	"constant bool k_lamps [[function_constant(6)]];\n"
 	"constant int k_soft [[function_constant(7)]];\n" /* sh_variant */
@@ -7262,16 +7302,16 @@ static const char WORLD_MSL[] =
 	"  float tuft = smoothstep(.34,.70,patch+.45*(cell-.5));\n"
 	"  float3 tint = mix(float3(.99,.86,.81),float3(.98,1.04,.91),tuft);\n"
 	"  return base*tint*(.98+relief);\n"
-	"}\n" DUNE_MSL
-	"constant bool k_sand = k_dune == DUNE_SAND || k_dune == DUNE_FOOT;\n"
-	/* Carry the grain across separate patches of the same trunk. */
+	"}\n"
+	/* Keep grain continuous between adjacent trunk or cliff patches. */
 	"static float bark_noise(texture2d<float> noise, float3 p) {\n"
 	"  constexpr sampler linear(address::repeat, filter::linear);\n"
 	"  float3 i = floor(p), f = smoothstep(0.,1.,fract(p));\n"
 	"  float2 q = i.xy + float2(31.,17.)*fmod(i.z,256.) + f.xy;\n"
 	"  float2 slices = noise.sample(linear,(q+.5)/256.,level(0)).rg;\n"
 	"  return mix(slices.x,slices.y,f.z);\n"
-	"}\n"
+	"}\n" DUNE_SEA_MSL DUNE_SAND_MSL DUNE_RELIEF_MSL DUNE_CLIFF_MSL
+		DUNE_TIMBER_MSL DUNE_SHORE_MSL
 	"static float bark_relief(texture2d<float> orig, texture2d<float> noise,\n"
 	"                         sampler s, constant PM& M, float2 uv, float3 pos,\n"
 	"                         thread float3& N) {\n"
@@ -7643,7 +7683,16 @@ static const char WORLD_MSL[] =
 	"    constant Sky& dome [[buffer(17), function_constant(k_pbr)]],\n"
 	"    texture2d<float> grain [[texture(12), function_constant(k_pbr)]],\n"
 	"    texture2d<float> roots [[texture(13), function_constant(k_sand)]],\n"
+	"    texture2d<float> wrack [[texture(14), function_constant(k_sand)]],\n"
 	"                         constant float4x4* lsmm [[buffer(15), function_constant(k_lamps)]]) {\n"
+	/* Keep fixtures from outlasting their buildings in the distance. */
+	"  if (k_dune == DUNE_FITTINGS || k_dune == DUNE_LEDGE) {\n"
+	"    float distanceToEye = distance(i.wpos, D.eye.xyz);\n"
+	"    float fade = k_dune == DUNE_LEDGE ? smoothstep(85., 112., distanceToEye)\n"
+	"                             : smoothstep(58., 81., distanceToEye);\n"
+	"    float d = fract(dot(floor(i.pos.xy),float2(.06711,.00584)));\n"
+	"    if (fade > fract(d * 52.982)) discard_fragment();\n"
+	"  }\n"
 	"  float3 c = i.col.rgb, sun = i.sun, amb = i.amb, lmp = i.lmp;\n"
 	"  float shv = 1.0;\n"
 	"  float3 N = (D.flags & 32u) ? normalize(i.nrm) : i.nrm;\n"
@@ -7710,6 +7759,21 @@ static const char WORLD_MSL[] =
 	"      r.base = mix(r.base, low * M.color.rgb, weight);\n"
 	"      dune_wood(r, i.uv, i.wpos, normalize(N), k_dune);\n"
 	"    }\n"
+	"    if (k_dune == DUNE_LEDGE && grain.get_width() > 1) {\n"
+	"      float3 p = i.wpos;\n"
+	"      float2 q = p.xz+float2(.15,.09)*p.y;\n"
+	"      float wash = mud(q*.29);\n"
+	"      float wind = mud(q*.8+p.y*.42);\n"
+	"      float chip = mud(q*2.3+p.y*4.7+wind);\n"
+	"      float relief = dune_relief(grain,p,r.n,wash,wind,chip,1.);\n"
+	"      float span = max(length(dfdx(p)),length(dfdy(p)));\n"
+	"      float close = 1.-smoothstep(.005,.034,span);\n"
+	"      float3 strata = float3(p.x,p.y*3.,p.z);\n"
+	"      float sand = bark_noise(grain,p*64.+1.8*chip) - .5;\n"
+	"      float layer = bark_noise(grain,strata*6.+chip) - .5;\n"
+	"      float cut = close*(.56*sand+.48*layer);\n"
+	"      r.base *= max(.22,.96+1.81*relief+cut);\n"
+	"    }\n"
 	"    if (k_dune == DUNE_BEAM) {\n"
 	"      float mark = mud(i.wpos.xz * 1.23 + i.wpos.y * .45) - .5;\n"
 	"      float wear = smoothstep(.025, .23, r.base.g + .09 * mark);\n"
@@ -7730,10 +7794,10 @@ static const char WORLD_MSL[] =
 	"  if (use_pbr) tx.a = r.alpha;\n"
 	"  float foot = 1.;\n"
 	/* Keep the moonlit cliffs lighter than the gate in front of them. */
-	"  if ((k_dune == DUNE_CLIFF || k_dune == DUNE_FOOT) && !use_pbr) {\n"
+	"  if (k_pbr && !use_pbr && (k_dune == DUNE_CLIFF || k_dune == DUNE_FOOT)) {\n"
 	"    float day = pbr_day(I[i.inst].ambient.rgb);\n"
-	"    float3 cliff = dune_chalk(tx.rgb, N, i.wpos, i.uv, t, s);\n"
-	"    tx.rgb = mix(tx.rgb * 1.14, cliff, smoothstep(.15, .63, day));\n"
+	"    float3 cliff = dune_chalk(grain, tx.rgb, N, i.wpos, i.uv, t, s);\n"
+	"    tx.rgb = mix(tx.rgb * 1.14, cliff, .38+.62*smoothstep(.13, .64, day));\n"
 	"  }\n"
 	/* The foot of the cliff shares a sheet with the sand below it. */
 	"  if (k_pbr && k_dune == DUNE_FOOT && !use_pbr) {\n"
@@ -7749,12 +7813,19 @@ static const char WORLD_MSL[] =
 	"    r.ao = .94;\n"
 	"    use_pbr = true;\n"
 	"  }\n"
-	"  if (use_pbr && k_sand) {\n"
+	"  if (use_pbr && (k_sand || k_dune == DUNE_BRIDGE)) {\n"
+	"    float3 base = r.base, normal = r.n;\n"
 	"    constant WI& wi = I[i.inst];\n"
 	"    float sun = -wi.sun_dir.y * wi.sun_col.g;\n"
 	"    dune_sand(r, i.wpos, -normalize(geom).y,\n"
 	"              wi.sun_dir.w > 0. ? sun : 0.);\n"
-	"    if (roots.get_width() > 1) {\n"
+	/* The bridge sheet contains pale sand alongside dark paving. */
+	"    if (k_dune == DUNE_BRIDGE) {\n"
+	"      float mixSand = smoothstep(.73, .86, orig.sample(s,i.uv).g);\n"
+	"      r.base = mix(base, r.base, mixSand);\n"
+	"      r.n = normalize(mix(normal, r.n, mixSand));\n"
+	"    }\n"
+	"    if (k_sand && roots.get_width() > 1) {\n"
 	"      constexpr sampler linear(filter::linear, mip_filter::linear);\n"
 	"      float2 uv = i.wpos.xz / float2(2048., 1024.) + .5;\n"
 	"      float4 bed = roots.sample(linear, uv);\n"
@@ -7763,6 +7834,22 @@ static const char WORLD_MSL[] =
 	"      dark *= smoothstep(.55, .92, -normalize(geom).y);\n"
 	"      r.base *= 1. - .64 * dark;\n"
 	"      r.ao *= 1. - .47 * dark;\n"
+	"    }\n"
+	/* Low shells and kelp cast little shade in the sun map. */
+	"    if (k_sand && wrack.get_width() > 1) {\n"
+	"      float3 p = i.wpos;\n"
+	"      float2 local = p.x < -700. ? float2(p.z-149., -758.-p.x) :\n"
+	"          p.x < 0. ? float2(p.x+181., -118.-p.z) :\n"
+	"                     float2(p.x-299., -158.-p.z);\n"
+	"      float row = p.x < -700. ? 8. : p.x < 0. ? 26. : 44.;\n"
+	"      float2 uv = (local+float2(80.,row))/float2(160.,54.);\n"
+	"      constexpr sampler edge(filter::linear, address::clamp_to_edge);\n"
+	"      float shade = wrack.sample(edge, uv, level(0)).a;\n"
+	"      shade *= 1.-smoothstep(.06,.13,abs(p.y-dune_sea(p.x)));\n"
+	"      shade *= 1.-smoothstep(7.5,8.9,abs(local.y-1.));\n"
+	"      shade *= 1.-smoothstep(19.,39.,distance(M.camera.xyz,p));\n"
+	"      r.base *= 1.-.66*shade;\n"
+	"      r.ao *= 1.-.58*shade;\n"
 	"    }\n"
 	"    N = mix(N, r.n, foot);\n"
 	"  }\n"
@@ -7831,6 +7918,8 @@ static const char WORLD_MSL[] =
 	"      float3 bias = normalize(geom);\n"
 	"      if (leaf && dot(bias, S.dir.xyz) < 0.0) bias = -bias;\n"
 	"      shv = shadow(S, zm, cm, ct, cs, i.wpos, bias, true);\n"
+	"      if (k_sand && (D.style & DUNE_CLOUDY))\n"
+	"        shv = mix(shv, 1., .22);\n"
 	"      float3 Y = float3(0.2126, 0.7152, 0.0722);\n" /* where the lamps outshine the sun or moon, its shadow fades out */
 	/* A leaf under the fixed light has no sun here for a lamp to outshine. */
 	"      if (!fixed)\n"
@@ -8347,8 +8436,8 @@ static ScenePipe *scene_pipe_find(ScenePipe *v, uint32_t n, uint64_t key)
 #define WK_UNDERSTORY (1ull << 57)
 #define WK_BACKLIGHT (1ull << 56)
 /* One bit per material keeps fallback pipelines from exchanging them. */
-#define WK_DUNE_SHIFT 49
-#define WK_DUNES (127ull << WK_DUNE_SHIFT)
+#define WK_DUNE_SHIFT 45
+#define WK_DUNES (2047ull << WK_DUNE_SHIFT)
 
 /*
  * Both keys have five effect bits after the fixed draw state. A fallback
@@ -9250,9 +9339,17 @@ static void reflection_set(id<MTLRenderCommandEncoder> e, int blend,
 	u.settings[0] = g_pbr.time;
 	u.settings[1] = blend;
 	/* Overcast skies can still have a directional light. */
-	if (blend < 0 && (g_weather == 0 || g_weather == 1)) {
-		memcpy(u.sun, g_pbr.exterior.sun_dir, sizeof(u.sun));
-		memcpy(u.light, g_pbr.exterior.sun_col, sizeof(u.light));
+	if (blend < 0 &&
+	    (g_weather == 0 || g_weather == 1 || g_pbr.zone == 103)) {
+		const GfxWorldInst *w = &g_pbr.exterior;
+		int moon = g_pbr.zone == 103 && w->sun_dir[1] >= 0;
+
+		memcpy(u.sun, moon ? w->sun2_dir : w->sun_dir, sizeof(u.sun));
+		memcpy(u.light, moon ? w->sun2_col : w->sun_col,
+		       sizeof(u.light));
+		u.light[3] = g_weather > 1 ? -1 : moon;
+		if (g_weather > 1)
+			u.sun[3] = 0;
 	}
 	memcpy(u.settings + 2, f->vp + 4, 8);
 	u.offset[0] = f->pixel[0] * .5f;
@@ -9277,6 +9374,7 @@ static void reflection_bind(const GfxDraw *d, int ocean)
 }
 
 #include "gfx_water_metal.inc"
+#include "gfx_breakers_metal.inc"
 
 /*
  * Keep a zone batch's opaque items and world matrices for lamp_zone_cubes at
@@ -9337,6 +9435,11 @@ static void zone_light(const GfxWorldFrame *f)
 		memcpy(&g_pbr.frame, f, offsetof(GfxWorldFrame, inst));
 		g_pbr.zone_at = g_serial;
 		g_pbr.zone_target = g_rt;
+		if (g_pbr.valkurm && g_pbr.zone == 103) {
+			g_pbr.fish_count = 0;
+			memset(g_pbr.school.layers, 0,
+			       sizeof(g_pbr.school.layers));
+		}
 	}
 	if (g_zl.n) {
 		g_zl.l = g_zl.seen[g_zl.best];
@@ -9588,9 +9691,14 @@ static int world_draw(const GfxWorldFrame *f, int door)
 		/* Alpha-tested draws share the optional bend stream. */
 		[g_enc setVertexBuffer:fb offset:fo atIndex:5];
 		[g_enc setFragmentBuffer:fb offset:fo atIndex:1];
-		if (g_pbr.on && g_pbr.valkurm && g_pbr.zone == 103)
+		if (g_pbr.on && g_pbr.valkurm && g_pbr.zone == 103) {
+			if (!g_pbr.grain)
+				g_pbr.grain = pbr_grain();
 			[g_enc setFragmentTexture:g_pbr.roots ?: g_pbr.white
 					  atIndex:13];
+			[g_enc setFragmentTexture:g_pbr.wash ?: g_pbr.white
+					  atIndex:14];
+		}
 		if (g_pbr.on)
 			cloud_bind();
 		[g_enc setVertexBuffer:ib offset:io atIndex:2];
@@ -9680,10 +9788,27 @@ static int world_draw(const GfxWorldFrame *f, int door)
 			const struct GfxPbrMatParams *m = NULL;
 			int simple = 0;
 			uint64_t dune = 0;
+			int detail = it->tex->material ?
+					     it->tex->material->dune_detail :
+					     0;
 
-			if (!door && pixel && g_pbr.on && g_pbr.valkurm &&
-			    g_pbr.zone == 103)
-				dune = valkurm_material(it->tex->pbr_hash);
+			if (!door && g_pbr.on && g_pbr.valkurm &&
+			    g_pbr.zone == 103) {
+				if (detail == WORLD_ROSETTES)
+					dune = DUNE_PLANT;
+				else if (detail == WORLD_LEDGE &&
+					 g_pbr.have_view)
+					dune = DUNE_LEDGE;
+				else if (detail == WORLD_FITTINGS &&
+					 g_pbr.have_view)
+					dune = DUNE_FITTINGS;
+				else if (pixel)
+					dune = valkurm_material(
+						it->tex->pbr_hash);
+			}
+			if (g_weather == 2 && !(it->flags & GFX_WORLD_ATEST) &&
+			    (dune == DUNE_SAND || dune == DUNE_FOOT))
+				dc.style |= DUNE_CLOUDY;
 			/* Opaque and blended cliff faces share one sheet. */
 			bool cliff = dune == DUNE_CLIFF || dune == DUNE_FOOT;
 
@@ -9699,7 +9824,7 @@ static int world_draw(const GfxWorldFrame *f, int door)
 						  atIndex:0];
 			uint64_t variant = pixel && simple ? WK_SIMPLE : 0;
 
-			if (cliff ? !m : !simple)
+			if (detail || (cliff ? !m : !simple))
 				variant |= dune << WK_DUNE_SHIFT;
 			if (pixel && m && crown_enabled(it))
 				variant |= WK_CROWNS;
@@ -9731,10 +9856,8 @@ static int world_draw(const GfxWorldFrame *f, int door)
 				dc.style |= mesh->taper << 31;
 			}
 			if (!door && g_pbr.have_view &&
-			    (it->tex == g_pbr.rosettes || geo_deck(it))) {
-				dc.moss = it->tex == g_pbr.rosettes ?
-						  WORLD_ROSETTES :
-						  WORLD_DECK;
+			    (detail || geo_deck(it))) {
+				dc.moss = detail ? detail : WORLD_DECK;
 				memcpy(dc.eye, g_pbr.iv + 12, 12);
 			}
 			[g_enc setVertexBytes:&dc length:sizeof dc atIndex:4];
@@ -9747,6 +9870,13 @@ static int world_draw(const GfxWorldFrame *f, int door)
 							offset:0
 						       atIndex:0];
 					it->vb->used = g_serial;
+				}
+				if (!door && detail &&
+				    it->tex->material->bounds) {
+					drew += valkurm_draw(g_enc, it,
+							     f->view_proj,
+							     f->pixel, dc.moss);
+					continue;
 				}
 				[g_enc drawPrimitives:
 						it->prim == GFX_TRIANGLESTRIP ?
@@ -9861,6 +9991,8 @@ static const char CHARS_MSL[] =
 	"using namespace metal;\n"
 	"constant bool k_pbr [[function_constant(9)]];\n"
 	"constant bool k_wall_contact = false;\n"
+	"constant bool k_sand = false;\n"
+	"constant bool k_grove = false;\n"
 	"constant bool k_shadow [[function_constant(0)]];\n"
 	"constant bool k_gi [[function_constant(1)]];\n"
 	"constant bool k_ao [[function_constant(2)]];\n"
@@ -10583,6 +10715,12 @@ static uint32_t shadow_zone(id<MTLCommandBuffer> cb, const GfxShadowFrame *f,
 					    offset:0
 					   atIndex:0];
 				it->vb->used = g_serial;
+				if (it->tex && it->tex->material &&
+				    it->tex->material->bounds) {
+					drawn += valkurm_draw(
+						e, it, f->c[c].lmat, NULL, 0);
+					continue;
+				}
 				[e drawPrimitives:
 						it->prim == GFX_TRIANGLESTRIP ?
 							MTLPrimitiveTypeTriangleStrip :
@@ -14321,6 +14459,7 @@ void gfx_scene_done(GfxTex *color, const GfxScene *s)
 {
 	pond_reflections(color);
 	cloud_finish(color);
+	breakers_draw(color);
 	reed_shadows(color);
 	scene_done(color, s);
 #ifdef XI_STUDIO_CAPTURE

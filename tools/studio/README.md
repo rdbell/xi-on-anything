@@ -152,6 +152,35 @@ flower sheets, and plants low rosettes. It keeps the original tree
 positions, wind and collision. To play the coast alone, remove the grove
 folder from `FFXI_PBR_PACKS`.
 
+### Compare the surf and landmarks
+
+Use the same captures and world packs as the grove trial. Keep the grove
+and detail packs in separate folders. Mount only one at a time.
+
+```sh
+export FFXI_PBR_VALKURM=1 FFXI_PBR_WATER=1 FFXI_PBR_OCEAN=1
+export FFXI_PBR_SKY=1 FFXI_PBR_CLOUDS=1
+detail="$PWD/build/valkurm-detail"
+python3 tools/pbr/valkurm.py --game "$FFXI_GAME" --out "$detail" --detail
+for view in shallows wreck hull stockade gate; do
+    base="$FFXI_STUDIO_VALKURM/$view"
+    FFXI_PBR_PACKS="$FFXI_PBR_PACKS:$detail" \
+        build/scene-studio "$base.xiscene" "$base-detail.png" --frames=32
+done
+FFXI_STUDIO_DETAIL_PACK="$detail" python3 tests/gfx/studio_valkurm_test.py
+```
+
+The sea uses the game's tide strip, depth and sky in clear and cloudy
+weather. Use a full scene with water effects enabled. Set
+`FFXI_PBR_OCEAN=0` to compare the shoreline alone. The detail pack adds
+foam around obstacles, beach debris, cliff ledges and fittings on the
+wreck and stockade.
+
+The pack also adds roots, young palms and fallen fronds. The light maps
+use the palms at rest. The shadows follow the light while the visible
+fronds use the game's wind. Walk under the grove and past the wreck in
+the offline client to check these details in motion.
+
 ## Edit and inspect
 
 ```sh

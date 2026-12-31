@@ -2,13 +2,20 @@
 #pragma once
 
 /* Match the Metal function constant to one bit in the pipeline key. */
-#define DUNE_BEAM 1
-#define DUNE_OUTPOST 2
-#define DUNE_WRECK 4
-#define DUNE_GATE 8
-#define DUNE_CLIFF 16
-#define DUNE_SAND 32
-#define DUNE_FOOT 64
+#define DUNE_PLANT 1
+#define DUNE_FITTINGS 2
+#define DUNE_LEDGE 4
+#define DUNE_BRIDGE 8
+#define DUNE_BEAM 16
+#define DUNE_OUTPOST 32
+#define DUNE_WRECK 64
+#define DUNE_GATE 128
+#define DUNE_CLIFF 256
+#define DUNE_SAND 512
+#define DUNE_FOOT 1024
+
+/* Style of the exposed sand under a low cloud deck. */
+#define DUNE_CLOUDY (1u << 30)
 
 #define DUNE_TEXT(value) #value
 #define DUNE_ID(name) "  " #name " = " DUNE_TEXT(name) ",\n"
@@ -74,40 +81,76 @@
 	"  r.n = normalize(r.n);\n"                                            \
 	"}\n"
 
+/* World-space grains span the stretched patches on the cliff sheets. */
+#define DUNE_RELIEF_MSL                                                      \
+	"static float dune_relief(texture2d<float> tex,\n"                   \
+	"    float3 p, thread float3& norm,\n"                               \
+	"    float wash, float wind, float chip, float rock) {\n"            \
+	"  if (tex.get_width() == 1) return 0.;\n"                           \
+	"  float3 dx = dfdx(p), dy = dfdy(p);\n"                             \
+	"  float span = max(length(dx),length(dy));\n"                       \
+	"  float fine = 1.-smoothstep(.009,.043,span);\n"                    \
+	"  float close = 1.-smoothstep(.047,.19,span);\n"                    \
+	"  float layer = p.y+.19*wash+.083*wind+.035*chip;\n"                \
+	"  float3 slab = float3(p.x,layer*3.7,p.z);\n"                       \
+	"  float chalk = bark_noise(tex,slab*1.87);\n"                       \
+	"  float pebble = bark_noise(tex,p*13.+2.*chalk);\n"                 \
+	"  float pore = bark_noise(tex,p*52.+.81*pebble);\n"                 \
+	"  float split = 1.-smoothstep(.027,.13,abs(chalk-.51));\n"          \
+	"  split *= smoothstep(.37,.68,wind+pebble*.42);\n"                  \
+	"  float joint = dot(float3(1.7,.92,1.2),float3(chip,wash,wind));\n" \
+	"  float fold = sin(layer*13.8 + joint + 1.2*pebble);\n"             \
+	"  float edge = smoothstep(.45,.93,fold)*(.5+.5*wind);\n"            \
+	"  float h = .059*chalk + .027*edge - .042*split;\n"                 \
+	"  h += .021*pebble + .005*pore*fine;\n"                             \
+	"  float3 a1 = cross(dy,norm), a2 = cross(norm,dx);\n"               \
+	"  float det = dot(dx,a1);\n"                                        \
+	"  float3 slope = dfdx(h)*a1 + dfdy(h)*a2;\n"                        \
+	"  slope *= sign(det)/max(.0000001,abs(det));\n"                     \
+	"  slope /= 1.+length(slope);\n"                                     \
+	"  norm = normalize(norm - slope*(.88*rock*close));\n"               \
+	"  float form = .39*(chalk-.5)+.21*edge-.28*split;\n"                \
+	"  form += .32*(pebble-.5) + fine*.56*(pore-.5);\n"                  \
+	"  return close*form;\n"                                             \
+	"}\n"
+
 /* The cliff sheets blend rock, turf and sand. Keep their cutouts. */
-#define DUNE_CLIFF_MSL                                                         \
-	"static float3 dune_chalk(float3 c, thread float3& n, float3 p,\n"     \
-	"                       float2 uv, texture2d<float> t, sampler s) {\n" \
-	"  float2 size = float2(t.get_width(), t.get_height());\n"             \
-	"  float px = length(fwidth(uv)*size);\n"                              \
-	"  float fade = 1.-smoothstep(.9,4.,px);\n"                            \
-	"  float2 x = .33*dfdx(uv), y = .33*dfdy(uv);\n"                       \
-	"  float3 a = t.sample(s, uv-y-x).rgb + t.sample(s, uv-y+x).rgb;\n"    \
-	"  float3 b = t.sample(s, uv+y-x).rgb + t.sample(s, uv+y+x).rgb;\n"    \
-	"  c = mix(c, .25*(a+b), .82);\n"                                      \
-	"  float green = smoothstep(.03,.13,c.g-c.b);\n"                       \
-	"  float rock = (1.-green)*(1.-smoothstep(.76,.90,c.g));\n"            \
-	"  float2 q = p.xz+float2(.15,.09)*p.y;\n"                             \
-	"  float wash = mud(q*.29);\n"                                         \
-	"  float wind = mud(q*.8+p.y*.42);\n"                                  \
-	"  float chip = mud(q*2.3+p.y*4.7+wind);\n"                            \
-	"  float seam = mud(q*.45+.35*wind+.095*chip);\n"                      \
-	"  float crack = 1.-smoothstep(.012,.059,abs(seam-.5));\n"             \
-	"  float cut = crack*smoothstep(.35,.8,wind+.66-c.g);\n"               \
-	"  float2 step = float2(0., 4./size.y);\n"                             \
-	"  float hi = t.sample(s, uv-step).g;\n"                               \
-	"  float lo = t.sample(s, uv+step).g;\n"                               \
-	"  float rim = clamp(1.9*(lo-hi),-.6,.6)*fade;\n"                      \
-	"  float3 norm = normalize(n);\n"                                      \
-	"  float3 up = float3(0.,-1.,0.)+norm*norm.y;\n"                       \
-	"  n = normalize(norm+up*(rock*rim));\n"                               \
-	"  float l = .72*c.g+.14*(hi+lo)+.17*(wash-.5);\n"                     \
-	"  float h = smoothstep(.38,.78,l);\n"                                 \
-	"  float3 tint = mix(float3(.60,.58,.59),float3(1.08,1.02,.91),h);\n"  \
-	"  float grain = .17*(chip-.5)+.16*rim-.34*cut;\n"                     \
-	"  tint *= .98+.23*(wind-.5)+fade*grain;\n"                            \
-	"  float3 turf = float3(.91,1.05,.83)*(.69+.57*wash+.23*chip);\n"      \
-	"  return c*mix(mix(float3(1.),tint,rock),turf,green);\n"              \
+#define DUNE_CLIFF_MSL                                                      \
+	"static float3 dune_chalk(texture2d<float> tex, float3 c,\n"        \
+	"    thread float3& n, float3 p, float2 uv,\n"                      \
+	"    texture2d<float> t, sampler s) {\n"                            \
+	"  float2 size = float2(t.get_width(), t.get_height());\n"          \
+	"  float px = length(fwidth(uv)*size);\n"                           \
+	"  float fade = 1.-smoothstep(.9,4.,px);\n"                         \
+	"  float2 x = .33*dfdx(uv), y = .33*dfdy(uv);\n"                    \
+	"  float3 a = t.sample(s, uv-y-x).rgb + t.sample(s, uv-y+x).rgb;\n" \
+	"  float3 b = t.sample(s, uv+y-x).rgb + t.sample(s, uv+y+x).rgb;\n" \
+	"  c = mix(c, .25*(a+b), .82);\n"                                   \
+	"  float green = smoothstep(.015,.11,c.g-max(c.b,c.r));\n"          \
+	"  float rock = (1.-green)*(1.-smoothstep(.76,.91,c.g));\n"         \
+	"  float2 q = p.xz+float2(.15,.09)*p.y;\n"                          \
+	"  float wash = mud(q*.29);\n"                                      \
+	"  float wind = mud(q*.8+p.y*.42);\n"                               \
+	"  float chip = mud(q*2.3+p.y*4.7+wind);\n"                         \
+	"  float seam = mud(q*.45+.35*wind+.095*chip);\n"                   \
+	"  float crack = 1.-smoothstep(.012,.059,abs(seam-.5));\n"          \
+	"  float cut = crack*smoothstep(.35,.8,wind+.66-c.g);\n"            \
+	"  float2 step = float2(0., 4./size.y);\n"                          \
+	"  float hi = t.sample(s, uv-step).g;\n"                            \
+	"  float lo = t.sample(s, uv+step).g;\n"                            \
+	"  float rim = clamp(1.9*(lo-hi),-.6,.6)*fade;\n"                   \
+	"  float3 norm = normalize(n);\n"                                   \
+	"  float3 up = float3(0.,-1.,0.)+norm*norm.y;\n"                    \
+	"  float wear = dune_relief(tex,p,norm,wash,wind,chip,rock);\n"     \
+	"  n = normalize(norm+rock*up*rim);\n"                              \
+	"  float l = .72*c.g+.14*(hi+lo)+.17*(wash-.5);\n"                  \
+	"  float hue = smoothstep(.38,.78,l);\n"                            \
+	"  float3 pale = float3(1.08,1.02,.91);\n"                          \
+	"  float3 tint = mix(float3(.61,.59,.59),pale,hue);\n"              \
+	"  float grain = .17*(chip-.5)+.16*rim-.34*cut;\n"                  \
+	"  tint *= .98+.23*(wind-.5)+fade*grain+wear;\n"                    \
+	"  float3 turf = float3(.91,1.05,.83)*(.69+.57*wash+.23*chip);\n"   \
+	"  return c*mix(mix(float3(1.),tint,rock),turf,green);\n"           \
 	"}\n"
 
 /* The hull uses horizontal boards. The fences use vertical ones. */
@@ -214,9 +257,10 @@
 	"  return mix(result, color, wet);\n"                                 \
 	"}\n"
 
-#define DUNE_MSL                                                             \
-	"enum {\n" DUNE_ID(DUNE_BEAM) DUNE_ID(DUNE_OUTPOST)                  \
-		DUNE_ID(DUNE_WRECK) DUNE_ID(DUNE_GATE) DUNE_ID(DUNE_CLIFF)   \
-			DUNE_ID(DUNE_SAND) DUNE_ID(                          \
-				DUNE_FOOT) "};\n" DUNE_SEA_MSL DUNE_SAND_MSL \
-				DUNE_CLIFF_MSL DUNE_TIMBER_MSL DUNE_SHORE_MSL
+#define DUNE_MATERIALS_MSL                                                    \
+	"enum {\n" DUNE_ID(DUNE_PLANT) DUNE_ID(DUNE_FITTINGS)                 \
+		DUNE_ID(DUNE_LEDGE) DUNE_ID(DUNE_BRIDGE) DUNE_ID(DUNE_BEAM)   \
+			DUNE_ID(DUNE_OUTPOST) DUNE_ID(DUNE_WRECK)             \
+				DUNE_ID(DUNE_GATE) DUNE_ID(DUNE_CLIFF)        \
+					DUNE_ID(DUNE_SAND) DUNE_ID(DUNE_FOOT) \
+						DUNE_ID(DUNE_CLOUDY) "};\n"

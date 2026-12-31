@@ -179,15 +179,24 @@ static int cloud_placement(const GfxDraw *d)
 	unsigned int n = g_cloud.collecting == g_serial ? g_cloud.count : 0;
 	int centered = !d->u.wv[12] && !d->u.wv[13] && !d->u.wv[14];
 	int selbina = g_pbr.zone == 248;
+	int dunes = g_pbr.valkurm && g_pbr.zone == 103;
+	int low = dunes && g_weather == 2;
+	float offset = low ? 20.f : (selbina || dunes) ? 40.f : 10.f;
 
 	if (centered && !d->fs.fog)
 		return 1;
 	if (!g_pbr.ocean || g_fxs.water <= 0 || !d->tex[0] ||
-	    (!selbina && g_pbr.zone != 249))
+	    (!selbina && !dunes && g_pbr.zone != 249))
 		return 0;
 	uint64_t hash = d->tex[0]->pbr_hash;
 
-	if (g_weather == 2 && hash == 0xcec70f783c9c514aull) {
+	if (dunes) {
+		uint64_t sheet = low ? 0xcec70f783c9c514aull :
+				       0xc867591fb2137730ull;
+
+		if (n < 2 || hash != sheet)
+			return 0;
+	} else if (g_weather == 2 && hash == 0xcec70f783c9c514aull) {
 		/* The centered layer has linear fog starting at the eye. */
 		if ((n < 2) == selbina)
 			return centered && d->fs.fog == 3 &&
@@ -195,10 +204,14 @@ static int cloud_placement(const GfxDraw *d)
 	} else if (!selbina || n < 2 || hash != 0x6445f47a1bf4693eull) {
 		return 0;
 	}
-	if (d->fs.fog)
+	if (low) {
+		if (d->fs.fog != 3 || d->u.params[2] || !(d->u.params[3] > 0))
+			return 0;
+	} else if (d->fs.fog) {
 		return 0;
+	}
 	for (int i = 0; i < 3; i++) {
-		float y = (selbina ? 40.f : 10.f) * g_pbr.frame.view[4 + i];
+		float y = offset * g_pbr.frame.view[4 + i];
 
 		if (!(fabsf(d->u.wv[12 + i] - y) < .0001f))
 			return 0;
@@ -253,7 +266,11 @@ static void cloud_note(const GfxDraw *d)
 	/* Each cloud layer has a crown followed by a horizon strip. */
 	unsigned int i = g_cloud.count++;
 
-	if (i >= 4 || d->count != (i % 2 ? 973 : 209)) {
+	int low = g_pbr.valkurm && g_pbr.ocean && g_pbr.zone == 103 &&
+		  g_weather == 2;
+	unsigned int count = low ? (i % 2 ? 989 : 176) : (i % 2 ? 973 : 209);
+
+	if (i >= 4 || d->count != count) {
 		g_cloud.count = 5;
 		return;
 	}

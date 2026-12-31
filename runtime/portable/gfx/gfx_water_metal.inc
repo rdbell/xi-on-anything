@@ -48,6 +48,41 @@ static float pond_overlay(const struct GfxPbrWaterStrip *s)
 	return 0;
 }
 
+static id<MTLRenderPipelineState>
+water_pipeline(MTLPixelFormat fmt, const char *source_vs, const char *source_fs,
+	       NSString *vertex, NSString *fragment)
+{
+	id<MTLRenderPipelineState> pipe = nil;
+	NSString *source = [NSString
+		stringWithFormat:
+			@"#include <metal_stdlib>\nusing namespace metal;\n%s%s%s",
+			REFLECTION_MSL, source_vs, source_fs];
+	id<MTLLibrary> lib = compile(source.UTF8String);
+	id<MTLFunction> vs = [lib newFunctionWithName:vertex];
+	id<MTLFunction> fs = [lib newFunctionWithName:fragment];
+	MTLRenderPipelineDescriptor *pd =
+		[[MTLRenderPipelineDescriptor alloc] init];
+	NSError *err = nil;
+
+	if (!vs || !fs)
+		goto done;
+	pd.vertexFunction = vs;
+	pd.fragmentFunction = fs;
+	pd.colorAttachments[0].pixelFormat = fmt;
+	pipe = [made(FX_MADE_PIPELINE, "water")
+		newRenderPipelineStateWithDescriptor:pd
+					       error:&err];
+	if (!pipe)
+		fprintf(stderr, "[recomp] gfx: water failed: %s\n",
+			err.localizedDescription.UTF8String);
+done:
+	[vs release];
+	[fs release];
+	[lib release];
+	[pd release];
+	return pipe;
+}
+
 static id<MTLRenderPipelineState> pond_pipeline(MTLPixelFormat fmt)
 {
 	int mirror = pond_mirror();
@@ -59,36 +94,9 @@ static id<MTLRenderPipelineState> pond_pipeline(MTLPixelFormat fmt)
 	if (*format == fmt)
 		return *pipe;
 	[*pipe release];
-	*pipe = nil;
 	*format = fmt;
-	NSString *source = [NSString
-		stringWithFormat:
-			@"#include <metal_stdlib>\nusing namespace metal;\n%s%s%s",
-			REFLECTION_MSL, POND_MSL, mirror ? MIRROR_MSL : ""];
-	id<MTLLibrary> lib = compile(source.UTF8String);
-	id<MTLFunction> vs = [lib newFunctionWithName:@"pond_vs"];
-	id<MTLFunction> fs =
-		[lib newFunctionWithName:mirror ? @"mirror_fs" : @"pond_fs"];
-	MTLRenderPipelineDescriptor *pd =
-		[[MTLRenderPipelineDescriptor alloc] init];
-	NSError *err = nil;
-
-	if (!vs || !fs)
-		goto done;
-	pd.vertexFunction = vs;
-	pd.fragmentFunction = fs;
-	pd.colorAttachments[0].pixelFormat = fmt;
-	*pipe = [made(FX_MADE_PIPELINE, "water")
-		newRenderPipelineStateWithDescriptor:pd
-					       error:&err];
-	if (!*pipe)
-		fprintf(stderr, "[recomp] gfx: water failed: %s\n",
-			err.localizedDescription.UTF8String);
-done:
-	[vs release];
-	[fs release];
-	[lib release];
-	[pd release];
+	*pipe = water_pipeline(fmt, POND_MSL, mirror ? MIRROR_MSL : "",
+			       @"pond_vs", mirror ? @"mirror_fs" : @"pond_fs");
 	return *pipe;
 }
 

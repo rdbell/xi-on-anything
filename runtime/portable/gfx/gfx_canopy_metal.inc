@@ -373,7 +373,6 @@ static struct canopy_mesh *canopy_prepare(const GfxWorldItem *it,
 
 /* Opaque meshes reuse the moss field to select their distance fade. */
 #define WORLD_DECK 2
-#define WORLD_ROSETTES 3
 
 struct world_draw_state {
 	uint32_t inst, flags, moss, style;

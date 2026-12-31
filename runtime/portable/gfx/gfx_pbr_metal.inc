@@ -10,12 +10,15 @@
 #include "gfx_palm.h"
 #include "gfx_skylight.h"
 #include "gfx_dunes_msl.h"
+#include "gfx_valkurm_cull.h"
 #include <float.h>
 
 struct metal_material {
 	id<MTLTexture> albedo, normal, orm;
 	struct GfxPbrMatParams params;
 	float color[4], emission[3];
+	int dune_detail;
+	struct valkurm_bounds *bounds;
 };
 
 struct metal_mat_entry {
@@ -92,11 +95,16 @@ static struct {
 	struct GfxPbrZoneCfg cfg;
 	struct GfxPbrWater surface;
 	struct GfxPbrReedBeds beds;
-	id<MTLTexture> palms[PLANT_COUNT], roots;
-	GfxTex *rosettes;
+	id<MTLTexture> palms[PLANT_COUNT], roots, wash;
 	id<MTLBuffer> shoreline;
 	id<MTLRenderPipelineState> surface_pipe, mirror_pipe;
 	MTLPixelFormat surface_format, mirror_format;
+	id<MTLRenderPipelineState> breakers;
+	MTLPixelFormat breakers_format;
+	uint64_t breakers_at;
+	struct breakers_school school;
+	unsigned int fish_count;
+	const float *shelf;
 	id<MTLTexture> before; /* the frame before its blended effects */
 	id<MTLTexture> before_from;
 	uint64_t before_at;
@@ -108,6 +116,7 @@ static struct {
 	id<MTLRenderPipelineState> marsh_pipe, grass_pipe, grass_shadow;
 	MTLPixelFormat grass_depth;
 	struct metal_model meshes[GFX_PBR_MAX_ZONE_MESHES];
+	uint32_t nvisible;
 	struct metal_batch batch;
 	struct reed_batch reeds[8];
 	struct reed_shadow {
@@ -888,6 +897,7 @@ static void pbr_free_model(struct metal_model *model)
 	for (uint32_t i = 0; i < model->count; i++) {
 		struct metal_prim *p = &model->prims[i];
 
+		free(p->mat.bounds);
 		gfx_buf_destroy(p->vb);
 		gfx_buf_destroy(p->uv);
 		gfx_buf_destroy(p->ib);
@@ -1029,7 +1039,10 @@ static void pbr_clear_terrain_pipelines(void)
 static void pbr_zone_clear(void)
 {
 	geo_clear();
-	g_pbr.rosettes = NULL;
+	g_pbr.nvisible = 0;
+	[g_pbr.wash release];
+	g_pbr.wash = nil;
+	g_pbr.breakers_at = 0;
 	[g_pbr.roots release];
 	g_pbr.roots = nil;
 	for (int i = 0; i < PLANT_COUNT; i++) {
@@ -1068,6 +1081,86 @@ static id<MTLTexture> pbr_zone_image(const char *name)
 	return texture;
 }
 
+static int valkurm_detail(const char *path)
+{
+	const char *base = strrchr(path, '/');
+	const char *name = base ? base + 1 : path;
+
+	if (!strcmp(name, "valkurm_beds.glb") ||
+	    !strcmp(name, "valkurm_groves.glb"))
+		return WORLD_ROSETTES;
+	if (!strcmp(name, "valkurm_craft.glb") ||
+	    !strcmp(name, "valkurm_coast.glb"))
+		return WORLD_FITTINGS;
+	if (!strcmp(name, "valkurm_rock.glb"))
+		return WORLD_LEDGE;
+	return 0;
+}
+
+static void valkurm_prepare(struct metal_model *model,
+			    const struct GfxPbrZoneMesh *z, int detail)
+{
+	for (uint32_t i = 0; i < model->count; i++) {
+		struct metal_prim *p = &model->prims[i];
+
+		p->mat.dune_detail = detail;
+		if (z->world_space)
+			p->mat.bounds =
+				valkurm_bounds(p->vb->b.contents, p->count);
+	}
+}
+
+/* Keep the same order for coincident triangles and join adjacent runs. */
+static uint32_t valkurm_draw(id<MTLRenderCommandEncoder> e,
+			     const GfxWorldItem *it, const float *vp,
+			     const float *pixel, int detail)
+{
+	const struct valkurm_bounds *b = it->tex->material->bounds;
+	simd_float4x4 planes = valkurm_planes(vp, pixel);
+	uint32_t n = it->count, first = 0, drawn = 0;
+	simd_float3 eye;
+
+	if (detail == WORLD_ROSETTES && (it->flags & GFX_WORLD_ATEST))
+		detail = 0;
+	memcpy(&eye, g_pbr.iv + 12, 12);
+	for (uint32_t i = 0;; i = b->end, b++) {
+		if (i < n && valkurm_visible(b, planes, detail, eye))
+			continue;
+		if (first < i) {
+			[e drawPrimitives:MTLPrimitiveTypeTriangle
+				vertexStart:3 * first
+				vertexCount:3 * (i - first)];
+			drawn++;
+		}
+		if (i == n)
+			break;
+		first = b->end;
+	}
+	return drawn;
+}
+
+/* Animated palms bypass the static zone. Only light maps need this copy. */
+static void valkurm_shade(void)
+{
+	struct GfxPbrZoneCfg *cfg = &g_pbr.cfg;
+	uint32_t i = cfg->nmeshes;
+	struct GfxPbrZoneMesh *z;
+
+	if (i >= GFX_PBR_MAX_ZONE_MESHES)
+		return;
+	z = &cfg->meshes[i];
+	*z = (struct GfxPbrZoneMesh){ .space = GFX_PBR_SPACE_FFXI,
+				      .world_space = 1,
+				      .alpha_test = 1 };
+	snprintf(z->glb_path, sizeof(z->glb_path), "%s/shade.glb", cfg->dir);
+	if (pbr_load_prop(&g_pbr.meshes[i], NULL, z)) {
+		valkurm_prepare(&g_pbr.meshes[i], z, 0);
+		cfg->nmeshes++;
+	} else {
+		pbr_free_model(&g_pbr.meshes[i]);
+	}
+}
+
 static void pbr_zone_models(uint32_t id)
 {
 	if (!id || !gfx_pbr_pack_load_zone(id, &g_pbr.cfg))
@@ -1080,11 +1173,9 @@ static void pbr_zone_models(uint32_t id)
 	}
 	for (uint32_t i = 0; i < g_pbr.cfg.nmeshes;) {
 		struct GfxPbrZoneMesh *z = &g_pbr.cfg.meshes[i];
-		const char *name = strrchr(z->glb_path, '/');
-		int plants = id == 103 && name &&
-			     !strcmp(name + 1, "valkurm_beds.glb");
+		int detail = id == 103 ? valkurm_detail(z->glb_path) : 0;
 
-		if (plants && !g_pbr.valkurm) {
+		if (detail && !g_pbr.valkurm) {
 			g_pbr.cfg.nmeshes--;
 			memmove(z, z + 1, (g_pbr.cfg.nmeshes - i) * sizeof(*z));
 			continue;
@@ -1096,10 +1187,11 @@ static void pbr_zone_models(uint32_t id)
 			pbr_zone_clear();
 			return;
 		}
-		if (plants && g_pbr.meshes[i].count == 1)
-			g_pbr.rosettes = &g_pbr.meshes[i].prims[0].tex;
+		if (detail)
+			valkurm_prepare(&g_pbr.meshes[i], z, detail);
 		i++;
 	}
+	g_pbr.nvisible = g_pbr.cfg.nmeshes;
 	if (id == 103 && g_pbr.valkurm) {
 		for (int i = 0; i < PLANT_COUNT; i++) {
 			char name[24];
@@ -1108,8 +1200,11 @@ static void pbr_zone_models(uint32_t id)
 				 (unsigned long long)valkurm_plants[i]);
 			g_pbr.palms[i] = pbr_zone_image(name);
 		}
-		if (g_pbr.palms[0])
+		if (g_pbr.palms[0]) {
 			g_pbr.roots = pbr_zone_image("roots.dds");
+			valkurm_shade();
+			g_pbr.wash = pbr_zone_image("wash.png");
+		}
 	}
 	if (g_pbr.cfg.has_marsh_y ||
 	    (g_pbr.cfg.has_terrain_y && g_pbr.cfg.ngrass)) {
@@ -1165,6 +1260,7 @@ static void metal_pbr_shutdown(void)
 	cloud_shutdown();
 	[g_pbr.surface_pipe release];
 	[g_pbr.mirror_pipe release];
+	[g_pbr.breakers release];
 	[g_pbr.before release];
 	pbr_zone_clear();
 	for (uint32_t i = 0; g_pbr.models && i < gfx_pbr_pack_model_count();
@@ -1301,8 +1397,8 @@ static void pbr_prop_matrix(float *out, const float *world,
 }
 
 /*
- * All passes see the same geometry. The visible pass carries lighting per
- * instance. Shadow maps and the bounce light need only the transforms.
+ * The visible pass carries lighting per instance. Light maps also include
+ * trees outside the camera view and need only the transforms.
  */
 static void pbr_world(GfxWorldFrame *f, GfxGiZone *z)
 {
@@ -1311,11 +1407,13 @@ static void pbr_world(GfxWorldFrame *f, GfxGiZone *z)
 	const GfxWorldItem *items = f ? f->item : z->item;
 	uint32_t n = f ? f->nitem : z->nitem;
 	uint32_t ni = f ? f->ninst : z->nworld;
-	uint32_t nmeshes = f && g_pbr.drawn == g_serial ? 0 : cfg->nmeshes;
+	uint32_t nmeshes = f ? g_pbr.nvisible : cfg->nmeshes;
 	uint32_t np = 0, kept = 0, opaque = 0;
 	size_t extra = 0;
 	uint32_t triangles = 0;
 
+	if (f && g_pbr.drawn == g_serial)
+		nmeshes = 0;
 	if ((!geo_count && !gfx_pbr_pack_model_count() && !nmeshes &&
 	     !cfg->hide_all && !cfg->nhides && !cfg->nhide_meshes) ||
 	    (f && !ni))
@@ -1530,6 +1628,8 @@ struct metal_pbr_uniform {
 static int valkurm_material(uint64_t texture)
 {
 	switch (texture) {
+	case 0x102aacb35cab2970ull:
+		return DUNE_BRIDGE;
 	case 0x7663a535604afea7ull:
 	case 0x55d24442f27949b8ull:
 	case 0xd16e37dedacd040eull:
@@ -1537,6 +1637,7 @@ static int valkurm_material(uint64_t texture)
 	case 0xde308445b921978eull:
 	case 0x8427de3fbef51258ull:
 		return DUNE_CLIFF;
+	case 0xbd5a48b3971f315full:
 	case 0x81a1b22490e61093ull:
 		return DUNE_FOOT;
 	case 0x6d572dfeb1b14cfbull:

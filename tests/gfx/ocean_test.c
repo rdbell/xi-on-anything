@@ -1,8 +1,9 @@
-/* Exercise both harbor layouts without shipping the game's geometry. */
+/* Exercise harbor and beach layouts without shipping the game's geometry. */
 #include <assert.h>
 #include <stdio.h>
 
 #include "../../runtime/portable/gfx/gfx_ocean.h"
+#include "../../runtime/portable/gfx/gfx_breakers.h"
 
 #define MHAURA 0xa2150dd1adce46cfull
 #define SELBINA 0xcc947ed3cd241209ull
@@ -152,9 +153,116 @@ static void geometry(void)
 				  sizeof(data)));
 }
 
+static void breakers(void)
+{
+	static const float shore[][3] = {
+		{ -819.05f, -4.044f, 148.91f },
+		{ -180.6f, 3.956f, -174.29f },
+		{ 299.4f, 3.956f, -215.29f },
+	};
+	static const float eyes[][3] = {
+		{ -752, -6, 150 },
+		{ -191, 2, -96 },
+		{ 248, 3, -156 },
+	};
+	static const float distances[] = { 758, 118, 158 };
+	static const float ebb[] = { -829.9041f, -4.0438f, 148.9136f };
+	GfxDraw d = wave();
+
+	assert(!breakers_cut(-6));
+	assert(breakers_cut(-5.25f) == 1);
+	assert(breakers_cut(27.3125f) == 73);
+	assert(breakers_cut(400) == 144);
+	assert(breakers_shelf(ebb, eyes[0]) ==
+	       breakers_shelf(shore[0], eyes[0]));
+	assert(!breakers_strip(&d, 103));
+	d.water = 0;
+	d.count = BREAKERS_COUNT;
+	d.depth.zwrite = 0;
+	d.fs.nstages = 1;
+	assert(breakers_strip(&d, 103));
+	assert(!breakers_strip(&d, 248));
+	assert(!breakers_strip(&d, 113));
+	d.depth.zwrite = 1;
+	assert(!breakers_strip(&d, 103));
+	d.depth.zwrite = 0;
+	d.count--;
+	assert(!breakers_strip(&d, 103));
+	d.count++;
+	d.u.stride[0] = 40;
+	assert(!breakers_strip(&d, 103));
+	for (int i = 0; i < 3; i++) {
+		const float *s = breakers_shelf(shore[i], eyes[i]);
+		float wrong[3];
+
+		assert(s && s[0] == distances[i]);
+		assert(s[1] == shore[i][1] && s[3] == (i == 0));
+		assert(!breakers_shelf(shore[i], eyes[(i + 1) % 3]));
+		memcpy(wrong, shore[i], sizeof(wrong));
+		wrong[i ? 2 : 0] -= 100;
+		assert(!breakers_shelf(wrong, eyes[i]));
+		wrong[i ? 2 : 0] = NAN;
+		assert(!breakers_shelf(wrong, eyes[i]));
+		memcpy(wrong, shore[i], sizeof(wrong));
+		wrong[1] += 1;
+		assert(!breakers_shelf(wrong, eyes[i]));
+		wrong[1] = NAN;
+		assert(!breakers_shelf(wrong, eyes[i]));
+		memcpy(wrong, eyes[i], sizeof(wrong));
+		wrong[1] = s[1];
+		assert(!breakers_shelf(shore[i], wrong));
+	}
+}
+
+static void fish(void)
+{
+	const uint64_t small = 0x1b489fb1ad094e7full;
+	const uint64_t large = 0x633c5c2990367affull;
+	struct breakers_school school = { 0 };
+	GfxDraw d = wave();
+	float wv[16] = { 0 };
+
+	d.prim = GFX_TRIANGLELIST;
+	d.water = 0;
+	d.u.stride[0] = 36;
+	d.count = 122;
+	assert(breakers_fish(&d, small));
+	assert(!breakers_fish(&d, large));
+	d.count = 204;
+	assert(breakers_fish(&d, large));
+	assert(!breakers_fish(&d, small));
+	d.depth.zwrite = 0;
+	assert(!breakers_fish(&d, large));
+
+	wv[0] = wv[5] = wv[10] = .25f;
+	wv[12] = 7;
+	wv[14] = -11.75f;
+	assert(breakers_track(&school, 0, wv));
+	assert(school.bounds[0][0] == 7 && school.bounds[0][3] == .25f);
+	assert(!school.layers[10] && !school.layers[13]);
+	assert(school.layers[11] == 1 && school.layers[12] == 1);
+	wv[14] = -12.75f;
+	assert(breakers_track(&school, 31, wv));
+	assert(school.layers[12] == 0x80000001u);
+	assert(school.layers[11] == 1 && school.layers[13] == 0x80000000u);
+	assert(!breakers_track(&school, 32, wv));
+	wv[14] = -127.99f;
+	assert(breakers_track(&school, 1, wv) && school.layers[127] == 2);
+	wv[14] = -128;
+	assert(!breakers_track(&school, 2, wv));
+	wv[14] = 1;
+	assert(!breakers_track(&school, 2, wv));
+	wv[14] = -.25f;
+	assert(breakers_track(&school, 2, wv) && school.layers[0] == 4);
+	wv[0] = NAN;
+	assert(!breakers_track(&school, 3, wv));
+}
+
 int main(void)
 {
 	strips();
+	breakers();
+	fish();
 	placement();
 	state();
 	stream_key();
