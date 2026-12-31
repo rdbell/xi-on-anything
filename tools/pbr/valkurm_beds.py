@@ -77,7 +77,7 @@ class Beach:
                   if o['name'].startswith(_TREES)]
         self.trunks = np.asarray(trunks).reshape(-1, 2)
 
-    def height(self, x, z):
+    def height(self, x, z, min_normal=.83):
         """Intersect the highest floor under a point. World Y faces down."""
         rows = self.floor.get((x // 8, z // 8))
         if rows is None:
@@ -96,7 +96,7 @@ class Beach:
         pick = np.argmin(y)
         i = i[pick]
         cross = np.cross(b[i], c[i])
-        if abs(d[i]) < .83 * np.linalg.norm(cross):
+        if abs(d[i]) < min_normal * np.linalg.norm(cross):
             return None
         return float(y[pick])
 

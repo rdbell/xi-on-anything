@@ -27,12 +27,13 @@ _CAPE = os.getenv('FFXI_STUDIO_CAPE')
 _FLAG = 'FFXI_PBR_VALKURM'
 _PALMS = os.getenv('FFXI_STUDIO_PALMS')
 _PACK = os.getenv('FFXI_STUDIO_GROVE_PACK')
+_DETAIL = os.getenv('FFXI_STUDIO_DETAIL_PACK')
 
 
-def _render(scene, mode=None, debug=0, wind=None, grove=False):
-    env = dict(os.environ, FFXI_PBR_SYNC='1')
-    if grove:
-        env['FFXI_PBR_PACKS'] += os.pathsep + _PACK
+def _render(scene, mode=None, debug=0, wind=None, pack=None, **settings):
+    env = dict(os.environ, FFXI_PBR_SYNC='1', **settings)
+    if pack:
+        env['FFXI_PBR_PACKS'] += os.pathsep + pack
     env.pop(_FLAG, None)
     if mode is not None:
         env[_FLAG] = mode
@@ -45,6 +46,13 @@ def _render(scene, mode=None, debug=0, wind=None, grove=False):
                        stdout=subprocess.DEVNULL)
         with Image.open(path) as image:
             return image.convert('RGB')
+
+
+def _sea(scene, mode='1', *, wind=1, ocean=True, water=True):
+    return _render(scene, mode, wind=wind,
+                   FFXI_PBR_SKY='1', FFXI_PBR_CLOUDS='1',
+                   FFXI_PBR_OCEAN=str(int(ocean)),
+                   FFXI_PBR_WATER=str(int(water)))
 
 
 def _contrast(image):
@@ -123,6 +131,65 @@ class ValkurmTest(unittest.TestCase):
         self.assertIsNone(motion.crop(dry).getbbox())
         self.assertIsNone(ImageChops.difference(end, hold).crop(foam).getbbox())
 
+    @unittest.skipUnless(_VALKURM, 'Set FFXI_STUDIO_VALKURM')
+    def test_breakers(self):
+        scene = pathlib.Path(_VALKURM) / 'shallows.xiscene'
+        coast = _sea(scene, ocean=False)
+        start, end, hold = [_sea(scene, wind=t) for t in (1, 1.5, 1.5)]
+        diff = ImageChops.difference(coast, start)
+        motion = ImageChops.difference(start, end)
+        still = ImageChops.difference(end, hold)
+        # The coast alone already moves the foam near the tide line.
+        sea = (900, 520, 1780, 606)
+        foam = (1120, 665, 1810, 750)
+        self.assertGreater(_contrast(start.crop(sea)),
+                           _contrast(coast.crop(sea)) * 1.3)
+        for name, box in (('sea', sea), ('foam', foam)):
+            with self.subTest(region=name):
+                change = ImageStat.Stat(diff.crop(box)).mean
+                movement = ImageStat.Stat(motion.crop(box)).mean
+                self.assertGreater(min(change), 10)
+                self.assertGreater(min(movement), 6)
+                self.assertIsNone(still.crop(box).getbbox())
+        for box in ((0, 0, 1920, 480), (0, 940, 1920, 1080)):
+            with self.subTest(box=box):
+                self.assertIsNone(diff.crop(box).getbbox())
+                self.assertIsNone(motion.crop(box).getbbox())
+
+    @unittest.skipUnless(_VALKURM, 'Set FFXI_STUDIO_VALKURM')
+    def test_ocean_switches(self):
+        scene = pathlib.Path(_VALKURM) / 'shallows.xiscene'
+        coast = _sea(scene, ocean=False)
+        disabled = _sea(scene, water=False)
+        self.assertIsNone(ImageChops.difference(coast, disabled).getbbox())
+        original = _sea(scene, '0', ocean=False)
+        for mode in (None, '0'):
+            with self.subTest(valkurm=mode):
+                diff = ImageChops.difference(original, _sea(scene, mode))
+                self.assertIsNone(diff.getbbox())
+
+    @unittest.skipUnless(_VALKURM, 'Set FFXI_STUDIO_VALKURM')
+    def test_ocean_needs_sky_and_tide(self):
+        scene = pathlib.Path(_VALKURM) / 'shallows.xiscene'
+        with scene.open('rb') as stream:
+            frame = plistlib.load(stream)
+        no_sky = frame.copy()
+        del no_sky['skyMesh']
+        # The tide strip has no texture. Keep the clouds and early draws.
+        draws = frame['extra']
+        before = frame.get('before', 0)
+        textured = [d for d in draws[before:] if d['images'][0]]
+        no_tide = dict(frame, extra=draws[:before] + textured)
+        with tempfile.TemporaryDirectory() as folder:
+            path = pathlib.Path(folder) / 'beach.xiscene'
+            for name, data in (('sky', no_sky), ('tide', no_tide)):
+                with self.subTest(missing=name):
+                    with path.open('wb') as stream:
+                        plistlib.dump(data, stream, fmt=plistlib.FMT_BINARY)
+                    coast = _sea(path, ocean=False)
+                    diff = ImageChops.difference(coast, _sea(path))
+                    self.assertIsNone(diff.getbbox())
+
     @unittest.skipUnless(_PALMS and _PACK, 'Set the palm views and grove pack')
     def test_palms(self):
         for name in ('grove', 'dynamis'):
@@ -134,7 +201,7 @@ class ValkurmTest(unittest.TestCase):
             self.assertIn(0x0702817f8bb2d53e,
                           {frame['textures'][i-1]['hash'] for i in sheets})
             coast = _render(scene, '1')
-            grove = _render(scene, '1', grove=True)
+            grove = _render(scene, '1', pack=_PACK)
             diff = ImageChops.difference(coast, grove)
             if name == 'dynamis':
                 self.assertLess(max(ImageStat.Stat(diff).mean), .001)
@@ -147,8 +214,29 @@ class ValkurmTest(unittest.TestCase):
             horizon = diff.crop((0, 333, 420, 462))
             self.assertLessEqual(max(x[1] for x in horizon.getextrema()), 8)
             off = ImageChops.difference(_render(scene),
-                                        _render(scene, grove=True))
+                                        _render(scene, pack=_PACK))
             self.assertLess(_brightness(off), .001)
+
+    @unittest.skipUnless(_VALKURM and _PALMS and _PACK and _DETAIL,
+                         'Set both capture folders and both Valkurm packs')
+    def test_detail_pack(self):
+        views = ((_PALMS, 'bark', (360, 724, 1350, 960)),
+                 (_VALKURM, 'hull', (12, 240, 770, 885)),
+                 (_VALKURM, 'stockade', (190, 415, 702, 650)))
+        for folder, name, box in views:
+            with self.subTest(view=name):
+                scene = pathlib.Path(folder) / f'{name}.xiscene'
+                grove, detail = [_render(scene, '1', pack=p).crop(box)
+                                 for p in (_PACK, _DETAIL)]
+                if name == 'bark':
+                    # Frond shadows reach the sand in front of the trees.
+                    self.assertLess(_brightness(detail), _brightness(grove) - 8)
+                else:
+                    diff = ImageChops.difference(grove, detail)
+                    self.assertGreater(_brightness(diff), 2)
+                off = ImageChops.difference(_render(scene, '0', pack=_PACK),
+                                            _render(scene, '0', pack=_DETAIL))
+                self.assertLess(_brightness(off), .001)
 
     @unittest.skipUnless(_CAPE, 'Set FFXI_STUDIO_CAPE')
     def test_shared_sand(self):

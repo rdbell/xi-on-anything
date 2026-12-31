@@ -41,6 +41,11 @@ the gaps between fronds against the sky. Walk under the trees at Selbina
 and watch the trunk bases, flower stems and tips of the moving leaves.
 The same palms in Dynamis must stay unchanged.
 
+With the [detail pack](tools/studio/README.md#compare-the-surf-and-landmarks),
+check Hidden Beach at noon, sunset and moonset. Follow the waterline around
+the rocks and mangrove roots. Look back at the wreck from the shallows.
+Check the palm shadows, fallen fronds and cliff edges on the way inland.
+
 These are checkpoints for comparison. The experiments log records decisions.
 Keep trial packs separate until an independent reviewer checks them.
 
