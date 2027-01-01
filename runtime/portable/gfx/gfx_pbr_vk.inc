@@ -105,8 +105,10 @@ static void mesh_parse_props(void)
 			}
 		} else if (!strncmp(s, "light ", 6) &&
 			   g_mesh.nlights < GFX_PBR_MAX_ZONE_LIGHTS) {
-			struct pbr_light *l = &g_mesh.lights[g_mesh.nlights];
+			struct GfxPbrZoneLight *l =
+				&g_mesh.lights[g_mesh.nlights];
 
+			l->day_fade = 0;
 			if (sscanf(s + 6, "%f %f %f %f %f %f %f", &l->pos[0],
 				   &l->pos[1], &l->pos[2], &l->range,
 				   &l->col[0], &l->col[1], &l->col[2]) == 7)
@@ -873,6 +875,7 @@ static void pbr_zone_meshes_clear(void)
 	g_mesh.nhide_meshes = 0;
 	g_mesh.hide_all = 0;
 	g_mesh.nlights = 0;
+	g_mesh.no_halo.count = 0;
 	g_mesh.total_tris = 0;
 	g_mesh.on = 0;
 	g_mesh.loaded = 0;
@@ -921,6 +924,7 @@ static void pbr_zone_load_one(const struct GfxPbrZoneMesh *zm)
 		p->pom = src->pom;
 		p->wet = src->wet;
 		memcpy(p->em, src->emissive, sizeof(p->em));
+		p->day_fade = zm->day_fade;
 		p->pbr_flags = PBR_ON | PBR_PROP | PBR_HAS_ALBEDO |
 			       (zm->wet ? PBR_WET_ZONE : 0u);
 		if (p->albedo)
@@ -985,12 +989,9 @@ static void pbr_apply_zone_cfg(void)
 				g_mesh.nhide_meshes = zc.nhide_meshes;
 			}
 		}
-		for (uint32_t i = 0; i < nl; ++i) {
-			memcpy(g_mesh.lights[i].pos, zc.lights[i].pos, 12);
-			g_mesh.lights[i].range = zc.lights[i].range;
-			memcpy(g_mesh.lights[i].col, zc.lights[i].col, 12);
-		}
+		memcpy(g_mesh.lights, zc.lights, nl * sizeof(*zc.lights));
 		g_mesh.nlights = nl;
+		g_mesh.no_halo = zc.no_halo;
 		for (uint32_t i = 0; i < zc.nmeshes; ++i) {
 			const struct GfxPbrZoneMesh *zm = &zc.meshes[i];
 
@@ -1012,11 +1013,13 @@ static void pbr_apply_zone_cfg(void)
 					   (zm->alpha_test ? 2u : 0u) |
 					   (zm->wet ? 8u : 0u);
 				memcpy(gs.em, zm->emissive, 12);
+				gs.day_fade = zm->day_fade;
 				g_mesh.glbs[g_mesh.nglbs++] = gs;
 			}
 		}
 		if (g_mesh.nzmeshes || g_mesh.nglbs || g_mesh.nhides ||
-		    g_mesh.nhide_meshes || g_mesh.hide_all || g_mesh.nlights) {
+		    g_mesh.nhide_meshes || g_mesh.hide_all || g_mesh.nlights ||
+		    g_mesh.no_halo.count) {
 			g_mesh.from_pack = 1;
 			g_mesh.on = g_mesh.nzmeshes || g_mesh.nglbs;
 			g_mesh.loaded = 0;
@@ -1437,6 +1440,7 @@ static void glb_load_one(const struct pbr_glb_spec *gs)
 			p->nverts = nverts;
 			p->ntris = ntris;
 			p->flags = gs->flags;
+			p->day_fade = gs->day_fade;
 			p->nrm = 1.0f;
 			p->rough = 0.72f;
 			p->metal = 0.0f;

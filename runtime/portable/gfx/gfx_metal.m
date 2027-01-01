@@ -8534,7 +8534,8 @@ static int world_init(void)
 
 static struct {
 	GfxWorldLight l[256];
-	uint32_t n;
+	uint32_t n, ngame;
+	uint64_t packed;
 	GfxWorldLight fixtures[256];
 	uint32_t nfixtures;
 	uint64_t set, binned; /* the frames they were set, binned */
@@ -8597,23 +8598,38 @@ void gfx_lamps(const GfxWorldLight *l, uint32_t n)
 	n = n > 256 ? 256 : n;
 	if (n)
 		memcpy(g_lamps.l, l, n * sizeof *l);
-	if (g_pbr.on) {
-		pbr_zone();
-		for (uint32_t i = 0; i < g_pbr.cfg.nlights && n < 256; i++) {
-			const struct GfxPbrZoneLight *src =
-				&g_pbr.cfg.lights[i];
-			GfxWorldLight *o = &g_lamps.l[n++];
+	g_lamps.ngame = g_lamps.n = n;
+	g_lamps.set = g_serial;
+}
 
-			*o = (GfxWorldLight){ .att = { 1, 0.14f, 0.045f } };
-			memcpy(o->pos, src->pos, 12);
-			o->pos[3] = src->range;
-			memcpy(o->diffuse, src->col, 12);
-			for (int j = 0; j < 3; j++)
-				o->ambient[j] = src->col[j] * 0.14f;
-			o->diffuse[3] = o->ambient[3] = 1;
-		}
+static GfxWorldLight pack_lamp(const struct GfxPbrZoneLight *src, float level)
+{
+	GfxWorldLight light = { .att = { 1, 0.14f, 0.045f } };
+
+	memcpy(light.pos, src->pos, 12);
+	light.pos[3] = src->range;
+	for (int j = 0; j < 3; j++) {
+		light.diffuse[j] = src->col[j] * level;
+		light.ambient[j] = light.diffuse[j] * 0.14f;
 	}
-	g_lamps.n = n, g_lamps.set = g_serial;
+	light.diffuse[3] = light.ambient[3] = 1;
+	return light;
+}
+
+/* Studio can capture the list before the first world batch draws. */
+static void lamp_zone(const GfxWorldFrame *frame)
+{
+	g_pbr.daylight = frame->daylight;
+	if (g_lamps.set != g_serial || g_lamps.packed == g_serial)
+		return;
+	g_lamps.packed = g_serial;
+	for (uint32_t i = 0; i < g_pbr.cfg.nlights && g_lamps.n < 256; i++) {
+		const struct GfxPbrZoneLight *src = &g_pbr.cfg.lights[i];
+		float level = 1.0f - src->day_fade * frame->daylight;
+
+		if (level > 0)
+			g_lamps.l[g_lamps.n++] = pack_lamp(src, level);
+	}
 }
 
 /*
@@ -8707,6 +8723,8 @@ static void lamps_bin(const float *view, const float *proj,
 				  &g_lamps.l[i];
 		float *o = L + 16 * i;
 		memcpy(o, l->pos, 16);
+		o[15] = i < g_lamps.ngame &&
+			gfx_pbr_hide_halo(&g_pbr.cfg.no_halo, l->pos, l->att);
 		for (int c = 0; c < 3; ++c)
 			o[4 + c] = l->diffuse[c] * k,
 			      o[12 + c] = l->ambient[c] * k;
@@ -9530,6 +9548,7 @@ static int world_draw(const GfxWorldFrame *f, int door)
 
 		if (g_pbr.on && !door) {
 			pbr_zone();
+			lamp_zone(f);
 			pbr_pump();
 			g_pbr.have_view = gfx_mat_inverse(g_pbr.iv, f->view);
 			replaced = *f;
@@ -11478,6 +11497,7 @@ static const char POST_MSL[] =
 	"      float sig = u.p.z;\n"
 	"      for (uint k = 0; k < uint(L[0]); ++k) {\n"
 	"        FL lm = LS[L[1 + k]];\n"
+	"        if (lm.amb.w > 0.0) continue;\n"
 	"        float3 Lp = lm.pos.xyz - u.cam.xyz - float3(0.0, u.dbg.y, 0.0);\n"
 	"        float t = clamp(dot(Lp, dir), 0.0, d);\n"
 	"        float Tlamp = exp(-fog_tau(u.p.xy, dir, t));\n"
@@ -11614,6 +11634,7 @@ static const char POST_MSL[] =
 	"        const device ushort* LT = TL + (uint(tq.y) * uint(u.lt.z) + uint(tq.x)) * 32u;\n"
 	"        for (uint k = 0; k < uint(LT[0]); ++k) {\n"
 	"          SL lm = LS[LT[1 + k]];\n"
+	"          if (lm.amb.w > 0.0) continue;\n"
 	"          float3 Lp = lm.pos.xyz - u.cam.xyz - float3(0.0, u.fv.y, 0.0);\n"
 	"          float t = clamp(dot(Lp, dir), 0.0, dist);\n"
 	"          float Tlamp = exp(-fog_tau(u.p.xy, dir, t));\n"
@@ -11756,7 +11777,8 @@ static const char POST_MSL[] =
 	"  float size = G.p.x * clamp(l.pos.w / 8.0, 0.5, 2.0);\n"
 	"  GV o;\n"
 	"  o.pos = q + float4(c * size * G.pr.xy, 0.0, 0.0);\n"
-	"  if (fade <= 0.0) o.pos = float4(2.0, 2.0, 2.0, 1.0); // (off screen)\n"
+	"  if (fade <= 0.0 || l.amb.w > 0.0)\n"
+	"    o.pos = float4(2.0, 2.0, 2.0, 1.0);\n"
 	"  o.c = c;\n"
 	"  o.col = l.col.rgb * (G.p.y * fade);\n"
 	"  o.lz = q.w;\n"

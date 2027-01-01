@@ -20,6 +20,7 @@
 #endif
 
 #include <ctype.h>
+#include <float.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -761,6 +762,17 @@ static void parse_zone_hide_obj(struct jcur *c, struct GfxPbrZoneCfg *cfg)
 		cfg->hides[cfg->nhides++] = h;
 }
 
+static float parse_day_fade(struct jcur *c)
+{
+	double value;
+
+	if (!jread_num(c, &value)) {
+		jskip_val(c, 1);
+		return 0;
+	}
+	return value >= 0 && value <= 1 ? (float)value : 0;
+}
+
 static void parse_zone_mesh_obj(struct jcur *c, const char *zdir,
 				struct GfxPbrZoneCfg *cfg)
 {
@@ -798,6 +810,8 @@ static void parse_zone_mesh_obj(struct jcur *c, const char *zdir,
 			jread_vec3(c, zm.pos);
 		} else if (!strcmp(key, "emissive")) {
 			jread_vec3(c, zm.emissive);
+		} else if (!strcmp(key, "day_fade")) {
+			zm.day_fade = parse_day_fade(c);
 		} else if (!strcmp(key, "height_y")) {
 			double v = 0.0;
 
@@ -840,40 +854,89 @@ static void parse_zone_mesh_obj(struct jcur *c, const char *zdir,
 		cfg->missing_mesh = 1;
 }
 
-static void parse_zone_light_obj(struct jcur *c, struct GfxPbrZoneCfg *cfg)
+int gfx_pbr_hide_halo(const struct GfxPbrHaloMask *mask, const float pos[4],
+		      const float att[3])
+{
+	if (!mask->count || att[0] || att[1] || !(att[2] > 0))
+		return 0;
+	for (uint32_t i = 0; i < mask->count; i++) {
+		float x = pos[0] - mask->lights[i].pos[0];
+		float y = pos[1] - mask->lights[i].pos[1];
+		float z = pos[2] - mask->lights[i].pos[2];
+
+		if (pos[3] == mask->lights[i].range &&
+		    (!mask->lights[i].quadratic ||
+		     att[2] == mask->lights[i].quadratic) &&
+		    x * x + y * y + z * z < 0.05f * 0.05f)
+			return 1;
+	}
+	return 0;
+}
+
+static void parse_zone_light_obj(struct jcur *c, struct GfxPbrZoneCfg *cfg,
+				 int hide_halo)
 {
 	struct GfxPbrZoneLight l;
-	int got_p = 0;
+	int got_p = 0, variable = 0;
+	double falloff = 0;
 
 	memset(&l, 0, sizeof(l));
-	l.range = 14.0f;
+	l.range = hide_halo ? 0.0f : 14.0f;
 	l.col[0] = 1.0f;
 	l.col[1] = 0.82f;
 	l.col[2] = 0.52f;
 	while (!jmatch(c, '}')) {
 		char key[32];
+		struct jcur field;
 
 		if (!jread_str(c, key, sizeof(key)) || !jmatch(c, ':'))
 			break;
+		/* A short vector must not stop the rest of the zone loading. */
+		field = *c;
+		if (!jskip_val(c, 1))
+			break;
 		if (!strcmp(key, "pos")) {
-			got_p = jread_vec3(c, l.pos);
+			got_p = jread_vec3(&field, l.pos);
 		} else if (!strcmp(key, "color") || !strcmp(key, "col")) {
-			jread_vec3(c, l.col);
+			jread_vec3(&field, l.col);
+		} else if (!strcmp(key, "day_fade")) {
+			l.day_fade = parse_day_fade(&field);
+		} else if (hide_halo && !strcmp(key, "quadratic")) {
+			char mode[16];
+
+			falloff = 0;
+			variable = jread_str(&field, mode, sizeof(mode)) &&
+				   !strcmp(mode, "variable");
+			if (!variable)
+				jread_num(&field, &falloff);
 		} else if (!strcmp(key, "range")) {
 			double v = 14.0;
 
-			if (jread_num(c, &v) && v > 0.1)
+			if (jread_num(&field, &v) && v > 0.1)
 				l.range = (float)v;
-		} else if (!jskip_val(c, 1)) {
-			break;
 		}
 		if (!jmatch(c, ',')) {
 			jmatch(c, '}');
 			break;
 		}
 	}
-	if (got_p && cfg->nlights < GFX_PBR_MAX_ZONE_LIGHTS)
+	if (!got_p)
+		return;
+	if (hide_halo) {
+		struct GfxPbrHaloMask *mask = &cfg->no_halo;
+		uint32_t i = mask->count;
+
+		if (i >= GFX_PBR_MAX_ZONE_LIGHTS || !l.range)
+			return;
+		if (!variable && (falloff < FLT_MIN || falloff > FLT_MAX))
+			return;
+		memcpy(mask->lights[i].pos, l.pos, sizeof(l.pos));
+		mask->lights[i].range = l.range;
+		mask->lights[i].quadratic = (float)falloff;
+		mask->count++;
+	} else if (cfg->nlights < GFX_PBR_MAX_ZONE_LIGHTS) {
 		cfg->lights[cfg->nlights++] = l;
+	}
 }
 
 static void zone_add_hide_mesh(struct GfxPbrZoneCfg *cfg, uint32_t *cap,
@@ -938,6 +1001,17 @@ static int parse_zone_json(const char *path, const char *zdir,
 			}
 		} else if (!strcmp(key, "short_grass")) {
 			jread_bool(&c, &cfg->short_grass);
+		} else if (!strcmp(key, "tree_cutout") ||
+			   !strcmp(key, "solid_albedo")) {
+			char hash[32];
+			uint64_t *out = !strcmp(key, "tree_cutout") ?
+						&cfg->tree_cutout :
+						&cfg->solid_albedo;
+
+			if (!jread_str(&c, hash, sizeof(hash)))
+				jskip_val(&c, 0);
+			else if (strlen(hash) == 16)
+				parse_hex64(hash, out);
 		} else if (!strcmp(key, "marsh_grass") && jmatch(&c, '[')) {
 			while (!jmatch(&c, ']')) {
 				char hash[32];
@@ -992,10 +1066,14 @@ static int parse_zone_json(const char *path, const char *zdir,
 					break;
 				}
 			}
-		} else if (!strcmp(key, "lights") && jmatch(&c, '[')) {
+		} else if ((!strcmp(key, "lights") ||
+			    !strcmp(key, "no_halo")) &&
+			   jmatch(&c, '[')) {
+			int hide = !strcmp(key, "no_halo");
+
 			while (!jmatch(&c, ']')) {
 				if (jmatch(&c, '{'))
-					parse_zone_light_obj(&c, cfg);
+					parse_zone_light_obj(&c, cfg, hide);
 				else if (!jskip_val(&c, 1))
 					break;
 				if (!jmatch(&c, ',')) {

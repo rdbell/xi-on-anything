@@ -67,6 +67,7 @@ static void relight(float h)
 	GfxWorldInst *inst = (GfxWorldInst *)world.inst;
 
 	hour = h;
+	world.daylight = gfx_lamp_daylight(cosf(a));
 	gfx_normalize3(sun);
 	memcpy(bounce.sun_dir, sun, 16);
 	memcpy(sh->dir, sun, 16);

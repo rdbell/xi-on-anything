@@ -213,6 +213,35 @@ static void load_extras(void)
 	}
 }
 
+static float captured_daylight(void)
+{
+	if (snapshot[@"daylight"]) {
+		float day = [snapshot[@"daylight"] floatValue];
+
+		require(day >= 0 && day <= 1, @"daylight");
+		return day;
+	}
+	if ([snapshot[@"fixed"] boolValue])
+		return 1;
+	/* An indoor object can have a fixed light even in an outdoor zone. */
+	for (uint32_t i = 0; i < world.ninst; i++) {
+		const GfxWorldInst *w = &world.inst[i];
+
+		if (!w->fog[3] && w->sun_dir[3] > 0 && isfinite(w->sun_dir[1]))
+			return gfx_lamp_daylight(-w->sun_dir[1]);
+	}
+	/* With no sky direction, fall back to shadows or ambient light. */
+	float moon = g_fxs.moon_soft, soft = studio_shadow.soft;
+
+	if (isfinite(moon) && moon > 1 && soft >= 1 && soft <= moon)
+		return (moon - soft) / (moon - 1);
+	const float *a = world.inst[0].ambient;
+	float luma = .299f * a[0] + .587f * a[1] + .114f * a[2];
+	float t = fminf(1, fmaxf(0, (2.15f * luma - .46f) / .26f));
+
+	return t * t * (3 - 2 * t);
+}
+
 static void load_snapshot(void)
 {
 	fixed(@"world", &world, offsetof(GfxWorldFrame, inst));
@@ -231,7 +260,8 @@ static void load_snapshot(void)
 	world.light =
 		array_data(@"lights", sizeof(*world.light), &world.nlight);
 	world.item = load_items(@"items", &world.nitem, world.ninst);
-	require(world.nitem > 0, @"visible geometry");
+	require(world.nitem && world.ninst, @"visible geometry");
+	world.daylight = captured_daylight();
 	for (uint32_t i = 0; i < world.ninst; i++)
 		for (int k = 0; k < GFX_WORLD_LIGHTS; k++)
 			require(world.inst[i].light[k] < (int)world.nlight,
@@ -321,6 +351,35 @@ static void prepare(void)
 	rebuild_zone();
 }
 
+/* Game lights have zero alpha. Older packs appended these records last. */
+static bool captured_pack_light(const GfxWorldLight *l)
+{
+	return l->diffuse[3] == 1 && l->ambient[3] == 1 && l->att[0] == 1 &&
+	       l->att[1] == .14f && l->att[2] == .045f && !l->att[3];
+}
+
+static uint32_t game_lamps(NSData *cluster)
+{
+	const GfxWorldLight *lights = cluster.bytes;
+	uint32_t n = cluster.length / sizeof(*lights);
+
+	require(n <= 256 && cluster.length == n * sizeof(*lights), @"cluster");
+	if (snapshot[@"gameLights"])
+		return draw_index(snapshot[@"gameLights"], n, @"game lights");
+	if (!g_pbr.on || snapshot[@"daylight"])
+		return n;
+	pbr_zone();
+	for (uint32_t i = 0; i < g_pbr.cfg.nlights; i++) {
+		if (!g_pbr.cfg.lights[i].day_fade)
+			continue;
+		/* The old list can be clipped or come from another pack. */
+		while (n && captured_pack_light(&lights[n - 1]))
+			n--;
+		break;
+	}
+	return n;
+}
+
 static void draw_scene(int refresh)
 {
 	@autoreleasepool {
@@ -375,7 +434,7 @@ static void draw_scene(int refresh)
 		gfx_gi_frame(&bounce);
 		NSData *lights = blob(@"cluster");
 
-		gfx_lamps(lights.bytes, lights.length / sizeof(GfxWorldLight));
+		gfx_lamps(lights.bytes, game_lamps(lights));
 		if (hour < 0 && snapshot[@"skylight"] &&
 		    g_weather == [snapshot[@"weather"] intValue]) {
 			fixed(@"skylight", &g_pbr.dome, sizeof(g_pbr.dome));

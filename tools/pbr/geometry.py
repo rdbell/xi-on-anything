@@ -23,6 +23,8 @@ from pbr import geometry_arch  # pylint: disable=wrong-import-position
 from pbr import geometry_bevel  # pylint: disable=wrong-import-position
 from pbr import geometry_arches  # pylint: disable=wrong-import-position
 from pbr import geometry_columns  # pylint: disable=wrong-import-position
+from pbr import geometry_jeuno_arch  # pylint: disable=wrong-import-position
+from pbr import geometry_jeuno_steps  # pylint: disable=wrong-import-position
 from pbr import geometry_rails  # pylint: disable=wrong-import-position
 from pbr import geometry_roofs  # pylint: disable=wrong-import-position
 from pbr import geometry_relief  # pylint: disable=wrong-import-position
@@ -31,6 +33,7 @@ from pbr import geometry_trees  # pylint: disable=wrong-import-position
 from pbr import geometry_windurst  # pylint: disable=wrong-import-position
 from pbr import pbr_zone_export as zone  # pylint: disable=wrong-import-position
 
+JEUNO = {'jeuno-arch': geometry_jeuno_arch, 'jeuno-steps': geometry_jeuno_steps}
 _GROUPS = {
     230: (*geometry_sandoria.GROUPS, *geometry_arcade.GROUPS),
     235: (*geometry_arches.GROUPS, geometry_columns.PAIRS[:2],
@@ -43,6 +46,7 @@ _PADDING = {230: geometry_sandoria.PADDING, 235: geometry_columns.PADDING,
 _GENERATORS = {
     'trees': geometry_trees.generate,
     'sandoria': geometry_sandoria.generate,
+    **{name: recipe.generate for name, recipe in JEUNO.items()},
     'windurst': geometry_windurst.generate,
     'arches': geometry_arches.arches,
     'columns': geometry_columns.columns,
@@ -72,6 +76,10 @@ _REVIEWED = {
 }
 for _zone, _pairs in geometry_trees.PAIRS.items():
     _REVIEWED[_zone].update(dict.fromkeys(_pairs, 'trees'))
+for _name, _recipe in JEUNO.items():
+    for _zone, _pairs in _recipe.PAIRS.items():
+        _REVIEWED.setdefault(_zone, {}).update(dict.fromkeys(_pairs, _name))
+        _GROUPS[_zone] = (*_GROUPS.get(_zone, ()), _pairs)
 _VERTEX = np.dtype([('vectors', '<6f4'), ('color', '<u4'), ('uv', '<2f4')])
 
 

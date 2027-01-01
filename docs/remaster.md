@@ -574,6 +574,41 @@ For finer grain on the steps and crate, install PyTorch and pass
 `--weights /path/to/realesr-general-x4v3.pth` to each command.
 Both tools use the CPU. Omit the weights to scale the source art directly.
 
+### Jeuno
+
+Build Ru’Lude Gardens, Upper Jeuno, Lower Jeuno and Port Jeuno together.
+Use the world pack above with zones 243 through 246 and install NumPy.
+Choose a fresh output folder.
+
+```sh
+python3 tools/pbr/jeuno.py --game "$game" --base build/world \
+    --out build/jeuno-hd
+export FFXI_PBR_PACKS="$PWD/build/jeuno-hd:$PWD/build/world"
+export FFXI_PBR_GEOMETRY="$PWD/build/jeuno-hd/geometry"
+```
+
+When keeping other Metal geometry, pass the existing directory to the
+builder with `--geometry DIR`. It copies the other zones and rejects
+conflicting files. Replace any previous Jeuno pack in the mount list.
+
+In `zone.json`, `day_fade` sets how much light or mesh emission fades
+in full sun. Set it to 1 to switch a lamp off by day or 0.5 to keep it
+half lit. The default is 0. The fixture stays visible at all hours.
+
+The `no_halo` list suppresses fog halos and glow sprites around lights
+that sit away from the glass. Each entry matches `pos` within 0.05 units and
+requires the same `range` and purely quadratic falloff. Set `quadratic`
+to the exact coefficient or `"variable"` for a positive coefficient that
+changes with the clock. The game light still reaches the stone.
+
+Metal reads `tree_cutout` for moving trees and `solid_albedo` for
+opaque world surfaces. Each names a DDS file by its 16-digit texture
+hash in the zone folder. Ru’Lude can change the canopy and the pale
+court paving while Dynamis keeps the original sheets.
+
+Capture with `FFXI_STUDIO_PLANTS=1` to compare trees in Studio.
+Otherwise the sky image can already contain their leaves.
+
 ### Material settings
 
 - `FFXI_PBR_GLOBAL=1` enables lighting without a pack. Set it to `0` with

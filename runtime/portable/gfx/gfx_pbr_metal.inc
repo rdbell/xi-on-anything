@@ -15,6 +15,7 @@
 struct metal_material {
 	id<MTLTexture> albedo, normal, orm;
 	struct GfxPbrMatParams params;
+	float day_fade;
 	float color[4], emission[3];
 };
 
@@ -85,8 +86,9 @@ static struct {
 	struct metal_mat_entry *buckets[1024];
 	size_t bytes;
 	uint64_t pumped, drawn;
-	float time;
+	float time, daylight;
 	id<MTLTexture> white, cube, grain;
+	id<MTLTexture> tree_cutout, solid_albedo;
 	struct metal_model *models;
 	uint32_t zone;
 	struct GfxPbrZoneCfg cfg;
@@ -819,6 +821,11 @@ static id<MTLTexture> pbr_fixed_albedo(const GfxDraw *d, GfxSampler *sk,
 		return nil;
 	if (d->fs.alpha_func == 5) {
 		art = pbr_valkurm_plant(d);
+		/* The same tree can appear in other zones during a warp. */
+		if (g_pbr.tree_cutout && d->tex[0] &&
+		    d->tex[0]->pbr_hash == g_pbr.cfg.tree_cutout &&
+		    g_pbr.zone == gfx_pbr_pack_get_zone())
+			art = g_pbr.tree_cutout;
 		if (!art)
 			return nil;
 	} else {
@@ -979,6 +986,7 @@ static int pbr_load_prop(struct metal_model *model,
 		for (int j = 0; j < 4; j++)
 			p->mat.color[j] = 1;
 		memcpy(p->mat.emission, s->emissive, 12);
+		p->mat.day_fade = zone ? zone->day_fade : 0;
 		p->mat.params.nrm = s->nrm;
 		p->mat.params.rough = s->rough;
 		p->mat.params.metal = s->metal;
@@ -1036,6 +1044,10 @@ static void pbr_zone_clear(void)
 		[g_pbr.palms[i] release];
 		g_pbr.palms[i] = nil;
 	}
+	[g_pbr.tree_cutout release];
+	g_pbr.tree_cutout = nil;
+	[g_pbr.solid_albedo release];
+	g_pbr.solid_albedo = nil;
 	for (uint32_t i = 0; i < g_pbr.cfg.nmeshes; i++)
 		pbr_free_model(&g_pbr.meshes[i]);
 	[g_pbr.shoreline release];
@@ -1053,6 +1065,7 @@ static void pbr_zone_clear(void)
 
 static void lamp_zone_reset(void);
 static id<MTLLibrary> field_grass_library(void);
+static id<MTLTexture> pbr_zone_sheet(uint64_t hash);
 
 static id<MTLTexture> pbr_zone_image(const char *name)
 {
@@ -1126,8 +1139,20 @@ static void pbr_zone_models(uint32_t id)
 		    !g_pbr.cfg.short_grass && grass && !strcmp(grass, zone))
 			g_pbr.field_grass = field_grass_library();
 	}
+	g_pbr.tree_cutout = pbr_zone_sheet(g_pbr.cfg.tree_cutout);
+	g_pbr.solid_albedo = pbr_zone_sheet(g_pbr.cfg.solid_albedo);
 	fprintf(stderr, "[recomp] gfx: Metal zone %u (%u meshes, %u lamps)\n",
 		id, g_pbr.cfg.nmeshes, g_pbr.cfg.nlights);
+}
+
+static id<MTLTexture> pbr_zone_sheet(uint64_t hash)
+{
+	char name[24];
+
+	if (!hash)
+		return nil;
+	snprintf(name, sizeof(name), "%016llx.dds", (unsigned long long)hash);
+	return pbr_zone_image(name);
 }
 
 static void pbr_zone(void)
@@ -1588,6 +1613,7 @@ static const struct GfxPbrMatParams *pbr_bind(const GfxTex *t, uint64_t mesh,
 
 	if (m) {
 		const struct GfxPbrMatParams *p = &m->params;
+		float level = 1.0f - m->day_fade * g_pbr.daylight;
 
 		u.flags = p->flags;
 		memcpy(u.canopy, p->canopy, sizeof(u.canopy));
@@ -1601,10 +1627,15 @@ static const struct GfxPbrMatParams *pbr_bind(const GfxTex *t, uint64_t mesh,
 		u.extra[2] = p->subsurface;
 		u.extra[3] = p->sheen;
 		memcpy(u.color, m->color, 16);
-		memcpy(u.emission, m->emission, 12);
+		for (int i = 0; i < 3; i++)
+			u.emission[i] = m->emission[i] * level;
 		u.emission[3] = p->face_normal;
 		if (m->albedo)
 			base = m->albedo;
+		if (g_pbr.solid_albedo && solid && !character && !cutout &&
+		    t->pbr_hash == g_pbr.cfg.solid_albedo &&
+		    g_pbr.zone == gfx_pbr_pack_get_zone())
+			base = g_pbr.solid_albedo;
 		normal = m->normal;
 		orm = m->orm;
 	} else if (!cutout && g_pbr.global && global) {

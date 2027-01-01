@@ -18,6 +18,8 @@ else:
 
 _ARCH = 'f1413bfd69fe881a'
 _GATE = 'a30e6c88877e89f4'
+_INN = '6ca1129f5ba8b8de'
+_RAMP = 'ba4785bf70f1d3ff'
 _QUAY = '7de178ad1f05318d'
 _FLAGS = 'fb280d5fdd4e5558'
 _STONE = 'a537f56f0f2eb301'
@@ -70,6 +72,48 @@ class JeunoMasonryTest(unittest.TestCase):
         self._check_joint(maps, 1, slice(832, 992), 325)
         self.assertGreater(np.asarray(maps['orm'])[324:326, :760, 0].mean(),
                            245)
+        self.assertGreater(np.asarray(maps['orm'])[:, 772:796, 0].mean(),
+                           245)
+
+    def test_lime_and_missing_mortar_between_matching_bricks(self):
+        guide = self.guide.copy()
+        guide.paste((115, 115, 115, 128), (198, 10, 202, 30))
+        guide.paste((55, 55, 55, 128), (448, 10, 452, 30))
+        maps = masonry.maps(_INN, guide)
+        for line in (200, 450):
+            self._check_joint(maps, 0, slice(15, 25), line)
+            # The next course has no painted head joint at this position.
+            ao = np.asarray(maps['orm'])[36:43, line - 1:line + 1, 0]
+            self.assertGreater(ao.mean(), 240)
+        brick = np.asarray(maps['albedo'])[15:25, :, :3]
+        face = brick[:, 240:400].mean()
+        self.assertGreater(brick[:, 199:201].mean(), face + 20)
+        self.assertLess(brick[:, 449:451].mean(), face - 10)
+        self.assertEqual(maps['albedo'].getchannel('A').tobytes(),
+                         guide.getchannel('A').tobytes())
+
+    def test_dressed_stone_keeps_its_tone_and_face_direction(self):
+        guide = _guide(1024, 512)
+        maps = masonry.maps(_RAMP, guide)
+        stone = np.asarray(maps['albedo'], dtype=np.float32)[:, :, :3]
+        np.testing.assert_allclose(stone.mean((0, 1)), 85, atol=2)
+        self.assertGreater(stone.std(), 5)
+        self.assertLess(stone.std(), 12)
+        normals = np.asarray(maps['normal'], dtype=np.float32) / 127.5 - 1
+        np.testing.assert_allclose(normals[:, :, :2].mean((0, 1)), 0,
+                                   atol=.01)
+        self.assertGreater(normals[:, :, 2].min(), 0)
+        np.testing.assert_allclose(np.linalg.norm(normals, axis=2), 1,
+                                   atol=.01)
+
+    def test_grain_runs_along_the_brick_course(self):
+        maps = masonry.maps(_INN, self.guide)
+        # Sample the middle of the course, clear of either bed joint.
+        face = np.asarray(maps['albedo'], dtype=np.float32)[16:24, :, 0]
+        along = np.diff(face, axis=1).std()
+        across = np.diff(face, axis=0).std()
+        self.assertGreater(along, 1)
+        self.assertLess(along, .8 * across)
 
     def test_flags_and_quay_coping(self):
         for axis in (0, 1):

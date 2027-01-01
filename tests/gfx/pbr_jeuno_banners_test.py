@@ -59,6 +59,9 @@ class BannersTest(unittest.TestCase):
             self.assertTrue(((uv >= 0.) & (uv <= 1.)).all())
             np.testing.assert_allclose(np.linalg.norm(normals, axis=1), 1.)
             faces = np.array(part['tris'])
+            s, t = np.diff(uv.astype('f')[faces], axis=1).transpose(1, 0, 2)
+            area = s[:, 0] * t[:, 1] - s[:, 1] * t[:, 0]
+            self.assertGreater(abs(area).min(), 1e-7)
             a, b, c = points.astype('f')[faces].transpose(1, 0, 2)
             cross = np.cross(b - a, c - a)
             dots = np.einsum('ij,ikj->ik', cross, normals[faces])

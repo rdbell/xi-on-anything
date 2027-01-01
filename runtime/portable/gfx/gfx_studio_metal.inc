@@ -304,12 +304,17 @@ void gfx_studio_capture(const GfxWorldFrame *frame,
 
 		if (before)
 			studio_pending[@"before"] = @(before);
+		if (g_pbr.on) {
+			pbr_zone();
+			lamp_zone(frame);
+		}
 		light.light = NULL;
 		[studio_pending addEntriesFromDictionary:@{
 			@"version": @(STUDIO_VERSION),
 			@"zone": @(gfx_pbr_pack_get_zone()),
 			@"weather": @(g_weather),
 			@"fixed": @(g_fixed_light),
+			@"daylight": @(frame->daylight),
 			@"buffers": table.buffers,
 			@"world": [NSData
 				dataWithBytes:frame
@@ -337,6 +342,7 @@ void gfx_studio_capture(const GfxWorldFrame *frame,
 			@"lamps": [NSData
 				dataWithBytes:gi->light
 				       length:gi->nlight * sizeof(*gi->light)],
+			@"gameLights": @(g_lamps.ngame),
 			@"cluster": [NSData
 				dataWithBytes:g_lamps.l
 				       length:g_lamps.n * sizeof(g_lamps.l[0])],

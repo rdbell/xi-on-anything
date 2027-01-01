@@ -44,6 +44,13 @@ def _points(mesh):
     return np.array([v[0] for v in mesh.verts], dtype=np.float32)
 
 
+def _centers(mesh):
+    # Both layers of an urn rose share the same center.
+    pollen = [p for p, _, _, uv in mesh.verts
+              if uv in ((.625, .5), (.875, .5))]
+    return np.unique(pollen, axis=0)
+
+
 class JeunoGardensTest(unittest.TestCase):
     """Use synthetic placements and the production mesh writer."""
 
@@ -62,7 +69,8 @@ class JeunoGardensTest(unittest.TestCase):
 
     def test_blooms_follow_the_crowns(self):
         box = gardens.planting('_ju_w03_h', 25)
-        pollen = np.array([p for p, _, _, uv in box.verts if uv[0] == .375])
+        pollen = _centers(box)
+        self.assertEqual(len(pollen), 24)
         pollen[:, 0] -= 1.02 * np.rint(pollen[:, 0] / 1.02)
         pollen[:, 1] += .995
         distance = np.linalg.norm(pollen, axis=1)
@@ -70,6 +78,7 @@ class JeunoGardensTest(unittest.TestCase):
         self.assertGreater(distance.min(), .35)
         for name in ('_ju_w01_h', '_ju_w011_h'):
             urn = gardens.planting(name, 25)
+            self.assertEqual(len(_centers(urn)), 12)
             points = _points(urn)
             self.assertGreater(points[:, 1].min(), -1.79)
             faces = np.array(urn.tris)
@@ -77,6 +86,42 @@ class JeunoGardensTest(unittest.TestCase):
             blooms = points[faces[petals[faces].all(1)]]
             edges = np.roll(blooms, 1, axis=1) - blooms
             self.assertLess(np.linalg.norm(edges, axis=2).max(), .07)
+
+    def test_blooms_meet_tapered_stems(self):
+        for name in ('_ju_w01_h', '_ju_w03_h', '_ju_w11a_h', '_ju_w05c_h'):
+            with self.subTest(name=name):
+                mesh = gardens.planting(name, 25)
+                points = [p for p, _, _, uv in mesh.verts if .25 < uv[0] < .5]
+                stems = np.reshape(points, (-1, 4, 3))
+                centers = _centers(mesh)
+                self.assertGreater(len(centers), 0)
+                self.assertEqual(len(stems), 2 * len(centers))
+                a, b, c, d = stems.transpose(1, 0, 2)
+                self.assertTrue((np.linalg.norm(c - d, axis=1) <
+                                 np.linalg.norm(b - a, axis=1)).all())
+                tips = (c + d) / 2
+                distance = np.linalg.norm(tips[:, None] - centers, axis=2)
+                self.assertTrue((distance.min(1) < 1e-6).all())
+                self.assertTrue(((distance < 1e-6).sum(0) == 2).all())
+
+    def test_petals_rise_and_curl_at_the_rim(self):
+        basket = gardens.planting('_ju_w11a_h', 17)
+        points, _, _, uv = map(np.array, zip(*basket.verts))
+        stems = points[(uv[:, 0] > .25) & (uv[:, 0] < .5)]
+        stems = np.reshape(stems, (-1, 4, 3))[::2]
+        axes = stems[:, 2:].mean(1) - stems[:, :2].mean(1)
+        axes /= np.linalg.norm(axes, axis=1, keepdims=True)
+        petals = uv[:, 0] > .5
+        centers = np.flatnonzero((uv[petals, 1] == .5) &
+                                 np.isin(uv[petals, 0], [.625, .875]))
+        groups = np.split(points[petals], centers[1:])
+        self.assertEqual(len(groups), 6)
+        self.assertEqual(set(uv[petals, 0][centers]), {.625, .875})
+        for axis, group in zip(axes, groups):
+            offsets = group[1:] - group[0]
+            heights = offsets @ axis
+            self.assertGreater(heights.min(), 0)
+            self.assertGreater(np.ptp(heights), .015)
 
     def test_baskets_share_window_origin(self):
         left = _points(gardens.planting('_ju_w11a_h', 17))
@@ -100,7 +145,10 @@ class JeunoGardensTest(unittest.TestCase):
         a, b, c = positions.astype(np.float32)[faces].transpose(1, 0, 2)
         cross = np.cross(b - a, c - a)
         np.testing.assert_allclose(np.linalg.norm(normals, axis=1), 1.)
-        self.assertTrue(((cross * normals[faces[:, 0]]).sum(1) < -1e-6).all())
+        facing = (cross[:, None] * normals[faces]).sum(2)
+        self.assertTrue((facing < -1e-6).all())
+        tiles = (4 * uv[faces, 0]).astype(int)
+        self.assertTrue((np.ptp(tiles, axis=1) == 0).all())
 
     def test_seeded_layout(self):
         first = _points(gardens.planting('_ju_w01_h', 11))

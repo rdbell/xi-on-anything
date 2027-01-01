@@ -56,7 +56,11 @@ def _binding():
         rings.append(point + x[:, None] * _X + width[:, None] * cut)
     distance = np.r_[0., lengths.cumsum()]
     mesh = bastok_arch.Mesh()
-    mesh.loft(rings, distance / distance[-1], (width + .05) / .12)
+    # Give the rolled seam a strip of its own between the two cloth faces.
+    v = (width + .05) / .12
+    v[[0, len(profile) - 1]] += [.02, -.02]
+    cap = np.column_stack((.5 + depth, (width + .05) / .12))
+    mesh.loft(rings, distance / distance[-1], v, cap_uv=cap)
     return mesh
 
 
@@ -75,8 +79,9 @@ def _turn(mesh, origin, axis, profile, shade=1.):
     radial = (np.cos(angle)[:, None] * start +
               np.sin(angle)[:, None] * np.cross(start, axis))
     rings = [origin + axis * t + radius * radial for t, radius in profile]
+    cap = .5 + .48 * np.column_stack((np.cos(angle), np.sin(angle)))
     mesh.loft(rings, np.linspace(.02, .98, len(rings)),
-              np.linspace(.02, .98, 8), shade)
+              np.linspace(.02, .98, 8), shade, cap_uv=cap)
 
 
 def _fittings():

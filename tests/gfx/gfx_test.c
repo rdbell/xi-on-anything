@@ -693,10 +693,11 @@ static void test_leaf_edge(const GfxWorldFrame *frame)
 	gfx_buf_destroy(tile.vb);
 }
 
-static void test_fixed_albedo(GfxTex *tex)
+static void test_fixed_albedo(GfxTex *tex, GfxWorldFrame *frame)
 {
 	const GfxElem position = { 1, 0, GFX_FLOAT3, 0 };
 	const GfxElem uv = { 1, 0, GFX_FLOAT2, 0 };
+	const int zones[] = { 11, 11, 12, 11, 0 };
 	GfxDraw d;
 	UiVert ui[4];
 	uint32_t blue = 0xff0000ff;
@@ -736,6 +737,20 @@ static void test_fixed_albedo(GfxTex *tex)
 		CHECK(px(16, 16) == expected, "fixed material %d: %08x", i,
 		      px(16, 16));
 	}
+	d.fs.alpha_func = 5;
+	for (int i = 0; i < 5; ++i) {
+		uint32_t expected = i == 0 || i == 3 ? 0xff00ff00 : blue;
+
+		d.tex[0] = i == 1 ? plain : tex;
+		gfx_pbr_pack_set_zone(zones[i]);
+		pbr_pixel(frame);
+		gfx_clear(0, NULL, 3, 0xff000000, 1, 0, VP);
+		gfx_draw(&d);
+		readback();
+		CHECK(px(16, 16) == expected, "tree cutout %d: %08x", i,
+		      px(16, 16));
+	}
+	d.fs.alpha_func = 0;
 	d.tex[0] = tex;
 	layout_ui(&d);
 	quad(ui, 0, 0, W, H, 0xffffffff, 0.5f);
@@ -744,6 +759,25 @@ static void test_fixed_albedo(GfxTex *tex)
 	readback();
 	CHECK(px(16, 16) == blue, "UI material %08x", px(16, 16));
 	gfx_tex_destroy(plain);
+}
+
+static void test_solid_albedo(GfxWorldFrame *frame, GfxWorldItem *tile)
+{
+	const int zones[] = { 14, 14, 15, 16, 14, 0 };
+	uint32_t flags = tile->flags;
+
+	for (int i = 0; i < 6; i++) {
+		int green = i == 0 || i == 4;
+		uint32_t color;
+
+		gfx_pbr_pack_set_zone(zones[i]);
+		tile->flags = flags | (i == 1 ? GFX_WORLD_ATEST : 0);
+		color = pbr_pixel(frame);
+		CHECK(((color >> (green ? 8 : 16)) & 255) > 128 &&
+			      ((color >> (green ? 16 : 8)) & 255) < 64,
+		      "solid albedo %d got %08x", i, color);
+	}
+	tile->flags = flags;
 }
 
 static void test_marsh(GfxWorldFrame *frame)
@@ -803,6 +837,47 @@ static void test_marsh(GfxWorldFrame *frame)
 	}
 }
 
+/* Red glass, a green pack light and a blue game light share one pixel. */
+static void test_night_lamps(const GfxWorldFrame *frame)
+{
+	GfxWorldLight game = { .pos = { 0, 0, -.5f, 4 },
+			       .diffuse = { 0, 0, .3f },
+			       .att = { 1 } };
+	GfxWorldInst inst = frame->inst[0];
+	GfxWorldFrame f = *frame;
+	float previous = gfx_fx_get("scene_lamps");
+	float day[] = { 1, .5f, 0, 1, 1, 1 };
+	uint32_t zone[] = { 9, 9, 9, 9, 10, 13 };
+	uint32_t color[6];
+
+	memset(inst.ambient, 0, sizeof(inst.ambient));
+	f.inst = &inst;
+	f.ninst = 1;
+	gfx_fx_set("scene_lamps", 1);
+	for (int i = 0; i < 6; i++) {
+		gfx_present(NULL);
+		gfx_pbr_pack_set_zone(zone[i]);
+		gfx_lamps(&game, 1);
+		f.daylight = day[i];
+		color[i] = pbr_pixel(&f);
+	}
+	gfx_fx_set("scene_lamps", previous);
+	gfx_pbr_pack_set_zone(0);
+	for (int shift = 8; shift <= 16; shift += 8) {
+		int off = (color[0] >> shift) & 255;
+		int dusk = (color[1] >> shift) & 255;
+		int on = (color[2] >> shift) & 255;
+
+		CHECK(off + 15 < dusk && dusk + 15 < on,
+		      "lamp channel %d got %d, %d, %d", shift, off, dusk, on);
+	}
+	CHECK(color[0] == color[3], "daylight did not put the lamps out");
+	CHECK(color[2] == color[4], "night differs from the untimed pack");
+	CHECK(color[1] == color[5], "half fade differs from half daylight");
+	CHECK((color[0] & 255) > 32 && (color[0] & 255) == (color[2] & 255),
+	      "game light changed %08x to %08x", color[0], color[2]);
+}
+
 /* The pack in pbr_render_test.py replaces a blue tile and two meshes. */
 static void test_pbr(GfxWorldFrame *f, GfxWorldItem *tile)
 {
@@ -827,12 +902,13 @@ static void test_pbr(GfxWorldFrame *f, GfxWorldItem *tile)
 	c = pbr_pixel(f);
 	CHECK(((c >> 16) & 255) > 128 && (c & 255) < 64,
 	      "padded upload missed red material %08x", c);
+	test_solid_albedo(f, tile);
 	test_pbr_normals(f);
 	test_pbr_leaf(f);
 	test_leaf_edge(f);
 	test_reeds();
 	test_marsh(f);
-	test_fixed_albedo(t);
+	test_fixed_albedo(t, f);
 	gfx_tex_upload_rect(t, 0, 0, 0, 0, 1, 1, &blue, 4);
 	c = pbr_pixel(f);
 	CHECK((c & 255) > 128 && ((c >> 16) & 255) < 64,
@@ -856,6 +932,7 @@ static void test_pbr(GfxWorldFrame *f, GfxWorldItem *tile)
 	gfx_pbr_pack_set_zone(0);
 	c = pbr_pixel(f);
 	CHECK(((c >> 8) & 255) > 128, "prop lost on exit %08x", c);
+	test_night_lamps(f);
 	gfx_tex_destroy(t);
 
 	identity(bones);

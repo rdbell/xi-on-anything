@@ -73,6 +73,43 @@ class JeunoPavingTest(unittest.TestCase):
             band = color.swapaxes(0, axis)[500:524, :, 0]
             self.assertGreater(band[:, 334:336].mean(), band[:, 344:347].mean())
 
+    def test_lower_spokes_stop_at_the_next_course(self):
+        pixels = np.array(_guide(paving.LOWER))
+        # A worn gap in a spoke and a lone fleck in the neighboring course.
+        pixels[510:514, 308:331, :3] = 142
+        pixels[510:514, 317:321, :3] = 105
+        pixels[510:514, 284:288, :3] = 142
+        maps = paving.maps(paving.LOWER, pil_image.fromarray(pixels))
+        height = np.asarray(maps['normal'], np.int16)[:, :, 3]
+        for col in (307, 319, 331):
+            self.assertLess(height[511, col], height[502, col] - 50)
+        for col in (286, 351):
+            self.assertGreater(height[511, col], 185)
+        ao = np.asarray(maps['orm'])[:, :, 0]
+        self.assertLess(ao[511, 319], ao[502, 319])
+
+    def test_port_wear_and_slab_tones_follow_the_paint(self):
+        pixels = np.array(_guide(paving.PORT))
+        pixels[192:320, 576:704, :3] = (120, 115, 110)
+        pixels[192:320, 704:832, :3] = (100, 95, 90)
+        pixels[216:222, 580:584, :3] = 50
+        maps = paving.maps(paving.PORT, pil_image.fromarray(pixels))
+        height = np.asarray(maps['normal'], np.int16)[:, :, 3]
+        rough = np.asarray(maps['orm'])[:, :, 1]
+        self.assertLess(height[218, 582], height[244, 582] - 30)
+        self.assertGreater(rough[218, 582], rough[244, 582])
+        self.assertGreater(height[256, 640], height[256, 768] + 10)
+        self.assertLess(rough[256, 640], rough[256, 768])
+        for image in maps.values():
+            data = np.asarray(image)
+            np.testing.assert_array_equal(data[:, :512], data[:, 512:])
+        color = np.asarray(maps['albedo'], np.int16)[:, :, :3]
+        self.assertGreater(color[256, 640, 0] - color[256, 768, 0], 30)
+        source = pixels[:, 512:, :3]
+        np.testing.assert_allclose(((color / 255)**2.2).mean((0, 1)),
+                                   ((source / 255)**2.2).mean((0, 1)),
+                                   atol=.002)
+
     def test_port_grid_excludes_signs(self):
         for axis in (0, 1):
             for line in (576, 704, 832, 960):

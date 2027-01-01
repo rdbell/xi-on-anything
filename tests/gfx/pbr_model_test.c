@@ -539,6 +539,17 @@ static void test_shared_images(const char *dir)
 	unlink(zone.glb_path);
 }
 
+static void test_daylight(void)
+{
+	assert(gfx_lamp_daylight(-1.0f) == 0);
+	assert(gfx_lamp_daylight(0.44f) == 0);
+	assert(nearf(gfx_lamp_daylight(0.575f), 0.15625f));
+	assert(nearf(gfx_lamp_daylight(0.71f), 0.5f));
+	assert(nearf(gfx_lamp_daylight(0.845f), 0.84375f));
+	assert(gfx_lamp_daylight(0.98f) == 1);
+	assert(gfx_lamp_daylight(1.0f) == 1);
+}
+
 static void test_zone_layer3_loader(const char *dir)
 {
 	char p_z[512], z_root[576], z235[600], z250[600], f_buf[660];
@@ -566,15 +577,25 @@ static void test_zone_layer3_loader(const char *dir)
 		char zjson[1024];
 		static const char *const zparts[] = {
 			"{\"water_y\":8.0,\"hide_all\":false,",
+			"\"tree_cutout\":\"0123456789abcdef\",",
+			"\"solid_albedo\":\"fedcba9876543210\",",
+			"\"no_halo\":[{\"pos\":[5,-3,22],\"range\":6,",
+			"\"quadratic\":0.125},{\"pos\":[4,3,2]},",
+			"{\"pos\":[1,2,3],\"range\":6,",
+			"\"quadratic\":\"variable\"},",
+			"{\"range\":6,\"quadratic\":0.25}],",
 			"\"hide_meshes\":[\"676df391d028af78\",",
 			"\"05c518a5512333cc\"],",
 			"\"hide\":[{\"mesh_hash\":\"1111222233334444\",",
 			"\"min\":[-10,-5,-10],\"max\":[10,5,10]}],",
 			"\"meshes\":[{\"file\":\"bridge.glb\",",
 			"\"space\":\"gltf\",\"world_space\":true,",
-			"\"wet\":true}],",
+			"\"wet\":true},{\"file\":\"bridge.glb\",",
+			"\"day_fade\":0.4,\"emissive\":[0.3,0.2,0.1]}],",
 			"\"lights\":[{\"pos\":[-204,3,-198],\"range\":16,",
-			"\"color\":[1.0,0.7,0.35]}]}\n",
+			"\"color\":[1.0,0.7,0.35]},",
+			"{\"day_fade\":1,\"pos\":[-200,3,-198]},",
+			"{\"pos\":[-196,3,-198],\"day_fade\":1.1}]}\n",
 			NULL,
 		};
 
@@ -585,13 +606,53 @@ static void test_zone_layer3_loader(const char *dir)
 
 	assert(gfx_pbr_pack_init(p_z, 1) == 1);
 	assert(gfx_pbr_pack_load_zone(235, &zc) == 1);
+	assert(zc.tree_cutout == 0x0123456789abcdefull);
+	assert(zc.solid_albedo == 0xfedcba9876543210ull);
+	assert(zc.no_halo.count == 2);
+	{
+		float pos[] = { 5.01f, -3, 22, 6 };
+		float att[] = { 0, 0, 0.125f };
+
+		assert(gfx_pbr_hide_halo(&zc.no_halo, pos, att));
+		pos[0] += 0.05f;
+		assert(!gfx_pbr_hide_halo(&zc.no_halo, pos, att));
+		pos[0] = 5;
+		pos[3] = 7;
+		assert(!gfx_pbr_hide_halo(&zc.no_halo, pos, att));
+		pos[3] = 6;
+		att[2] = 0.25f;
+		assert(!gfx_pbr_hide_halo(&zc.no_halo, pos, att));
+		att[2] = 0.125f;
+		att[0] = 1;
+		assert(!gfx_pbr_hide_halo(&zc.no_halo, pos, att));
+	}
+	{
+		float pos[] = { 1, 2, 3, 6 };
+		float att[] = { 0, 0, 1.2485f };
+
+		assert(gfx_pbr_hide_halo(&zc.no_halo, pos, att));
+		att[2] = 0.25f;
+		assert(gfx_pbr_hide_halo(&zc.no_halo, pos, att));
+		att[1] = 1;
+		assert(!gfx_pbr_hide_halo(&zc.no_halo, pos, att));
+		att[1] = 0;
+		att[2] = 0;
+		assert(!gfx_pbr_hide_halo(&zc.no_halo, pos, att));
+		att[2] = -1;
+		assert(!gfx_pbr_hide_halo(&zc.no_halo, pos, att));
+	}
 	assert(zc.has_water_y == 1 && nearf(zc.water_y, 8.0f));
 	assert(zc.nhide_meshes == 2u);
 	assert(zc.hide_meshes[0] == 0x676df391d028af78ull);
 	assert(zc.nhides == 1u && zc.hides[0].has_box == 1);
 	assert(zc.hides[0].mesh_hash == 0x1111222233334444ull);
-	assert(zc.nlights == 1u && nearf(zc.lights[0].range, 16.0f));
-	assert(zc.nmeshes == 1u && zc.meshes[0].world_space == 1);
+	assert(zc.nlights == 3u && nearf(zc.lights[0].range, 16.0f));
+	assert(!zc.lights[0].day_fade && zc.lights[1].day_fade);
+	assert(!zc.lights[2].day_fade);
+	assert(zc.nmeshes == 2u && zc.meshes[0].world_space == 1);
+	assert(!zc.meshes[0].day_fade);
+	assert(nearf(zc.meshes[1].day_fade, .4f));
+	assert(nearf(zc.meshes[1].emissive[0], 0.3f));
 	assert(zc.meshes[0].space == GFX_PBR_SPACE_GLTF);
 	assert(zc.meshes[0].wet == 1);
 
@@ -604,9 +665,38 @@ static void test_zone_layer3_loader(const char *dir)
 	gfx_pbr_prop_data_free(&pd);
 	gfx_pbr_zone_cfg_free(&zc);
 
+	/* Ignore malformed overrides without losing the rest of the zone. */
+	{
+		char zjson[512];
+		static const char *const zparts[] = {
+			"{\"tree_cutout\":null,\"solid_albedo\":false,",
+			"\"no_halo\":[{\"pos\":[1,2,3],\"range\":6,",
+			"\"quadratic\":null},{\"pos\":[1],\"range\":6},",
+			"{\"pos\":[1,2,3],\"range\":6,\"quadratic\":0},",
+			"{\"pos\":[1,2,3],\"range\":6,\"quadratic\":\"bad\"},",
+			"{\"pos\":[1,2,3],\"range\":{},\"quadratic\":0.1}],",
+			"\"lights\":[{\"day_fade\":true,\"pos\":[1,2,3]}],",
+			"\"water_y\":9.75}",
+			NULL,
+		};
+
+		snprintf(f_buf, sizeof(f_buf), "%s/zone.json", z235);
+		join_parts(zjson, sizeof(zjson), zparts);
+		write_text(f_buf, zjson);
+	}
+	assert(gfx_pbr_pack_load_zone(235, &zc) == 1);
+	assert(!zc.tree_cutout && !zc.solid_albedo && !zc.no_halo.count);
+	assert(zc.nlights == 1 && !zc.lights[0].day_fade);
+	assert(zc.has_water_y && nearf(zc.water_y, 9.75f));
+	gfx_pbr_zone_cfg_free(&zc);
+
 	/* Drop-in GLB files in zones/250 work with no zone.json. */
 	assert(gfx_pbr_pack_load_zone(250, &zc) == 1);
+	assert(!zc.tree_cutout);
+	assert(!zc.solid_albedo);
+	assert(!zc.no_halo.count);
 	assert(zc.nmeshes == 1u && zc.meshes[0].world_space == 1);
+	assert(!zc.meshes[0].day_fade);
 	gfx_pbr_zone_cfg_free(&zc);
 
 	gfx_pbr_pack_shutdown();
@@ -634,6 +724,7 @@ int main(void)
 	test_bone_name_parser();
 	test_skinned_and_prop_loaders(root);
 	test_pack_model_manifest_and_priority(root);
+	test_daylight();
 	test_zone_layer3_loader(root);
 	test_shared_images(root);
 	rmdir(root);

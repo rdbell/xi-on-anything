@@ -6,6 +6,7 @@ import numpy as np
 from PIL import Image
 
 from pbr import bastok_arch
+from pbr import pbr_model_export
 from pbr import san_arch
 
 _X, _DOWN, _Z = np.eye(3)
@@ -15,15 +16,38 @@ _SECTION = np.array([[-1, -.36], [1, -.36], [1, .52], [.78, 1],
                      [-.78, 1], [-1, .52]])
 
 
-def _limestone():
-    """Blend fine pores with mineral bands larger than the joint bevels."""
+def _png(rgb):
+    image = Image.fromarray(np.clip(rgb, 0, 255).astype(np.uint8))
+    return pbr_model_export.encode_png_rgba(
+        *image.size, image.convert('RGBA').tobytes())
+
+
+def _limestone(mesh):
+    """Use the same mineral beds and pits for the color and relief."""
     rng = np.random.default_rng(318)
-    grain = rng.normal(0, 6, (128, 128))
-    for size in (7, 19, 43):
-        noise = Image.fromarray(rng.normal(0, 7, (size, size)).astype('f'))
-        grain += np.asarray(noise.resize((128, 128), Image.Resampling.BICUBIC))
-    color = grain[..., None] + [127, 119, 106]
-    return Image.fromarray(np.clip(color, 0, 255).astype(np.uint8))
+
+    def field(width, height):
+        noise = rng.standard_normal((height, width), dtype=np.float32)
+        return np.asarray(Image.fromarray(noise).resize(
+            (256, 256), Image.Resampling.BICUBIC))
+
+    # Zone meshes sample a single mip level, even at grazing angles.
+    bed = field(8, 20)
+    clay = field(17, 14)
+    grit = field(51, 62)
+    sand = field(108, 108)
+    pits = np.clip(-grit - .7 * sand - .4 * bed - 1.42, 0, 1)
+    grain = 9 * bed + 4 * grit + 2 * sand - 12 * pits
+    color = [153, 142, 125] + grain[..., None] + clay[..., None] * [7, 3, -2]
+    image = Image.fromarray(np.clip(color, 0, 255).astype(np.uint8))
+    part = mesh.primitive('jeuno_stone', image, divisor=1)
+    dy, dx = np.gradient(.3 * bed + .08 * grit + .025 * sand - .15 * pits)
+    normal = np.dstack((-dx, dy, np.ones_like(dx)))
+    normal /= np.linalg.norm(normal, axis=2, keepdims=True)
+    part['normal_png'] = _png(127.5 * (normal + 1))
+    part['orm_png'] = _png(np.dstack((
+        255 - 27 * pits, 226 + 9 * grit + 13 * pits, np.zeros_like(dx))))
+    return part
 
 
 def _stone_uv(points):
@@ -36,15 +60,34 @@ def _stone_uv(points):
     uv = points @ np.column_stack((u, v))
     span = np.ptp(uv, axis=0)
     center = uv.min(axis=0) + .5 * span
-    return .5 + (uv - center) * (.92 / max(.65, span.max()))
+    scale = .94 / max(1.14, span.max())
+    # Shift each cut inside the unused margin to break up repeats.
+    phase = points.mean(0) @ [[.62, .21], [.12, .91], [.42, .53]]
+    return .5 + (uv - center) * scale + (phase % 1 - .5) * (.96 - span * scale)
 
 
 def _stone(mesh, first, last, shade):
-    for j in range(len(first)):
-        quad = np.array([first[j - 1], last[j - 1], last[j], first[j]])
-        mesh.face(quad, _stone_uv(quad), True, shade)
-    mesh.face(first, _stone_uv(first), True, shade)
-    mesh.face(last, _stone_uv(last), False, shade)
+    """Turn the edges into the joint and shade the recessed ends."""
+    cut = min(.09, .017 / np.linalg.norm(last.mean(0) - first.mean(0)))
+    a = first + cut * (last - first)
+    b = last + cut * (first - last)
+    left = first + .12 * (first.mean(0) - first)
+    right = last + .12 * (last.mean(0) - last)
+    for start, end, tone in ((left, a, .87), (a, b, 1.), (b, right, .87)):
+        for j in range(len(first)):
+            quad = np.array([start[j - 1], end[j - 1], end[j], start[j]])
+            mesh.face(quad, _stone_uv(quad), True, shade * tone)
+    mesh.face(left, _stone_uv(left), True, shade * .85)
+    mesh.face(right, _stone_uv(right), False, shade * .85)
+
+
+def _blocks(mesh, first, last, size, shade):
+    count = math.ceil(np.linalg.norm(last.mean(0) - first.mean(0)) / size)
+    cuts = np.linspace(first, last, count + 1)
+    for i, (a, b) in enumerate(zip(cuts, cuts[1:])):
+        tone = shade * (1 - .045 * (3 * i % 4))
+        gap = (b - a) * .004
+        _stone(mesh, a + gap, b - gap, tone)
 
 
 def _course(mesh, a, b, face, width, depth, shade=1.):
@@ -52,7 +95,8 @@ def _course(mesh, a, b, face, width, depth, shade=1.):
     axis /= np.linalg.norm(axis)
     side = np.cross(axis, face)
     section = _SECTION[:, :1] * side * width + _SECTION[:, 1:] * face * depth
-    _stone(mesh, a + section, b + section, shade)
+    size = .44 + width if axis[1] else 1.08
+    _blocks(mesh, a + section, b + section, size, shade)
 
 
 def _arch(mesh, origin, face, radii, width, depth, count, emblem):
@@ -76,7 +120,8 @@ def _arch(mesh, origin, face, radii, width, depth, count, emblem):
             d = depth * (1.45 if key else 1.)
             rings.append(base + (1 + _SECTION[:, :1]) * w * radial +
                          _SECTION[:, 1:] * d * face)
-        _stone(mesh, rings[0], rings[1], .85 + .05 * (i % 4))
+        shade = 1. if key else .84 + .05 * (3 * i % 4)
+        _stone(mesh, rings[0], rings[1], shade)
 
 
 def _surround(mesh, origin, face, radii, foot, width, depth, count,
@@ -133,22 +178,59 @@ def _shops(mesh):
         _window(mesh, np.array([10.9, -4.3, sign * 4.8]), _X)
 
 
-def _pier(mesh, base, half, height):
-    """Frame the central brick face between two stone shafts."""
-    for rise, size, depth in ((.15, .13, .12), (.4, .068, .16),
-                              (height - .42, .066, .15),
+def _shaft(mesh, foot, height):
+    """Turn the shaft and its collars against the brick face."""
+    angles = np.linspace(0, math.pi, 11)
+    normals = np.outer(np.cos(angles), _X) - np.outer(np.sin(angles), _Z)
+    collar = [(.44, .102), (.5, .102), (.52, .118), (.554, .118),
+              (.575, .098), (.625, .081)]
+    rings = list(collar)
+    for joint in np.linspace(.625, height - .625, round(height / .6))[1:-1]:
+        rings.extend([(joint - .012, .081), (joint, .074),
+                      (joint + .012, .081)])
+    rings.extend((height - y, r) for y, r in reversed(collar))
+    # Split the normals at the collar lips, keeping each arc smooth.
+    for i, ((y, r), (top, radius)) in enumerate(zip(rings, rings[1:])):
+        slope = (radius - r) / (top - y)
+        shade = .8 if min(r, radius) < .081 else 1.
+        color = (shade, shade, shade, 1.)
+        start = len(mesh.verts)
+        for j, normal in enumerate(normals):
+            n = (normal + slope * _DOWN) / math.hypot(1., slope)
+            for rise, width in ((y, r), (top, radius)):
+                p = foot + normal * width - rise * _DOWN
+                uv = (.08 + .8 * (rise - y), .08 + .21 * (i % 4) + .021 * j)
+                mesh.verts.append((p, n, color, uv))
+            if j:
+                k = start + 2 * j
+                mesh.tris.extend([(k - 2, k + 1, k - 1), (k - 2, k, k + 1)])
+
+
+def _pier(mesh, base, half, height, length=0.):
+    """Miter the projecting courses around the exposed arcade corners."""
+    for rise, size, depth in ((.15, .13, .12), (.306, .025, .076),
+                              (.4, .068, .16), (height - .42, .066, .15),
                               (height - .18, .17, .21)):
         mid = base - _DOWN * rise
-        span = _X * (half + .06)
-        _course(mesh, mid - span, mid + span, -_Z, size, depth)
+        if length:
+            y = _SECTION[:, :1] * size * _DOWN
+            offset = _SECTION[:, 1:] * depth
+            edge = mid + y - offset * _Z
+            end = mid + y + length * _Z
+            span = (half + offset) * _X
+            path = [end - span, edge - span, edge + span, end + span]
+            for a, b in zip(path, path[1:]):
+                _blocks(mesh, a, b, 1.08, 1.)
+        else:
+            span = _X * (half + .06)
+            _course(mesh, mid - span, mid + span, -_Z, size, depth)
     for sign in (-1, 1):
         foot = base + _X * (half - .1) * sign
-        _course(mesh, foot - .44 * _DOWN, foot - (height - .45) * _DOWN,
-                -_Z, .081, .085, .91)
+        _shaft(mesh, foot, height)
 
 
 def _arcade(mesh):
-    _pier(mesh, np.array([0., 0., -.7]), .9, 4.)
+    _pier(mesh, np.array([0., 0., -.7]), .9, 4., 1.4)
 
 
 def _gate(mesh):
@@ -168,11 +250,12 @@ def _temple_gate(mesh):
                                           (-1.88, 1.8, .115, .13),
                                           (-2.82, 1.6, .155, .17)):
                 mid = np.array([0., y, z])
-                for face, side in ((sign * _X, _Z), (sign * _Z, _X)):
-                    center = mid + face * half
-                    span = side * (half + .06)
-                    _course(mesh, center - span, center + span,
-                            face, width, depth)
+                reach = half + _SECTION[:, 1:] * depth
+                for face in (sign * _X, sign * _Z):
+                    center = mid + _SECTION[:, :1] * width * _DOWN
+                    edge = center + reach * face
+                    span = reach * np.cross(face, _DOWN)
+                    _blocks(mesh, edge - span, edge + span, 1.08, 1.)
 
 
 def _port(mesh):
@@ -216,4 +299,4 @@ def architecture(number, objects, models):
             san_arch.place(mesh, part, item)
     if not mesh.tris:
         raise ValueError(f'No architectural placements in {number}')
-    return [mesh.primitive('jeuno_stone', _limestone(), divisor=1)]
+    return [_limestone(mesh)]

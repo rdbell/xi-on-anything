@@ -70,8 +70,8 @@ class Mesh:
             pair = (base + i, base + i - 1)
             self.tris.append((base, *(pair if reverse else pair[::-1])))
 
-    def loft(self, rings, u, v, shade=1.):
-        """Connect consecutive sections and close both ends."""
+    def loft(self, rings, u, v, shade=1., *, cap_uv=None):
+        """Close both ends with a texture patch or the last edge color."""
         for i, (left, right) in enumerate(zip(rings, rings[1:])):
             for j in range(len(left)):
                 quad = [left[j - 1], right[j - 1], right[j], left[j]]
@@ -79,7 +79,8 @@ class Mesh:
                       (u[i + 1], v[j]), (u[i], v[j])]
                 self.face(quad, uv, True, shade)
         for end in (0, -1):
-            self.face(rings[end], [(u[end], t) for t in v], end == 0, shade)
+            uv = cap_uv if cap_uv is not None else [(u[end], t) for t in v]
+            self.face(rings[end], uv, end == 0, shade)
 
     def place(self, item, start):
         """Use the client rotation. The cached bridge matrix omits it."""

@@ -1181,25 +1181,19 @@ typedef struct EnvLight {
 #if defined(HAVE_SCENE) || defined(HAVE_CHARS)
 #include "sky.inc"
 
-/*
- * How much it is day, 0 to 1, eased through dusk and dawn. It comes from the
- * sun's height (the environment's +0xa4, placed by the clock). The game's y
- * points down, and the sun is the main light while y is at least 0, so it rises
- * through 0. Returns 1 where the zone's lights are fixed (no sky, no night) or
- * there is no environment.
- */
-static float scene_day(void)
+/* Fixed lights and missing environments use the midday sun. */
+static float scene_sun_y(void)
 {
 #ifdef FFXI_SCENE_ENV
 	static uint32_t cached_frame = ~0u, cached_env;
-	static float cached_day = 1.0f;
+	static float cached_y = 1.0f;
 	static int last_fixed = -1;
 	uint32_t env = rd32(FFXI_SCENE_ENV);
 
 	if (!env)
 		return 1.0f;
 	if (cached_frame == g_frame_no && cached_env == env)
-		return cached_day;
+		return cached_y;
 	uint32_t rec = rd32(env + 0x18);
 	int fixed = rec && (rd8(rec) & 1);
 
@@ -1207,22 +1201,22 @@ static float scene_day(void)
 		gfx_set_fixed_light(fixed);
 		last_fixed = fixed;
 	}
-	float day = 1.0f;
-
-	if (!fixed) {
-		float y = sky_sun_y(env);
-		float t = (y + 0.05f) / 0.25f;
-
-		t = t < 0.0f ? 0.0f : t > 1.0f ? 1.0f : t;
-		day = t * t * (3.0f - 2.0f * t);
-	}
 	cached_frame = g_frame_no;
 	cached_env = env;
-	cached_day = day;
-	return day;
+	cached_y = fixed ? 1.0f : sky_sun_y(env);
+	return cached_y;
 #else
 	return 1.0f;
 #endif
+}
+
+/* The game switches from moon to sun as the height rises through zero. */
+static float scene_day(void)
+{
+	float t = (scene_sun_y() + 0.05f) / 0.25f;
+
+	t = t < 0.0f ? 0.0f : t > 1.0f ? 1.0f : t;
+	return t * t * (3.0f - 2.0f * t);
 }
 
 /*
@@ -2396,6 +2390,7 @@ static void flush(void)
 	f.pixel[0] = gvp[2] ? 1.0f / (float)gvp[2] : 0.0f,
 	f.pixel[1] = gvp[3] ? 1.0f / (float)gvp[3] : 0.0f;
 	f.mode = g_on >= 2 ? 2 : 1;
+	f.daylight = gfx_lamp_daylight(scene_sun_y());
 	f.alpha_ref = 96.0f; /* the walk's ALPHAREF 0x60, GREATER */
 	f.zbias_opaque = (int32_t)rd32(FFXI_SCENE_ZBIAS_OPAQUE),
 	f.zbias_blend = (int32_t)rd32(FFXI_SCENE_ZBIAS_BLEND);
