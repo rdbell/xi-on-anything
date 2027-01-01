@@ -247,6 +247,18 @@ static void load_snapshot(void)
 	fixed(@"world", &world, offsetof(GfxWorldFrame, inst));
 	fixed(@"scene", &scene, sizeof(scene));
 	fixed(@"effects", &g_fxs, sizeof(g_fxs));
+	if (g_pbr.rt) {
+		const char *exp_env = getenv("FFXI_FX_EXPOSURE");
+		const char *tm_env = getenv("FFXI_FX_TONEMAP");
+
+		g_fxs.scene_hdr = 1.0f;
+		g_fxs.tonemap = tm_env ? strtof(tm_env, NULL) : 3.0f;
+		g_fxs.exposure = exp_env ? strtof(exp_env, NULL) : 1.25f;
+		g_fxs.scene_ao = 1.15f;
+		g_fxs.scene_ao_q = 4.0f;
+		g_fxs.scene_ao_res = 2.0f;
+		g_fxs.scene_ao_radius = 1.1f;
+	}
 	fixed(@"shadow", &studio_shadow, offsetof(GfxShadowFrame, world));
 	fixed(@"gi", &bounce, sizeof(bounce));
 	wind = [snapshot[@"time"] floatValue];

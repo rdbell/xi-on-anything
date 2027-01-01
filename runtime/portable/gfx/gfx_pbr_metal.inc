@@ -39,6 +39,7 @@ struct metal_prim {
 	GfxTex tex;
 	struct metal_material mat;
 	uint32_t count, flags;
+	float center[3];
 };
 
 struct metal_model {
@@ -77,7 +78,7 @@ enum { PLANT_COUNT = sizeof(valkurm_plants) / sizeof(valkurm_plants[0]) };
 static struct {
 	struct GfxPbrEnvCfg env;
 	int on, global, sky, doors, clouds, lamps, reflect, ocean;
-	int mirror;
+	int mirror, rt;
 	int door_shade, lamp_fade, paving_tint, town_shade, valkurm;
 	struct sky_vertex sky_mesh[640 * 3];
 	unsigned int sky_count;
@@ -136,7 +137,7 @@ static struct {
 	int have_view, have_water;
 } g_pbr;
 
-static id<MTLTexture> pbr_upload(const struct GfxPbrImage *img)
+static id<MTLTexture> pbr_upload_ex(const struct GfxPbrImage *img, int gen_mips)
 {
 	static const MTLPixelFormat formats[] = {
 		[GFX_PBR_FMT_RGBA8] = MTLPixelFormatRGBA8Unorm,
@@ -149,6 +150,8 @@ static id<MTLTexture> pbr_upload(const struct GfxPbrImage *img)
 	MTLTextureDescriptor *d;
 	id<MTLTexture> t;
 	int bc = img->fmt != GFX_PBR_FMT_RGBA8;
+	int mip = gen_mips && !bc && img->levels == 1 &&
+		  (img->w > 1 || img->h > 1);
 
 	if (!img->data || !img->levels || (bc && !g_bc) ||
 	    img->fmt < GFX_PBR_FMT_RGBA8 || img->fmt > GFX_PBR_FMT_BC7 ||
@@ -159,10 +162,11 @@ static id<MTLTexture> pbr_upload(const struct GfxPbrImage *img)
 		texture2DDescriptorWithPixelFormat:formats[img->fmt]
 					     width:img->w
 					    height:img->h
-					 mipmapped:NO];
+					 mipmapped:mip ? YES : NO];
 	d.storageMode = MTLStorageModeShared;
 	d.usage = MTLTextureUsageShaderRead;
-	d.mipmapLevelCount = img->levels;
+	if (!mip)
+		d.mipmapLevelCount = img->levels;
 	t = [g_dev newTextureWithDescriptor:d];
 	for (uint32_t i = 0; i < img->levels && t; i++) {
 		const struct GfxPbrMip *m = &img->mips[i];
@@ -173,7 +177,21 @@ static id<MTLTexture> pbr_upload(const struct GfxPbrImage *img)
 			  withBytes:img->data + m->offset
 			bytesPerRow:m->size / rows];
 	}
+	if (mip && t && t.mipmapLevelCount > 1 && g_queue) {
+		id<MTLCommandBuffer> cb = [g_queue commandBuffer];
+		id<MTLBlitCommandEncoder> be = [cb blitCommandEncoder];
+
+		[be generateMipmapsForTexture:t];
+		[be endEncoding];
+		[cb commit];
+		[cb waitUntilCompleted];
+	}
 	return t;
+}
+
+static id<MTLTexture> pbr_upload(const struct GfxPbrImage *img)
+{
+	return pbr_upload_ex(img, 0);
 }
 
 static void cloud_shutdown(void);
@@ -197,6 +215,7 @@ static void metal_pbr_init(void)
 	const char *water = getenv("FFXI_PBR_WATER");
 	const char *ocean = getenv("FFXI_PBR_OCEAN");
 	const char *mirror = getenv("FFXI_PBR_WATER_MIRROR");
+	const char *rt = getenv("FFXI_PBR_RT");
 
 	g_pbr.sky = !sky || atoi(sky);
 	g_pbr.clouds = g_pbr.sky && (!clouds || atoi(clouds));
@@ -212,6 +231,7 @@ static void metal_pbr_init(void)
 	g_pbr.mirror = g_pbr.reflect && mirror && atoi(mirror) &&
 		       [g_dev supportsFamily:MTLGPUFamilyApple1];
 	g_pbr.ocean = g_pbr.reflect && ocean && atoi(ocean);
+	g_pbr.rt = rt && atoi(rt);
 	gfx_pbr_pack_read_env(env);
 	if (env->packs)
 		g_pbr_hashing = gfx_pbr_pack_init(env->packs, env->sync) > 0;
@@ -223,6 +243,15 @@ static void metal_pbr_init(void)
 	atexit(metal_pbr_shutdown);
 #endif
 	gfx_fx_default("scene", 2.0f);
+	if (g_pbr.rt) {
+		gfx_fx_default("scene_hdr", 1.0f);
+		gfx_fx_default("tonemap", 3.0f);
+		gfx_fx_default("exposure", 1.25f);
+		gfx_fx_default("scene_ao", 1.15f);
+		gfx_fx_default("scene_ao_q", 4.0f);
+		gfx_fx_default("scene_ao_res", 2.0f);
+		gfx_fx_default("scene_ao_radius", 1.1f);
+	}
 	g_pbr.models =
 		calloc(gfx_pbr_pack_model_count(), sizeof(*g_pbr.models));
 	d = [MTLTextureDescriptor
@@ -872,7 +901,7 @@ static id<MTLTexture> pbr_model_image(struct metal_model *model,
 	t = calloc(1, sizeof(*t));
 	if (!t)
 		return nil;
-	t->view = pbr_upload(&map->pixels);
+	t->view = pbr_upload_ex(&map->pixels, g_pbr.rt);
 	LIVE_ADD(model->images, t);
 	map->texture = t;
 	return t->view;
@@ -1007,6 +1036,28 @@ static int pbr_load_prop(struct metal_model *model,
 			p->mat.params.wet = 1;
 		if (p->mat.params.wet)
 			p->mat.params.flags |= PBR_WET_ZONE;
+		if (zone && zone->foliage) {
+			p->mat.params.flags |= PBR_FOLIAGE;
+			p->mat.params.sheen = 0.36f;
+		}
+		if (s->nverts) {
+			float mn[3] = { FLT_MAX, FLT_MAX, FLT_MAX };
+			float mx[3] = { -FLT_MAX, -FLT_MAX, -FLT_MAX };
+
+			for (uint32_t v = 0; v < s->nverts; v++) {
+				float pt[3];
+
+				memcpy(pt, s->verts + (size_t)v * 36u, 12);
+				for (int c = 0; c < 3; c++) {
+					if (pt[c] < mn[c])
+						mn[c] = pt[c];
+					if (pt[c] > mx[c])
+						mx[c] = pt[c];
+				}
+			}
+			for (int c = 0; c < 3; c++)
+				p->center[c] = 0.5f * (mn[c] + mx[c]);
+		}
 	}
 	ok = model->count != 0;
 done:
@@ -1421,6 +1472,27 @@ static void pbr_prop_matrix(float *out, const float *world,
 	gfx_mat_mul(out, local, world);
 }
 
+static uint32_t pbr_nearest_inst(const GfxWorldFrame *f, uint32_t ni,
+				 const float center[3])
+{
+	uint32_t best = 0;
+	float best_d2 = FLT_MAX;
+
+	for (uint32_t k = 0; k < ni; k++) {
+		const float *w = f->inst[k].world;
+		float dx = w[12] - center[0];
+		float dy = w[13] - center[1];
+		float dz = w[14] - center[2];
+		float d2 = dx * dx + dy * dy + dz * dz;
+
+		if (d2 < best_d2) {
+			best_d2 = d2;
+			best = k;
+		}
+	}
+	return best;
+}
+
 /*
  * The visible pass carries lighting per instance. Light maps also include
  * trees outside the camera view and need only the transforms.
@@ -1434,8 +1506,9 @@ static void pbr_world(GfxWorldFrame *f, GfxGiZone *z)
 	uint32_t ni = f ? f->ninst : z->nworld;
 	uint32_t nmeshes = f ? g_pbr.nvisible : cfg->nmeshes;
 	uint32_t np = 0, kept = 0, opaque = 0;
-	size_t extra = 0;
+	size_t extra = 0, extra_inst = 0;
 	uint32_t triangles = 0;
+	int local_light = f && g_pbr.rt && ni > 1;
 
 	if (f && g_pbr.drawn == g_serial)
 		nmeshes = 0;
@@ -1474,11 +1547,17 @@ static void pbr_world(GfxWorldFrame *f, GfxGiZone *z)
 		if (!(it->flags & GFX_WORLD_BLEND))
 			opaque = kept;
 	}
+	extra_inst = np;
 	for (uint32_t i = 0; i < np; i++)
 		extra += b->placements[i].model->count;
-	for (uint32_t i = 0; i < nmeshes; i++)
+	for (uint32_t i = 0; i < nmeshes; i++) {
 		extra += g_pbr.meshes[i].count;
-	if (extra > UINT32_MAX - kept || extra > UINT32_MAX - ni)
+		if (local_light && cfg->meshes[i].world_space)
+			extra_inst += g_pbr.meshes[i].count;
+		else
+			extra_inst += 1;
+	}
+	if (extra > UINT32_MAX - kept || extra_inst > UINT32_MAX - ni)
 		return;
 	if (kept == n && !extra) {
 		if (triangles && f)
@@ -1499,7 +1578,7 @@ static void pbr_world(GfxWorldFrame *f, GfxGiZone *z)
 	if (kept > opaque && extra)
 		memmove(b->items + opaque + extra, b->items + opaque,
 			(kept - opaque) * sizeof(*b->items));
-	uint32_t total = ni + np + nmeshes;
+	uint32_t total = ni + (uint32_t)extra_inst;
 
 	if (f) {
 		b->inst = pbr_scratch(b->inst, &b->ninst, total,
@@ -1517,26 +1596,50 @@ static void pbr_world(GfxWorldFrame *f, GfxGiZone *z)
 		if (ni && z->world_inv)
 			memcpy(b->inv, z->world_inv, ni * 64);
 	}
+	uint32_t next_dst = ni;
+
 	for (uint32_t i = 0; i < np + nmeshes; i++) {
 		struct metal_placement *p = i < np ? &b->placements[i] : NULL;
 		struct metal_model *m = p ? p->model : &g_pbr.meshes[i - np];
-		uint32_t dst = ni + i;
-		float *w = f ? b->inst[dst].world : b->world + 16 * dst;
-		float *iv = f ? b->inst[dst].world_inv : b->inv + 16 * dst;
+		int per_prim = !p && local_light &&
+			       cfg->meshes[i - np].world_space;
+		uint32_t base_dst = next_dst;
 
-		if (f)
-			b->inst[dst] = f->inst[p ? p->inst : 0];
-		if (p)
-			pbr_prop_matrix(w,
-					f ? f->inst[p->inst].world :
-					    z->world + 16 * p->inst,
-					p);
-		else
-			pbr_zone_matrix(w, &cfg->meshes[i - np], m);
-		if (!gfx_mat_inverse(iv, w))
-			return;
+		if (!per_prim) {
+			float *w = f ? b->inst[base_dst].world :
+				       b->world + 16 * base_dst;
+			float *iv = f ? b->inst[base_dst].world_inv :
+					b->inv + 16 * base_dst;
+
+			if (f)
+				b->inst[base_dst] = f->inst[p ? p->inst : 0];
+			if (p)
+				pbr_prop_matrix(w,
+						f ? f->inst[p->inst].world :
+						    z->world + 16 * p->inst,
+						p);
+			else
+				pbr_zone_matrix(w, &cfg->meshes[i - np], m);
+			if (!gfx_mat_inverse(iv, w))
+				return;
+			next_dst++;
+		}
 		for (uint32_t j = 0; j < m->count; j++) {
 			struct metal_prim *pr = &m->prims[j];
+			uint32_t dst = base_dst;
+
+			if (per_prim) {
+				uint32_t near =
+					pbr_nearest_inst(f, ni, pr->center);
+
+				dst = next_dst++;
+				b->inst[dst] = f->inst[near];
+				pbr_zone_matrix(b->inst[dst].world,
+						&cfg->meshes[i - np], m);
+				if (!gfx_mat_inverse(b->inst[dst].world_inv,
+						     b->inst[dst].world))
+					return;
+			}
 			GfxWorldItem *it = &b->items[opaque++];
 
 			*it = (GfxWorldItem){ .vb = pr->vb,

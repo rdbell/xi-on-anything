@@ -7258,7 +7258,9 @@ static const char WORLD_MSL[] =
 	"constant bool k_crowns [[function_constant(18)]];\n"
 	"constant bool k_limbs [[function_constant(16)]];\n"
 	"using namespace metal;\n"
+	"using namespace metal::raytracing;\n"
 	"constant bool k_pbr [[function_constant(11)]];\n"
+	"constant bool k_pbr_rt [[function_constant(27)]];\n"
 	"constant bool k_pixel [[function_constant(0)]];\n"
 	"constant bool k_atest [[function_constant(1)]];\n"
 	"constant bool k_shadow [[function_constant(2)]];\n"
@@ -7279,7 +7281,8 @@ static const char WORLD_MSL[] =
 	"constant bool k_charsh [[function_constant(9)]];\n"
 	"constant bool k_band [[function_constant(10)]];\n" SHADOW_MSL SPEC_MSL
 		LAMP_MSL GI_MSL AO_MSL PBR_TYPES_MSL PBR_WATER_GLSL PBR_END_MSL
-			PBR_MSL PBR_SUN_WALL_MSL PBR_LEAF_MSL MARSH_NOISE_MSL
+			PBR_MSL PBR_RT_MSL PBR_SUN_WALL_MSL
+				PBR_LEAF_MSL MARSH_NOISE_MSL
 	"static float bank_noise(float3 p, float3 w) {\n"
 	"  float3 q = .81*p+.586*p.yzx;\n"
 	"  float3 r = .81*p.yzx-.586*p;\n"
@@ -7684,6 +7687,8 @@ static const char WORLD_MSL[] =
 	"    texture2d<float> grain [[texture(12), function_constant(k_pbr)]],\n"
 	"    texture2d<float> roots [[texture(13), function_constant(k_sand)]],\n"
 	"    texture2d<float> wrack [[texture(14), function_constant(k_sand)]],\n"
+	"    primitive_acceleration_structure rt_as [[buffer(18), function_constant(k_pbr_rt)]],\n"
+	"    device const uint2* rt_attr [[buffer(19), function_constant(k_pbr_rt)]],\n"
 	"                         constant float4x4* lsmm [[buffer(15), function_constant(k_lamps)]]) {\n"
 	/* Keep fixtures from outlasting their buildings in the distance. */
 	"  if (k_dune == DUNE_FITTINGS || k_dune == DUNE_LEDGE) {\n"
@@ -7696,6 +7701,16 @@ static const char WORLD_MSL[] =
 	"  float3 c = i.col.rgb, sun = i.sun, amb = i.amb, lmp = i.lmp;\n"
 	"  float shv = 1.0;\n"
 	"  float3 N = (D.flags & 32u) ? normalize(i.nrm) : i.nrm;\n"
+	/*
+	 * Light a leaf from the side the viewer sees. Test the triangle's
+	 * plane, since GLB files and game meshes wind opposite ways.
+	 */
+	"  if (k_pbr && (M.flags & (128u | 8192u)) == (128u | 8192u) &&\n"
+	"      (D.flags & 2u)) {\n"
+	"    float3 face = cross(dfdx(i.wpos), dfdy(i.wpos));\n"
+	"    float3 eye = M.camera.xyz - i.wpos;\n"
+	"    if (dot(face, N) * dot(face, eye) < 0.) N = -N;\n"
+	"  }\n"
 	/* Steps and doors can share vertex normals across sharp edges. */
 	"  bool door = k_pbr && !k_atest && (D.style & 4096u);\n"
 	"  float face_weight = k_pbr && k_pixel && !k_atest ? M.emission.w : 0.;\n"
@@ -7751,7 +7766,7 @@ static const char WORLD_MSL[] =
 	"  Surface r = {};\n"
 	"  if (use_pbr) {\n"
 	"    float3 tint = (M.flags & 128u) ? i.col.rgb : float3(1.0);\n"
-	"    r = pbr_surface(M, i.wpos, normalize(N), i.uv, tint, t, s, nm, orm, orig, false, false, k_atest, k_spec ? SPc.k.w : 0.15, k_shadow ? S.dir.xyz : float3(0));\n"
+	"    r = pbr_surface(M, i.wpos, normalize(N), i.uv, tint, t, s, nm, orm, orig, false, false, k_atest, k_spec ? SPc.k.w : 0.15, k_shadow ? S.dir.xyz : float3(0), k_pbr_rt);\n"
 	"    if (k_dune == DUNE_GATE || k_dune == DUNE_WRECK ||\n"
 	"        k_dune == DUNE_OUTPOST) {\n"
 	"      float3 low = pbr_linear(t.sample(s, i.uv, bias(1.35)).rgb * tint);\n"
@@ -7901,6 +7916,13 @@ static const char WORLD_MSL[] =
 	"                         i.wpos, normalize(geom));\n"
 	"    actor = mix(actor, 1., saturate(S.ctx.w * dot(lmp, Y) /\n"
 	"                                    max(dot(sun, Y), 1e-4)));\n"
+	"    if (k_pbr_rt && !use_pbr && length(I[i.inst].sun_dir.xyz) > 0.1 &&\n"
+	"        distance(i.wpos, M.camera.xyz) < 24.0) {\n"
+	"      float s_rt = pbr_rt_shadow(rt_as, rt_attr, i.wpos, normalize(geom),\n"
+	"                                 normalize(I[i.inst].sun_dir.xyz), 2.4,\n"
+	"                                 0.20, i.pos.xy, 4);\n"
+	"      actor = min(actor, mix(0.24, 1.0, s_rt));\n"
+	"    }\n"
 	"    c += sun * actor;\n"
 	"    sun = 0.;\n"
 	"  }\n"
@@ -8430,6 +8452,7 @@ static ScenePipe *scene_pipe_find(ScenePipe *v, uint32_t n, uint64_t key)
 #define WK_CANOPY (1ull << 63)
 /* Only a full shader can stand in for both material paths. */
 #define WK_SIMPLE (1ull << 62)
+#define WK_PBR_RT (1ull << 59)
 /* Crown shading stays with its own meshes, even while pipelines build. */
 #define WK_CROWNS (1ull << 58)
 /* Other zones keep the plain shader, so their frames stay exact. */
@@ -8447,9 +8470,10 @@ static id<MTLRenderPipelineState> scene_pipe_near(ScenePipe *v, uint32_t n,
 						  uint64_t key, int fixed)
 {
 	uint64_t same = ((1ull << fixed) - 1) | WK_CANOPY;
-	uint64_t unbound = ((31ull << fixed) | WK_SIMPLE | WK_CROWNS |
-			    WK_UNDERSTORY | WK_BACKLIGHT | WK_DUNES) &
-			   ~key;
+	uint64_t unbound =
+		((31ull << fixed) | WK_SIMPLE | WK_PBR_RT | WK_CROWNS |
+		 WK_UNDERSTORY | WK_BACKLIGHT | WK_DUNES) &
+		~key;
 	void *best = NULL;
 	int score = -1;
 
@@ -9106,8 +9130,10 @@ static void world_start(ScenePipe *e)
 				type:MTLDataTypeBool
 			     atIndex:19];
 		bool pbr = g_pbr.on;
+		bool pbr_rt = pbr && (k & WK_PBR_RT) != 0;
 
 		[fc setConstantValue:&pbr type:MTLDataTypeBool atIndex:11];
+		[fc setConstantValue:&pbr_rt type:MTLDataTypeBool atIndex:27];
 		const char *sun = getenv("FFXI_PBR_SUN_WALL");
 		bool sun_wall = pbr && !ba && sun && atoi(sun);
 
@@ -9755,6 +9781,13 @@ static int world_draw(const GfxWorldFrame *f, int door)
 			lamp_zone_collect(f);
 		int backlight = pixel && !door && g_pbr.have_view &&
 				canopy_backlight_on();
+		int pbr_rt = g_pbr.on && g_pbr.rt && pixel && !door &&
+			     g_gi.as && g_gi.attr;
+		if (pbr_rt) {
+			[g_enc setFragmentAccelerationStructure:g_gi.as
+						  atBufferIndex:18];
+			[g_enc setFragmentBuffer:g_gi.attr offset:0 atIndex:19];
+		}
 		id<MTLRenderPipelineState> cur = nil;
 		id<MTLDepthStencilState> curds = nil;
 		int cull = -1, bias = INT_MIN;
@@ -9842,6 +9875,9 @@ static int world_draw(const GfxWorldFrame *f, int door)
 				[g_enc setFragmentTexture:it->tex->view
 						  atIndex:0];
 			uint64_t variant = pixel && simple ? WK_SIMPLE : 0;
+
+			if (pbr_rt)
+				variant |= WK_PBR_RT;
 
 			if (detail || (cliff ? !m : !simple))
 				variant |= dune << WK_DUNE_SHIFT;
@@ -11874,6 +11910,25 @@ static const char POST_MSL[] =
 	"// then the colour grade (fx_comp's without HDR), on the picture as it will be shown\n"
 	"struct TU { float4 k; float4 g; }; // mode, exposure, white point, knee; the grade: strength, saturation, contrast\n"
 	"static float3 aces(float3 x) { return (x * (2.51 * x + 0.03)) / (x * (2.43 * x + 0.59) + 0.14); }\n"
+	"static float3 agx_default_contrast(float3 x) {\n"
+	"  float3 x2 = x * x, x4 = x2 * x2;\n"
+	"  return 15.5 * x4 * x2 - 40.14 * x4 * x + 31.96 * x4 - 6.868 * x2 * x + 0.4298 * x2 + 0.1191 * x - 0.00232;\n"
+	"}\n"
+	"static float3 agx_punchy(float3 val) {\n"
+	"  const float3x3 agx_in = float3x3(0.842479062253094, 0.0423282422610123, 0.0423756549057051,\n"
+	"                                   0.0784335999999992, 0.878468636469772, 0.0784336,\n"
+	"                                   0.0792237451477643, 0.0791661274605434, 0.879142973793104);\n"
+	"  const float3x3 agx_out = float3x3(1.19687900512017, -0.0528968517574562, -0.0529716355144438,\n"
+	"                                    -0.0980208811401368, 1.15190312990417, -0.0980434501171241,\n"
+	"                                    -0.0990297440797205, -0.0989611768448433, 1.15107367264116);\n"
+	"  val = max(agx_in * val, float3(1e-10));\n"
+	"  val = clamp((log2(val) - (-12.47393)) / (4.026069 - (-12.47393)), 0.0, 1.0);\n"
+	"  val = agx_default_contrast(val);\n"
+	"  val = clamp(agx_out * val, 0.0, 1.0);\n"
+	"  float luma = dot(val, float3(0.2126, 0.7152, 0.0722));\n"
+	"  val = pow(max(val, float3(0.0)), float3(1.18));\n"
+	"  return clamp(mix(float3(luma), val, 1.24), 0.0, 1.0);\n"
+	"}\n"
 	"static float3 tone_grade(float3 v, float4 g) {\n"
 	"  float3 x = saturate(mix(float3(dot(v, float3(0.2126, 0.7152, 0.0722))), v, g.y));\n"
 	"  x = mix(x, x * x * (3.0 - 2.0 * x), g.z);\n"
@@ -11893,9 +11948,13 @@ static const char POST_MSL[] =
 	"    }\n"
 	"    return saturate(v);\n"
 	"  }\n"
-	"  // 2: ACES fit on the linear light, normalised to the white point\n"
-	"  float3 t = aces(pow(v, 2.2) * k.y) / aces(float3(k.z));\n"
-	"  return pow(saturate(t), 1.0 / 2.2);\n"
+	"  if (k.x < 2.5) {\n"
+	"    // 2: ACES fit on the linear light, normalised to the white point\n"
+	"    float3 t = aces(pow(v, 2.2) * k.y) / aces(float3(k.z));\n"
+	"    return pow(saturate(t), 1.0 / 2.2);\n"
+	"  }\n"
+	"  // 3: AgX Punchy on the linear light\n"
+	"  return agx_punchy(pow(v, 2.2) * k.y);\n"
 	"}\n"
 	"fragment float4 hdr_tone(PV in [[stage_in]], constant TU& u [[buffer(0)]], float4 c [[color(0)]]) {\n"
 	"  return float4(tone_grade(tone_map(max(c.rgb, 0.0), u.k), u.g), c.a);\n"

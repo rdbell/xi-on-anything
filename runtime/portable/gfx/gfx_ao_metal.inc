@@ -211,7 +211,9 @@ static const char AO_KERNELS_MSL[] =
 	"  float3 P = ao_vpos(U, float2(p), z), N = ao_normal(U, hz, int2(p), P);\n"
 	"  float3 W = ao_world(U, P), Nw = normalize((U.iv * float4(N.x, N.y, N.z * U.pz.z, 0.0)).xyz);\n"
 	"  float3 T = normalize(abs(Nw.y) < 0.99 ? cross(Nw, float3(0, 1, 0)) : cross(Nw, float3(1, 0, 0))), B = cross(Nw, T);\n"
+	"  bool fine = U.prm.z >= 3.5;\n"
 	"  float3 o = W + Nw * (0.03 + 0.002 * z);\n"
+	"  float tmin = fine ? 0.010 : 0.0;\n"
 	"  float R = U.prm.x, fr = U.tp.z;\n"
 	"  float n0 = ao_ign(float2(p) + 5.588238 * fr), n1 = ao_ign(float2(p) + float2(37.0, 17.0) + 5.588238 * fr);\n"
 	"  intersector<triangle_data> is;\n"
@@ -223,14 +225,17 @@ static const char AO_KERNELS_MSL[] =
 	"    float u1 = fract(n0 + float(r) / float(nr)), u2 = fract(n1 + float(r) * 0.618034);\n" /* cosine-weighted */
 	"    float sr = sqrt(u1), ph = 6.2831853 * u2;\n"
 	"    float3 d = normalize(T * (sr * cos(ph)) + B * (sr * sin(ph)) + Nw * sqrt(max(1.0 - u1, 0.0)));\n"
-	"    ray ry(o, d, 0.0, R);\n"
+	"    ray ry(o, d, tmin, R);\n"
 	"    auto h = is.intersect(ry, as);\n"
 	"    if (h.type == intersection_type::none) continue;\n"
 	"    uint2 at = attr[h.primitive_id];\n"
+	"    uint fl = at.x >> 24;\n"
 	"    float3 hn = ao_unoct(unpack_unorm2x16_to_float(at.y) * 2.0 - 1.0);\n"
 	/* backface: the coarse model under the drawn one */
-	"    if (dot(hn, d) > 0.0 && (at.x >> 24) == 0u) continue;\n"
-	"    occ += 1.0 - h.distance / R;\n"
+	"    if (dot(hn, d) > 0.0 && (fl & 2u) == 0u) continue;\n"
+	"    float f = 1.0 - h.distance / R;\n"
+	"    float w = fine && (fl & 16u) != 0u ? 0.35 : 1.0;\n"
+	"    occ += w * (fine ? (0.55 * f * f + 0.45 * f) : f);\n"
 	"  }\n"
 	"  out.write(float4(saturate(1.0 - occ / float(nr))), p);\n"
 	"}\n"
@@ -521,7 +526,9 @@ static void ao_make(GfxTex *color)
 		 * gives the window's shape.
 		 */
 		const float *P = g_ao.proj;
-		uint32_t div = g_fxs.scene_ao_res >= 3.0f ? 4 : 2;
+		uint32_t div = g_fxs.scene_ao_res <= 1.5f ? 1 :
+			       g_fxs.scene_ao_res >= 3.0f ? 4 :
+							    2;
 		uint32_t hw = (g_ao.vp[2] + div - 1) / div;
 		float sq = P[5] != 0.0f ? fabsf(P[0] / P[5]) : 1.0f;
 		uint32_t hh = (uint32_t)((float)hw * sq + 0.5f);
@@ -553,7 +560,8 @@ static void ao_make(GfxTex *color)
 		u.pr[0] = P[0], u.pr[1] = P[5], u.pr[2] = P[8], u.pr[3] = P[9];
 		u.pz[0] = P[10], u.pz[1] = P[14],
 		u.pz[2] = P[11] < 0.0f ? -1.0f : 1.0f, u.pz[3] = 0.99999f;
-		int q = g_fxs.scene_ao_q >= 3.5f ? 4 :
+		int q = g_fxs.scene_ao_q >= 4.5f ? 5 :
+			g_fxs.scene_ao_q >= 3.5f ? 4 :
 			g_fxs.scene_ao_q >= 2.5f ? 3 :
 			g_fxs.scene_ao_q >= 1.5f ? 2 :
 						   1;
@@ -563,7 +571,11 @@ static void ao_make(GfxTex *color)
 				   g_fxs.scene_ao_radius :
 				   0.05f;
 		u.prm[1] = q == 1 ? 4.0f : 6.0f;
-		u.prm[2] = q == 1 ? 2.0f : q == 2 ? 3.0f : q == 3 ? 1.0f : 2.0f;
+		u.prm[2] = q == 1 ? 2.0f :
+			   q == 2 ? 3.0f :
+			   q == 3 ? 1.0f :
+			   q == 4 ? 2.0f :
+				    4.0f;
 		u.prm[3] = 0.06f * (float)hw;
 		cam_cut_note(g_ao.view);
 		int same = !fresh && g_ao.made + 1 >= g_serial &&
@@ -640,6 +652,7 @@ static void ao_make(GfxTex *color)
 		if (++told % 3000 == 1)
 			fprintf(stderr,
 				"[recomp] gfx: scene occlusion: %s, %ux%u of a %ux%u viewport (projection %.3f %.3f), reach %.2f\n",
+				q >= 5 ? "rays ultra" :
 				q >= 3 ? (q == 4 ? "rays high" : "rays low") :
 					 (q == 2 ? "GTAO high" : "GTAO low"),
 				hw, hh, g_ao.vp[2], g_ao.vp[3], (double)P[0],

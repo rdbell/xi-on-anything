@@ -146,6 +146,7 @@ struct GfxPbrZoneMesh {
 	int double_sided;
 	int alpha_test;
 	int wet;
+	int foliage;
 	float pos[3];
 	float height_y;
 	float rot_deg;

@@ -150,7 +150,7 @@ static const char GI_KERNELS_MSL[] =
 	"  pos[3u * o + 1u] = packed_float3(p[1]);\n"
 	"  pos[3u * o + 2u] = packed_float3(p[2]);\n"
 	"  float3 alb = min(2.0 * tc.rgb * vc.rgb, float3(0.9));\n"
-	"  attr[o] = uint2(pack_float_to_unorm4x8(float4(alb, float(I.flags & 2u) / 255.0)),\n"
+	"  attr[o] = uint2(pack_float_to_unorm4x8(float4(alb, float(I.flags & 18u) / 255.0)),\n"
 	"                  pack_float_to_unorm2x16(gi_oct(fn) * 0.5 + 0.5));\n"
 	"}\n"
 	/* probe l's world cell */
@@ -217,7 +217,7 @@ static const char GI_KERNELS_MSL[] =
 	"    float t = h.distance;\n"
 	"    res = float4(0.0, 0.0, 0.0, -t);\n"
 	/* two-sided: lit from the side the ray came from */
-	"    if (dot(n, d) > 0.0 && alb.a > 0.0) n = -n;\n"
+	"    if (dot(n, d) > 0.0 && ((at.x >> 24) & 2u) != 0u) n = -n;\n"
 	"    if (dot(n, d) <= 0.0) {\n"
 	"      float3 X = o + d * t + n * 0.05;\n"
 	"      float3 E = G.amb.rgb * G.tr.w;\n"
@@ -727,7 +727,9 @@ void gfx_gi_zone(const GfxGiZone *z)
 			       64);
 			fi.first = it->first, fi.count = it->count,
 			fi.prim = it->prim, fi.tri = at;
-			fi.flags = (it->flags & GFX_WORLD_TWOSIDED) ? 2u : 0u,
+			fi.flags =
+				((it->flags & GFX_WORLD_TWOSIDED) ? 2u : 0u) |
+				((it->flags & GFX_WORLD_ATEST) ? 16u : 0u),
 			fi.level = 0;
 			const GfxTex *t = it->tex;
 			if (t && t->view) {

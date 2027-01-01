@@ -806,6 +806,8 @@ static void parse_zone_mesh_obj(struct jcur *c, const char *zdir,
 			jread_bool(c, &zm.alpha_test);
 		} else if (!strcmp(key, "wet")) {
 			jread_bool(c, &zm.wet);
+		} else if (!strcmp(key, "foliage")) {
+			jread_bool(c, &zm.foliage);
 		} else if (!strcmp(key, "pos")) {
 			jread_vec3(c, zm.pos);
 		} else if (!strcmp(key, "emissive")) {
