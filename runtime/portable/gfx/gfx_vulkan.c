@@ -2363,15 +2363,12 @@ struct pbr_hide {
 	float mn[3], mx[3];
 };
 
-struct pbr_light {
-	float pos[3], range, col[3];
-};
-
 struct pbr_prop {
 	char mesh_path[640];
 	char mat_key[128];
 	uint32_t flags;
 	float em[3];
+	float day_fade;
 	GfxBuf *vb;
 	uint32_t nverts, ntris;
 	GfxTex *albedo, *normal, *orm;
@@ -2418,6 +2415,7 @@ struct pbr_glb_spec {
 	uint32_t flags;
 	float sx_mul, sz_mul;
 	float em[3];
+	float day_fade;
 };
 
 static struct {
@@ -2427,8 +2425,9 @@ static struct {
 	uint32_t nhides;
 	uint64_t *hide_meshes;
 	uint32_t nhide_meshes;
-	struct pbr_light lights[GFX_PBR_MAX_ZONE_LIGHTS];
+	struct GfxPbrZoneLight lights[GFX_PBR_MAX_ZONE_LIGHTS];
 	uint32_t nlights;
+	struct GfxPbrHaloMask no_halo;
 	struct pbr_prop *props;
 	GfxTex *zone_textures;
 	uint32_t nprops, capprops;
@@ -10114,8 +10113,8 @@ typedef struct LampZoneItem {
 
 static struct {
 	GfxWorldLight l[256];
-	uint32_t n;
-	uint64_t set, binned; /* the frames they were set, binned */
+	uint32_t n, ngame;
+	uint64_t set, packed, binned;
 	VkBuffer lb,
 		tb; /* lamps (LL), tiles (32 16-bit words: count, indices) */
 	VkDeviceSize lo, to, lsz, tsz;
@@ -10155,31 +10154,35 @@ static struct {
 void gfx_lamps(const GfxWorldLight *l, uint32_t n)
 {
 	g_lamps.n = n > 256 ? 256 : n;
+	g_lamps.ngame = g_lamps.n;
 	if (g_lamps.n)
 		memcpy(g_lamps.l, l, g_lamps.n * sizeof *l);
-	for (uint32_t i = 0; i < g_mesh.nlights && g_lamps.n < 256; ++i) {
-		const struct pbr_light *ml = &g_mesh.lights[i];
-		GfxWorldLight *o = &g_lamps.l[g_lamps.n++];
-
-		memset(o, 0, sizeof(*o));
-		o->pos[0] = ml->pos[0];
-		o->pos[1] = ml->pos[1];
-		o->pos[2] = ml->pos[2];
-		o->pos[3] = ml->range;
-		o->diffuse[0] = ml->col[0];
-		o->diffuse[1] = ml->col[1];
-		o->diffuse[2] = ml->col[2];
-		o->diffuse[3] = 1.0f;
-		o->ambient[0] = ml->col[0] * 0.14f;
-		o->ambient[1] = ml->col[1] * 0.14f;
-		o->ambient[2] = ml->col[2] * 0.14f;
-		o->ambient[3] = 1.0f;
-		o->att[0] = 1.0f;
-		o->att[1] = 0.14f;
-		o->att[2] = 0.045f;
-		o->att[3] = 0.0f;
-	}
 	g_lamps.set = g_serial;
+}
+
+/* The first world batch supplies daylight for the zone's lamps. */
+static void lamp_zone(float daylight)
+{
+	if (g_lamps.set != g_serial || g_lamps.packed == g_serial)
+		return;
+	g_lamps.packed = g_serial;
+	for (uint32_t i = 0; i < g_mesh.nlights && g_lamps.n < 256; ++i) {
+		const struct GfxPbrZoneLight *ml = &g_mesh.lights[i];
+		float level = 1.0f - ml->day_fade * daylight;
+		GfxWorldLight *o;
+
+		if (level <= 0.0f)
+			continue;
+		o = &g_lamps.l[g_lamps.n++];
+		*o = (GfxWorldLight){ .att = { 1, 0.14f, 0.045f } };
+		memcpy(o->pos, ml->pos, sizeof(ml->pos));
+		o->pos[3] = ml->range;
+		for (int c = 0; c < 3; ++c) {
+			o->diffuse[c] = ml->col[c] * level;
+			o->ambient[c] = o->diffuse[c] * 0.14f;
+		}
+		o->diffuse[3] = o->ambient[3] = 1.0f;
+	}
 }
 
 /* fixed zone light (scene.c, weather record): the modern fog is a light dust */
@@ -11486,6 +11489,8 @@ static void shadow_begin(const GfxShadowFrame *f)
 		VkDescriptorBufferInfo wb = { 0 };
 		int next = 0;
 
+		if (g_pbr.zone_cfg_id != gfx_pbr_pack_get_zone())
+			pbr_apply_zone_cfg();
 		if (g_mesh.on && !g_mesh.loaded)
 			mesh_ensure_loaded();
 		g_sov.count = 0;
@@ -12371,7 +12376,9 @@ static void lamps_bin(const float *view, const float *proj,
 		for (int c = 0; c < 3; ++c)
 			o[4 + c] = l->diffuse[c] * k,
 			      o[12 + c] = l->ambient[c] * k;
-		o[7] = o[15] = 0.0f;
+		o[7] = 0.0f;
+		o[15] = i < g_lamps.ngame &&
+			gfx_pbr_hide_halo(&g_mesh.no_halo, l->pos, l->att);
 		memcpy(o + 8, l->att, 16);
 		o[11] = 0.0f;
 		if (g_lamps.sh_serial && g_lamps.sh_serial + 1 == g_serial)
@@ -12989,7 +12996,8 @@ static const char GLOW_GLSL[] =
 	"  float fade = clamp(1.0 - dist / G.p.z, 0.0, 1.0) * step(0.3, q.w);\n"
 	"  float size = G.p.x * clamp(l.pos.w / 8.0, 0.5, 2.0);\n"
 	"  gl_Position = q + vec4(c * size * G.pr.xy, 0.0, 0.0);\n"
-	"  if (fade <= 0.0) gl_Position = vec4(2.0, 2.0, 2.0, 1.0);\n" /* (off screen) */
+	"  if (fade <= 0.0 || l.amb.w > 0.0)\n"
+	"    gl_Position = vec4(2.0, 2.0, 2.0, 1.0);\n"
 	"  o_c = c;\n"
 	"  o_col = l.col.rgb * (G.p.y * fade);\n"
 	"  o_lz = q.w;\n"
@@ -13377,6 +13385,7 @@ static int world_draw(const GfxWorldFrame *f)
 	if (!g_dev || !f->nitem || !world_init())
 		return 0;
 	uint64_t t0 = gfx_profiling ? gfx_now_ns() : 0;
+
 	/*
 	 * When timed, it gets its own render pass. That costs an extra load and
 	 * store of the target, only while timing.
@@ -13392,6 +13401,9 @@ static int world_draw(const GfxWorldFrame *f)
 	if (g_fxs.scene_ao > 0.0f && g_sao.made && g_sao.made + 2 >= g_serial &&
 	    g_sao.hist[g_sao.cur])
 		tex_sample(g_sao.hist[g_sao.cur]);
+	if (g_pbr.zone_cfg_id != gfx_pbr_pack_get_zone())
+		pbr_apply_zone_cfg();
+	lamp_zone(f->daylight);
 	if (g_fxs.scene_lamps > 0.0f && g_lamps.n && g_lamps.set == g_serial) {
 		tex_sample(g_lamps.lsm);
 		tex_sample(g_lamps.zlsm);
@@ -13400,8 +13412,6 @@ static int world_draw(const GfxWorldFrame *f)
 	{
 		GfxTex *prev = NULL;
 
-		if (g_pbr.zone_cfg_id != gfx_pbr_pack_get_zone())
-			pbr_apply_zone_cfg();
 		pbr_stream_pump();
 		for (uint32_t i = 0; i < f->nitem; ++i) {
 			GfxTex *t = f->item[i].tex;
@@ -13926,10 +13936,12 @@ static int world_draw(const GfxWorldFrame *f)
 				uint32_t pm = pbr_pack_u8(prp->metal, 2.0f);
 				uint32_t ps = pbr_pack_u8(prp->spec, 4.0f);
 				uint32_t pdc[16];
+				float level =
+					1.0f - prp->day_fade * f->daylight;
 				float em_s =
 					(prp->em[0] + prp->em[1] + prp->em[2] >
 					 0.0f) ?
-						1.0f :
+						level :
 						0.0f;
 				float pext[8] = { prp->pom,   prp->wet,
 						  0.0f,	      em_s,
@@ -17477,6 +17489,7 @@ static const char POST_GLSL[] =
 	"  vec3 I = vec3(0.0);\n"                                                                                                                                                                                        \
 	"  for (uint i = 0u; i < n; ++i) {\n"                                                                                                                                                                            \
 	"    LL l = LS[tl_at(b + 1u + i)];\n"                                                                                                                                                                            \
+	"    if (l.amb.w > 0.0) continue;\n"                                                                                                                                                                             \
 	"    vec3 Lp = l.pos.xyz - cam - vec3(0.0, lift, 0.0);\n"                                                                                                                                                        \
 	"    I += l.col.rgb * (s * air_lamp(Lp, l.pos.w, dir, d) * exp(-air_tau(rho, k, dir, max(dot(Lp, dir), 0.0))));\n"                                                                                               \
 	"  }\n"                                                                                                                                                                                                          \

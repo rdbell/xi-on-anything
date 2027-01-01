@@ -53,11 +53,12 @@ def _leaf(mesh, rng, root, axis, shade):
 
 
 def _hedge(mesh, rng, rows):
-    # Only the outside faces reach from the foot to the clipped edge.
-    # The second shell behind the cutout stops below it.
-    for row in rows:
+    # Straight faces reach the foot. Each beveled corner ends just
+    # below the clipped edge. The inner shell never reaches that edge.
+    for row in sorted(rows, key=lambda r: r[:, 1].max() < -.5):
         edge = row[row[:, 1] < -.54]
-        if len(edge) != 2 or row[:, 1].max() < -.1:
+        foot = row[:, 1].max()
+        if len(edge) != 2 or -.5 <= foot < -.1:
             continue
         a, b = edge[:, :3]
         length = np.linalg.norm(b - a)
@@ -65,13 +66,15 @@ def _hedge(mesh, rng, rows):
         out = np.cross(along, _UP)
         if out @ edge[:, 3:6].mean(0) < 0:
             out = -out
-        count = round(length * 10)
+        corner = foot < -.5
+        count = 5 if corner else round(length * 10)
+        span = (.13, .205) if corner else (.092, .148)
         for i in range(count):
             drop = rng.choice((rng.uniform(.01, .09), rng.uniform(.1, .35)))
             root = a + along * length * (i + rng.random()) / count
             root -= .026 * out + drop * _UP
             lean = rng.uniform(-.75, .75)
-            size = rng.uniform(.092, .148)
+            size = rng.uniform(*span)
             for j in range(rng.randint(3, 5)):
                 angle = lean + (j - 1.5) * .51
                 direction = math.cos(angle) * out + math.sin(angle) * along

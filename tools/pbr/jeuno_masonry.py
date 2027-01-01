@@ -32,6 +32,16 @@ _BRICKS = {
     'aa17bae1626c7dd7', '30a98c35d34cbef9',
 }
 _FLAGS = {'fb280d5fdd4e5558', '5b82185a0cd0e5f1'}
+# Dressed stone beside the brickwork. The palace sheets also serve Dynamis.
+_STONE = {
+    '1ff9a7bd5657e0d7': (512, 256),
+    '4b866f9bef69e991': (256, 256),
+    '7dde6331618cced8': (128, 256),
+    '881ff7957ae6fb8c': (256, 256),
+    '9a43a497a2f00984': (256, 128),
+    'ba4785bf70f1d3ff': (256, 128),
+    '10b5bff8d61268cd': (256, 256),
+}
 # Preserve the marks and emblems on the shared sheets. Coordinates are
 # half-open rectangles on the original DAT texture.
 _PROTECT = {
@@ -44,18 +54,12 @@ _PROTECT = {
 }
 SHEETS = {
     **{key: (256, 256) for key in _BRICKS | _FLAGS},
+    **_STONE,
     _GATE: (512, 512),
     _QUAY: (128, 256),
     _WHITE: (256, 256),
     '0f9f61415cbbaf5b': (128, 512),
     '742b38c7d39db311': (256, 256),
-    '4b866f9bef69e991': (256, 256),
-    '881ff7957ae6fb8c': (256, 256),
-    'ba4785bf70f1d3ff': (256, 128),
-    '10b5bff8d61268cd': (256, 256),
-    '1ff9a7bd5657e0d7': (512, 256),
-    '7dde6331618cced8': (128, 256),
-    '9a43a497a2f00984': (256, 128),
     'ccda9b471e51feb5': (128, 256),
     'bdc71689624646b7': (256, 256),
     'a537f56f0f2eb301': (128, 128),
@@ -134,17 +138,25 @@ def _course_edges(key, light):
     bed = _distance(y - offset, pitch)
     heads = np.full_like(light, pitch)
     soft = _blur(light, 1.7)
-    edge = abs(np.roll(soft, 4, 1) - np.roll(soft, -4, 1))
+    if key in _BRICKS:
+        # A stripe of lime can separate two bricks of the same shade.
+        left, right = (np.roll(soft, i, 1) for i in (-5, 5))
+        stripe = abs(soft - .5 * (left + right))
+        edge = np.maximum(.8 * abs(left - right), 1.12 * stripe)
+        spacing = 1.24 * pitch
+    else:
+        edge = abs(np.roll(soft, 4, 1) - np.roll(soft, -4, 1))
+        spacing = .84 * pitch
     for i in range(round(h / pitch)):
         start = round(i * pitch + offset)
         stop = round((i + 1) * pitch + offset)
         row = np.arange(start, stop) % h
         strength = edge[row[4:-4]].mean(axis=0)
-        gap = np.full_like(x, pitch)
+        gap = np.full_like(x, w)
         for col in np.argsort(-strength):
             if strength[col] < 9:
                 break
-            if gap[col] < pitch * .84:
+            if gap[col] < spacing:
                 continue
             gap = np.minimum(gap, _distance(x - x[col], w))
         heads[row] = gap
@@ -159,6 +171,8 @@ def _brick_mask(key, x, y, light):
         bands = (x < 200) & (abs(y - 83 - 113 * (y > 140)) < 8)
         bands |= (x < 256) & (abs(y - 423) < 9)
         bands |= (x > 191) & (x < 384) & ((y < 16) | (abs(y - 120) < 9))
+        # Dark corner stones alternate with the white ones.
+        bands |= (y < 256) & ((abs(x - 196) < 4) | (abs(x - 380) < 4))
         windows = (y > 434) & (x < 240) & (_distance(x, 64) < 13)
         windows |= (y > 413) & (y < 495) & (abs(x - 320) < 14)
         mask[bands | windows] = 0
@@ -173,6 +187,10 @@ def _layout(key, light, wear, chips):
         if key in _BRICKS:
             clay = _brick_mask(key, x, y, light)
             distance += 9 * (1 - clay)
+            distance -= .42 * wear + 1.72 * chips
+            seam = 1 - _smooth((distance - .58) / 1.63)
+            bevel = 1 - _smooth((distance - .75) / 3.87)
+            return seam, bevel, clay
     elif key in _FLAGS:
         distance = np.minimum(_distance(x - 32, 64), _distance(y - 32, 64))
         distance *= _SCALE
@@ -198,6 +216,25 @@ def _normal(height):
     return _image((n + 1) * 127.5)
 
 
+def _mortar(rgb, light, grain, wear):
+    """Keep pale lime in sound joints and the dark gaps where it fell out."""
+    local = _blur(light, 7)
+    lime = _smooth(.53 + (light - local) / 42 + .14 * grain + .11 * wear)
+    grout = .5 * rgb + (.5 * local + 56 * lime)[..., None]
+    grout += [9, 3, -4]
+    return grout
+
+
+def _fired_grain(height, color, flecks):
+    """Run the grain along the course so sunlit ramps stay calm in motion."""
+    height = _blur(height, .77)
+    height = .25 * (np.roll(height, -1, 1) + 2 * height + np.roll(height, 1, 1))
+    sides = np.roll(color, -1, 1) + np.roll(color, 1, 1)
+    color = .15 * sides + .70 * color
+    flecks = .12 * sum(np.roll(flecks, i, 1) for i in range(-2, 3))
+    return height, color, flecks
+
+
 def maps(key, guide):
     """Bring back fired clay, chalk mortar, cut edges and the carved frieze."""
     size = tuple(v * _SCALE for v in SHEETS.get(key, ()))
@@ -221,7 +258,6 @@ def maps(key, guide):
         # Let the cooler lime contrast with the warm brick faces.
         face = clay * (1 - seam)
         color += face[..., None] * [13., 1., -4.]
-        color += (clay * seam)[..., None] * [35., 34., 30.]
     else:
         color += block[..., None] * [4., 2., -1.]
     # Dressed limestone is smoother than fired brick and the quay flags.
@@ -238,6 +274,25 @@ def maps(key, guide):
     color = rgb + (color - rgb) * strength
     rough = .65 + .16 * bevel + .08 * pits - .052 * block
     ao = .99 - strength * (.25 * seam + .12 * bevel + .22 * pits)
+    if key in _BRICKS or key in _STONE:
+        grit = _noise(rng, guide.size, 2)
+        pore = _smooth((-dust - .59 * grit - .4 * wear - 1.65) / 1.5)
+        flecks = .07 * dust + .032 * grit - .21 * (pore - pore.mean())
+        if key in _BRICKS:
+            grout = _mortar(rgb, light, grain, wear)
+            color += (grout - color) * (.92 * clay * seam)[..., None]
+            rim = (bevel - seam) * clay
+            color *= (1 - .30 * rim + .018 * clay)[..., None]
+            ao -= .09 * rim
+            height -= .29 * rim
+            flecks *= (.55 + .45 * clay) * (1 - .32 * seam)
+            if key not in (_GATE, _ARCH):
+                height, color, flecks = _fired_grain(height, color, flecks)
+        else:
+            color *= (1 + .095 * (bevel - seam) - .092 * seam)[..., None]
+        color *= (1 + flecks)[..., None]
+        height += 1.12 * flecks
+        rough += .07 * pore
     normal = _normal(height)
     for rect in _PROTECT.get(key, ()):
         left, top, right, bottom = box = tuple(v * _SCALE for v in rect)

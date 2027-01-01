@@ -152,13 +152,27 @@ struct GfxPbrZoneMesh {
 	float sx_mul;
 	float sz_mul;
 	float emissive[3];
+	float day_fade; /* Only the emission fades. */
 };
 
 struct GfxPbrZoneLight {
 	float pos[3];
 	float range;
 	float col[3];
+	float day_fade;
 };
+
+/* Some game lights illuminate a wall from well outside the lantern. */
+struct GfxPbrHaloMask {
+	uint32_t count;
+	struct {
+		float pos[3], range;
+		float quadratic; /* Zero matches any positive falloff. */
+	} lights[GFX_PBR_MAX_ZONE_LIGHTS];
+};
+
+int gfx_pbr_hide_halo(const struct GfxPbrHaloMask *mask, const float pos[4],
+		      const float att[3]);
 
 struct GfxPbrWaterStrip {
 	uint64_t hash;
@@ -190,12 +204,15 @@ struct GfxPbrZoneCfg {
 	struct GfxPbrZoneMesh meshes[GFX_PBR_MAX_ZONE_MESHES];
 	uint32_t nlights;
 	struct GfxPbrZoneLight lights[GFX_PBR_MAX_ZONE_LIGHTS];
+	struct GfxPbrHaloMask no_halo;
 	char dir[512];
 	int has_marsh_y;
 	float marsh_y;
 	int has_terrain_y;
 	float terrain_y;
 	int short_grass;
+	uint64_t tree_cutout;
+	uint64_t solid_albedo;
 	uint32_t ngrass;
 	uint64_t grass[8];
 };

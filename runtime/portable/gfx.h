@@ -593,7 +593,18 @@ typedef struct GfxWorldFrame {
 	uint32_t nitem;
 	const GfxWorldLight *light;
 	uint32_t nlight;
+	float daylight; /* Lamp fade from night (0) to full daylight (1). */
 } GfxWorldFrame;
+
+/* Light the streets as the sun drops behind buildings, before sunset. */
+static inline float gfx_lamp_daylight(float sun_y)
+{
+	float t = (sun_y - 0.44f) / 0.54f;
+
+	t = t < 0.0f ? 0.0f : t > 1.0f ? 1.0f : t;
+	return t * t * (3.0f - 2.0f * t);
+}
+
 /* Whether this back end has the scene renderer (asked once, before the game's draws are dropped). */
 int gfx_world_supported(void);
 /*

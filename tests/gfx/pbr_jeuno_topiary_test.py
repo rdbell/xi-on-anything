@@ -66,6 +66,26 @@ class TopiaryTest(unittest.TestCase):
         mixed, = shrubs.topiary([hedge, *trees], *_source())
         np.testing.assert_array_equal(_points(mixed), _points(plain))
 
+    def test_bevels_fill_the_corners_without_moving_straight_sprays(self):
+        hedge = _item('_ju_w05b_h')
+        models, textures = _source()
+        plain, = shrubs.topiary([hedge], models, textures)
+        sub = models[hedge['name']]['subs'][0]
+        for p in [(.57, -.553, .18), (.53, -.53, .22), (.53, -.27, .22)]:
+            sub['verts'].append((p, (0, 0, 1), 0, (0, 0)))
+        sub['tris'].insert(0, (1, 6, 8))
+        inner, = shrubs.topiary([hedge], models, textures)
+        np.testing.assert_array_equal(_points(inner), _points(plain))
+        sub['tris'].insert(0, (1, 6, 7))
+        filled, = shrubs.topiary([hedge], models, textures)
+        cut = len(plain['verts'])
+        points = _points(filled)
+        np.testing.assert_array_equal(points[:cut], _points(plain))
+        roots = np.unique(points[cut::3], axis=0)
+        self.assertEqual(len(roots), 5)
+        self.assertTrue(((roots[:, 0] > .47) & (roots[:, 0] < .57)).all())
+        self.assertTrue(((roots[:, 2] > .15) & (roots[:, 2] < .25)).all())
+
     def test_mirrored_placement(self):
         hedge = _item('_ju_w05d_h')
         hedge.update(pos=(8., -1., 9.), scale=(-1., 1., 1.),

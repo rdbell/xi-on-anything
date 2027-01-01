@@ -23,6 +23,20 @@ from pbr import san_arch  # pylint: disable=wrong-import-position
 _X, _DOWN, _Z = np.eye(3)
 # The fog pass draws each halo this far above its light in world space.
 _FOG_LIFT = 1.5
+# These game lights sit between the gate lamps. Keep their light on
+# the stone without drawing bright spots over the carved emblems.
+_GATE_LIGHTS = {
+    244: ((13.617, -3.088, -16.004), (8.966, -2.988, -18.802)),
+    245: ((4.606, -2.921, 23.865), (7.298, -2.921, 22.159)),
+    246: ((-122.464, -2.713, -2.268), (-122.209, -2.813, 2.318)),
+}
+# Ru'Lude has eight spare lights. The side doors share a light between
+# their sconces. The passages need a wider pool to reach the steps.
+_COURT_DOORS = ((20.620, 6.5, -36.256), (-19.932, 6.5, -50.210))
+_PASSAGES = ((-3.201, -.7, 26.371), (3.142, -.7, 26.326),
+             (54.103, 7., -73.002), (43.836, 7.1, -73.017))
+_COURT_LIGHTS = _COURT_DOORS + _PASSAGES + (
+    (3.931, 6.5, -63.809), (.053, -2.589, -105.715), (.039, -.046, 126.224))
 _IRON = ((.02, .03), (.02, .97), (.48, .97), (.48, .03))
 _PANE = ((.02, .02), (.02, .98), (.98, .98), (.98, .02))
 _BRASS = tuple((u + .5, v) for u, v in _IRON)
@@ -88,7 +102,8 @@ def _bar(mesh, path, axis, width):
     across /= np.linalg.norm(across, axis=1, keepdims=True)
     rings = [p + width * np.array([side + v, side - v, -side - v, v - side])
              for p, v in zip(path, across)]
-    mesh.loft(rings, np.linspace(.03, .45, len(rings)), [.05, .95] * 2)
+    mesh.loft(rings, np.linspace(.03, .45, len(rings)), [.05, .95] * 2,
+              cap_uv=_IRON)
 
 
 def _scroll(mesh, start, axis, scale):
@@ -164,6 +179,8 @@ def _fixture(number, name):
         _turn(glass, center, [(0., .163), (.28, .119)], _PANE)
         _band(metal, center, .219, .036)
         _band(metal, center + .28 * _DOWN, .139, .025)
+        if name == '_lamp01':
+            light = (center + .14 * _DOWN, 4.2, [.21, .1323, .06426])
     else:
         if name == 'gaitou02':
             pos, radius, height = (0., .561, 1.602), .24, .478
@@ -177,9 +194,30 @@ def _fixture(number, name):
             pos, radius, height = (-.714, .094, .001), .164, .35
         center = np.array(pos)
         _pendant(metal, glass, center, radius, height)
-        if number == 244 or (number == 245 and name in ('lamp2', 'lamp3')):
+        if number == 244 or name == 'lamp' or (
+                number == 245 and name in ('lamp2', 'lamp3')):
             light = (center, 4.2, [.15, .095, .046])
     return metal, glass, light
+
+
+def _place_light(number, item, light):
+    center, reach, color = light
+    pos = list(zone.row_xform_pt(item['world'], center))
+    fade = .45
+    if item['name'] == '_lamp01':
+        if any(math.dist(pos, p) < 2.5 for p in _PASSAGES):
+            reach, color = 7.8, [.36, .2268, .11016]
+        elif not any(math.dist(pos, p) < 3.55 for p in _COURT_DOORS):
+            return None
+        fade = 1.
+    pos[1] += _FOG_LIFT
+    if item['name'] == 'lamp':
+        if any(math.dist(pos, p) < 2 for p in _GATE_LIGHTS[number]):
+            color = [.36, .227, .11]
+            fade = 1.
+        elif number != 244:
+            return None
+    return dict(pos=pos, range=reach, color=color, day_fade=fade)
 
 
 def fittings(number, objects, models):
@@ -193,6 +231,7 @@ def fittings(number, objects, models):
         parts[name] = _fixture(number, name)
     metal, glass = bastok_arch.Mesh(), bastok_arch.Mesh()
     lights = []
+    sconces = []
     for item in objects:
         if item['name'] not in parts:
             continue
@@ -200,16 +239,32 @@ def fittings(number, objects, models):
         san_arch.place(metal, iron, item)
         san_arch.place(glass, bulb, item)
         if light:
-            center, reach, color = light
-            pos = list(zone.row_xform_pt(item['world'], center))
-            pos[1] += _FOG_LIFT
-            lights.append(dict(pos=pos, range=reach, color=color))
+            placed = _place_light(number, item, light)
+            if placed:
+                group = sconces if item['name'] == '_lamp01' else lights
+                group.append(placed)
     if not metal.tris or not glass.tris:
         raise ValueError(f'No lamps in zone {number}')
     iron = metal.primitive('bronze', _metal(), divisor=1)
     iron.update(metallic=.38, roughness=.43)
     panes = glass.primitive('amber', _glass(), divisor=1)
-    return iron, panes, lights
+    return iron, panes, lights + sconces
+
+
+def _halo_masks(number):
+    if number == 243:
+        masks = [dict(pos=p, range=6, quadratic=1 / 3) for p in _COURT_LIGHTS]
+        masks.append(dict(pos=[23, 0, 64], range=10, quadratic=.5))
+        masks.append(dict(pos=[-23, 0, 64], range=6, quadratic=.5))
+    else:
+        falloff = .125 if number == 245 else .25
+        masks = [dict(pos=p, range=6, quadratic=falloff)
+                 for p in _GATE_LIGHTS[number]]
+        if number == 244:
+            # The light above the temple arch changes falloff at dusk.
+            masks.append(dict(pos=[-36.357, -4.615, 25.032], range=6,
+                              quadratic='variable'))
+    return masks
 
 
 def write_zone(folder, parts):
@@ -218,6 +273,10 @@ def write_zone(folder, parts):
     cfg = json.loads(config.read_text('utf-8')) if config.exists() else {}
     meshes = cfg.setdefault('meshes', [])
     lights = cfg.setdefault('lights', [])
+    masks = cfg.setdefault('no_halo', [])
+    masks.extend(_halo_masks(int(folder.name)))
+    if len(masks) > 32:
+        raise ValueError('Too many lights without halos')
     metal, glass, lamps = parts
     if len(lights) + len(lamps) > 32 or len(meshes) + 2 > 64:
         raise ValueError('Combined pack exceeds zone limits')
@@ -229,7 +288,7 @@ def write_zone(folder, parts):
         zone.write_zone_glb(dest, [part], 'ffxi')
         mesh = dict(file=file, space='ffxi')
         if file == 'amber.glb':
-            mesh['emissive'] = [.33, .165, .052]
+            mesh.update(emissive=[.33, .165, .052], day_fade=.35)
         meshes.append(mesh)
     config.write_text(json.dumps(cfg) + '\n', 'utf-8')
 

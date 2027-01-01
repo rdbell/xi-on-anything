@@ -39,18 +39,28 @@ _PLANTS = {243: _HEDGES, 244: _PLANTER | _URN,
 
 
 def _sheet():
-    """Shade the midrib, petal throats and pollen in a single opaque sheet."""
+    """Paint the pollen into each cup so it sits flush at every angle."""
     y, x = np.mgrid[:64, :64] / 63
     rib = abs(2 * x - 1)
-    vein = np.cos((y - rib * .14) * 32)
-    leaf = .58 + .42 * y + .26 * np.exp(-rib * 16) + .06 * vein
-    leaf = leaf[..., None] * [117, 152, 72]
-    edge = .48 + .48 * y + .05 * np.sin(x * 24)
-    edge = (edge - .08 * rib + .05 * np.sin((x - .5) * 36 * y))[..., None]
-    pollen = np.full_like(leaf, [243, 177, 79])
-    pink = edge * [229, 121, 149]
-    ivory = edge * [254, 223, 192]
-    rgb = np.hstack((leaf, pollen, pink, ivory))
+    veins = np.cos(31 * (y - .27 * rib + .09 * rib**2))
+    blade = .61 + .43 * y - .18 * rib + .16 * np.exp(-rib * 12)
+    leaf = (blade + .036 * veins)[..., None] * [123, 161, 77]
+    stem = (.53 + .25 * y + .25 * np.sin(x * math.pi))[..., None]
+    stem = stem * [119, 151, 66]
+
+    radius = np.hypot(2 * x - 1, 2 * y - 1)
+    angle = np.arctan2(2 * y - 1, 2 * x - 1)
+    fold = np.cos(5 * angle + 1.7 * radius)
+    vein = np.cos(15 * angle - 2 * radius)
+    light = np.clip(radius * 1.27 + .12 * fold + .04 * vein - .08, 0, 1)
+    pink = [145, 28, 57] + light[..., None] * [120, 158, 149]
+    ivory = [181, 103, 57] + light[..., None] * [84, 143, 161]
+    rim = np.clip((radius - .64) / .26, 0, 1)
+    pink *= 1. - .175 * rim[..., None]
+    disk = np.clip((.227 + .012 * np.cos(10 * angle) - radius) * 12, 0, 1)
+    gold = [242, 176, 69] + np.cos(29 * radius)[..., None] * [4, 8, 9]
+    petals = [p + (gold - p) * disk[..., None] for p in (pink, ivory)]
+    rgb = np.hstack((leaf, stem, *petals))
     return Image.fromarray(np.clip(rgb, 0, 255).astype(np.uint8))
 
 
@@ -58,52 +68,131 @@ def _radial(angle):
     return np.array([math.cos(angle), 0., math.sin(angle)])
 
 
-def _leaf(mesh, rng, root, tip):
-    """Fold each blade along the vein and bend its tip over the rim."""
+def _patch(mesh, points, uv, faces, tint):
+    """Smooth the shading across each blade or whorl of petals."""
+    triangles = np.array(faces)
+    a, b, c = np.array(points)[triangles].transpose(1, 0, 2)
+    cross = np.cross(b - a, c - a)
+    normals = np.zeros_like(points)
+    np.add.at(normals, triangles, cross[:, None, :])
+    normals /= np.linalg.norm(normals, axis=1, keepdims=True)
+    start = len(mesh.verts)
+    mesh.verts.extend((p, n, tint, t) for p, n, t in zip(points, normals, uv))
+    mesh.tris.extend(start + triangles[:, ::-1])
+
+
+def _blade(mesh, points, tint):
+    uv = [(.125, .02), (.015, .41), (.043, .74), (.125, .98),
+          (.212, .74), (.235, .41)]
+    faces = [(0, 1, 5), (5, 1, 2), (5, 2, 4), (4, 2, 3)]
+    _patch(mesh, points, uv, faces, tint)
+
+
+def _leaf(mesh, rng, root, tip, *, urn=False):
+    """Bend the shoulders over the rim and twist the blade toward the tip."""
     reach = tip - root
     side = np.cross(_UP, reach)
     width = rng.uniform(.17, .26) * np.linalg.norm(reach)
+    if urn:
+        width *= 1.22
     side *= width / np.linalg.norm(side)
-    ridge = root + .52 * reach + _UP * width
-    shade = rng.uniform(.57, .96)
+    shade = rng.uniform(.64, 1.)
+    roll = (shade - .82) * 3.28
+    edge = side + roll * width * _UP
+    ridge = root + .41 * reach + _UP * width * 1.27
+    shoulder = root + .74 * reach + _UP * width * 1.04
+    points = [root, ridge - edge, shoulder - .69 * side, tip,
+              shoulder + .78 * side, ridge + .92 * edge]
+    _blade(mesh, points, (shade, shade, shade * .93, 1.))
+
+
+def _stem(mesh, root, center, radius, side, other):
+    # The crossed faces keep the stem visible when seen edge-on.
+    for axis in (side, other):
+        span = axis * min(.009, radius * .107)
+        neck = .62 * span
+        points = [root - span, root + span, center + neck, center - neck]
+        uv = [(.265, .04), (.485, .04), (.485, .96), (.265, .96)]
+        mesh.face(points, uv, True, .79)
+
+
+def _leaflets(mesh, root, center, radius, axes):
+    """Place alternate leaves on the exposed stems above the urn."""
+    side, other, normal = axes
     for sign in (-1, 1):
-        edge = ridge + sign * side - _UP * .47 * width
-        u = .125 + sign * .11
-        mesh.face([root, ridge, edge], [(.125, .02), (.125, .52), (u, .52)],
-                  sign > 0, shade)
-        mesh.face([ridge, tip, edge], [(.125, .52), (.125, .98), (u, .52)],
-                  sign > 0, shade)
+        t = .78 + sign * .055
+        node = root + t * (center - root)
+        tip = node + radius * (2.27 * sign * side + .43 * _UP + .56 * other)
+        wing = sign * radius * (.65 * other + .5 * normal)
+        base = node + .42 * (tip - node) + .39 * radius * _UP
+        edge = node + .74 * (tip - node) + .29 * radius * _UP
+        points = [node, base - wing, edge - .58 * wing, tip,
+                  edge + .67 * wing, base + .91 * wing]
+        _blade(mesh, points, (.79, .81, .74, 1.))
 
 
-def _rose(mesh, rng, root, center, radius, color):
-    """Cup five petals around the end of a stem."""
+def _petals(mesh, center, frame, start, outlines, color, tint, *, inner=False):
+    """Share each petal's outer corner with the next to close the cup."""
+    side, other, normal = frame
+    scale = .17 if inner else .113
+    points = [center]
+    uv = [(color, .5)]
+    faces = []
+    for i, outline in enumerate(outlines):
+        first = len(points)
+        last = first + len(outline) if i < len(outlines) - 1 else 1
+        if inner:
+            faces.extend([(0, first, first + 1), (0, first + 1, first + 2),
+                          (0, first + 2, last)])
+        else:
+            # Fold the broad lip over the chord between the two corners.
+            mid = first + 2
+            faces.extend([(0, first, last), (first, mid, last),
+                          (first, first + 1, mid), (mid, mid + 1, last)])
+        for offset, reach, height in outline:
+            angle = (i + offset) * math.tau / len(outlines)
+            axis = math.cos(start + angle) * side
+            axis += math.sin(start + angle) * other
+            points.append(center + reach * axis + height * normal)
+            uv.append((color + scale * reach * math.cos(angle),
+                       .5 + 4 * scale * reach * math.sin(angle)))
+    _patch(mesh, points, uv, faces, tint)
+
+
+def _rose(mesh, rng, root, center, radius, color, *, double=False):
+    """Give urn roses a second ring. Leave the ivory flowers more open."""
     normal = center - root
     normal /= np.linalg.norm(normal)
     side = np.cross(_UP, normal)
     side /= np.linalg.norm(side)
     other = np.cross(normal, side)
-    # Keep a stem visible when either face turns edge-on to the camera.
-    for axis in (side, other):
-        span = axis * min(.009, radius * .105)
-        points = [root - span, root + span, center + span, center - span]
-        uv = [(.07, .04), (.18, .04), (.18, .78), (.07, .78)]
-        mesh.face(points, uv, True, .66)
+    _stem(mesh, root, center, radius, side, other)
+    axes = (side, other, normal)
+    frame = radius * np.array(axes)
     start = rng.random() * math.tau
-    heart = []
-    for i in range(5):
-        angle = start + math.tau * i / 5
-        axis = math.cos(angle) * side + math.sin(angle) * other
-        across = math.cos(angle) * other - math.sin(angle) * side
-        length = radius * rng.uniform(.9, 1.1)
-        rim = center + length * (.69 * axis + .36 * normal)
-        tip = center + length * (.98 * axis + .27 * normal)
-        edge = length * .5 * across
-        curl = length * .25 * across
-        mesh.face([center, rim - edge, tip - curl, tip + curl, rim + edge],
-                  [(color, .04), (color - .09, .74), (color - .05, .98),
-                   (color + .05, .98), (color + .09, .74)], True)
-        heart.append(center + radius * (.28 * axis + .19 * normal))
-    mesh.face(heart, [(.375, .5)] * 5, True)
+    if double:
+        _leaflets(mesh, root, center, radius, axes)
+        inner = [(-.5, .44, .49), (-.27, .58, .63), (.24, .55, .67)]
+        _petals(mesh, center, frame, start + math.pi / 5, [inner] * 5,
+                color, (1., .83, .79, 1.), inner=True)
+
+    # Keep one length draw per petal so folds never move the next stem.
+    folds = random.Random(start)
+    pink = color == _PINK
+    cup = folds.uniform(.39, .52) if pink else folds.uniform(.29, .42)
+    edge = .32 if pink else .25
+    petals = []
+    for _ in range(5):
+        length = rng.uniform(.93, 1.03)
+        lift = cup + folds.uniform(-.064, .07)
+        tilt = folds.uniform(-.054, .06)
+        petals.append([(-.5, .8 if pink else .64, .67 * cup),
+                       (-edge, .9 * length, lift - tilt),
+                       (.025, length, lift - .052),
+                       (edge, .91 * length, lift + tilt)])
+    blush = folds.uniform(.76, 1.)
+    tint = (1., blush, .52 + .48 * blush, 1.)
+    _petals(mesh, center, frame, start, petals, color, tint)
 
 
 def _shrub(mesh, rng, base, size, color):
@@ -141,8 +230,9 @@ def _potted(mesh, rng):
         node = .26 * root + .74 * center
         for sign in (-1, 1):
             tip = node + .136 * _radial(angle + sign) - .035 * _UP
-            _leaf(mesh, rng, node, tip)
-        _rose(mesh, rng, root, center, rng.uniform(.038, .058), _PINK)
+            _leaf(mesh, rng, node, tip, urn=True)
+        _rose(mesh, rng, root, center, rng.uniform(.038, .058), _PINK,
+              double=True)
 
 
 def _box(mesh, rng, offset):

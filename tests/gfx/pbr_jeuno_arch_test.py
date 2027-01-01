@@ -1,11 +1,13 @@
 """Check Jeuno's arch clearances, source bindings and placement transforms."""
 
+import io
 import math
 import pathlib
 import sys
 import unittest
 
 import numpy as np
+from PIL import Image
 
 sys.path.insert(0, str(pathlib.Path(__file__).resolve().parents[2] / 'tools'))
 from pbr import jeuno_arch  # pylint: disable=wrong-import-position
@@ -41,6 +43,11 @@ def _points(number, name):
     return np.array([v[0] for v in part['verts']])
 
 
+def _edge_lengths(points):
+    edges = points - np.roll(points, 1, axis=1)
+    return np.linalg.norm(edges, axis=2)
+
+
 class JeunoArchTest(unittest.TestCase):
     """Use the surveyed opening sizes in the local frame of each facade."""
 
@@ -49,10 +56,14 @@ class JeunoArchTest(unittest.TestCase):
         xyz = np.array([v[0] for v in part['verts']])
         faces = xyz[np.array(part['tris'])]
         jambs = faces[(faces[:, :, 2].max(1) < -7) &
-                      (np.ptp(faces[:, :, 1], axis=1) > 1.8)]
-        self.assertGreater(len(jambs), 0)
+                      (faces[:, :, 1].max(1) > -4.2) &
+                      (faces[:, :, 1].min(1) < -2.4)]
         offset = jambs[:, :, 0] + 5.252
-        self.assertTrue(((offset.min(1) > .4) | (offset.max(1) < -.4)).all())
+        self.assertTrue(((offset.min(1) > .49) | (offset.max(1) < -.49)).all())
+        for sign in (-1, 1):
+            side = jambs[(sign * offset).min(1) > .49]
+            self.assertGreater(np.ptp(side[:, :, 1]), 1.8)
+            self.assertLess(np.ptp(side[:, :, 1], axis=1).max(), .65)
         self.assertLess(xyz[:, 2].min(), -7.35)
         for name in ('h_syoku0', 'h_minka0'):
             x, y, _ = _points(244, name).T
@@ -82,11 +93,54 @@ class JeunoArchTest(unittest.TestCase):
                 with self.subTest(zone=number, model=name):
                     part, = jeuno_arch.architecture(
                         number, [_item(name)], _models(number))
-                    uv = np.array([v[3] for v in part['verts']], np.float32)
-                    a, b, c = uv[np.array(part['tris'])].transpose(1, 0, 2)
+                    xyz, _, _, uv = map(np.array, zip(*part['verts']))
+                    triangles = np.array(part['tris'])
+                    tex = uv.astype(np.float32)[triangles]
+                    a, b, c = tex.transpose(1, 0, 2)
                     du, dv = (b - a).T
                     eu, ev = (c - a).T
                     self.assertGreater(abs(du * ev - dv * eu).min(), 1e-8)
+
+                    size = _edge_lengths(xyz[triangles])
+                    density = _edge_lengths(tex) / size
+                    self.assertGreater(density.min(), .5)
+                    self.assertLess(density.max(), 1.)
+
+    def test_limestone_maps(self):
+        part, = jeuno_arch.architecture(246, [_item('wall02')], _models(246))
+
+        def pixels(key):
+            with Image.open(io.BytesIO(part[key])) as image:
+                return np.array(image.convert('RGB'), dtype=float)
+
+        color = pixels('albedo_png')
+        normal = pixels('normal_png')
+        orm = pixels('orm_png')
+        self.assertEqual(color.shape, normal.shape)
+        self.assertEqual(color.shape, orm.shape)
+        self.assertGreater(np.ptp(color[:, :, 0] - color[:, :, 2]), 10)
+        self.assertGreater(normal[:, :, :2].std(), 2)
+        self.assertGreater(normal[:, :, 2].min(), 200)
+        self.assertGreater(orm[:, :, 1].min(), 150)
+        self.assertFalse(orm[:, :, 2].any())
+
+    def test_arcade_returns_and_round_shafts(self):
+        part, = jeuno_arch.architecture(
+            245, [_item('hasira00')], _models(245))
+        xyz, normals, _, _ = map(np.array, zip(*part['verts']))
+        x, y, z = xyz.T
+        for sign in (-1, 1):
+            ends = z[(sign * x > .95) & (y > -.5)]
+            self.assertLess(ends.min(), -.8)
+            self.assertGreater(ends.max(), .65)
+            body = (x * sign > .7) & (y < -1) & (y > -3) & (z < -.7)
+            radial = xyz[body] - [.8 * sign, 0, -.7]
+            radial[:, 1] = 0
+            radial /= np.linalg.norm(radial, axis=1, keepdims=True)
+            straight = abs(normals[body, 1]) < .01
+            self.assertGreater(straight.sum(), 10)
+            np.testing.assert_allclose(normals[body][straight],
+                                       radial[straight], atol=1e-6)
 
     def test_mirrored_placement_and_winding(self):
         for number, bindings in _BINDINGS.items():

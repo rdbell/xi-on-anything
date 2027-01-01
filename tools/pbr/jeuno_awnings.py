@@ -43,7 +43,7 @@ def _subdivide(rows):
 
 
 def _fold(points):
-    """Gather the folds against the spars. Turn them around the tent end."""
+    """Fan the creases out from each rib, including the curved tent end."""
     x, y, z = points.T
     radial = np.minimum(x + 9, 0.)
     out = _unit(np.column_stack((radial * .56, np.minimum(y + 1.3, 0.), z)))
@@ -51,10 +51,14 @@ def _fold(points):
     phase = np.where(x < -9, 6 * angle, (x + 9) * math.pi / 4)
     bow = abs(np.sin(phase))
     rise = np.clip((-y - 1.75) / 2.32, 0., 1.)
-    ripple = np.sin(11 * bow - 4 * rise + .6 * np.sin(3 * x + y))
-    depth = .023 + bow * (.084 + .056 * ripple)
-    depth *= 1 - .65 * rise**2
-    return points + depth[:, None] * out, .93 + .067 * ripple * bow
+    pull = .72 - .47 * rise + .08 * np.sin(2 * phase + rise)
+    pull += .055 * bow * np.sin(x + 2 * y)
+    crease = np.exp(-((bow - pull) / .19)**2)
+    loft = bow * (1 - .84 * crease)
+    depth = .023 + .194 * loft * (1 - .96 * rise**2)
+    shade = .99 - .215 * crease - .15 * (1 - bow)**3
+    shade -= .065 * (1 - rise)**4
+    return points + depth[:, None] * out, shade
 
 
 def _normals(points, faces):
@@ -83,17 +87,22 @@ def cloth(sub):
 
 
 def _binding():
-    y, x = np.mgrid[:64, :128]
+    """Keep both gold lines on the cloth where the hem gets thin."""
+    iron = [61, 57, 52]
+    brass = [161, 130, 83]
+    blue = [67, 84, 106]
+    rope = [134, 110, 78]
+    colors = [rope, [157, 130, 91], [45, 58, 75], blue, [73, 92, 116],
+              blue, [149, 120, 77], brass, [52, 65, 84], blue, [50, 63, 84],
+              brass, [178, 143, 89], [93, 73, 48]]
+    stops = [0, 3, 6, 13, 24, 30, 33, 35, 38, 45, 53, 56, 60, 63]
+    trim = np.column_stack([np.interp(np.arange(64), stops, channel)
+                            for channel in zip(*colors)])
+    sheet = np.vstack(([iron] * 64, [brass] * 64, trim, [rope] * 64))
+    sheet = np.tile(sheet[:, None], (1, 192, 1))
     rng = np.random.default_rng(246)
-    grain = rng.normal(.95, .055, x.shape)
-    brass = grain * (.95 - .12 * np.cos(y * math.pi / 32))
-    rope = grain * (.89 + .15 * np.sin((x - y) * math.pi / 8))
-    blue = grain * (.98 - .11 * np.cos(x * math.pi / 32))
-    sheet = np.vstack((grain[..., None] * [64, 60, 55],
-                       brass[..., None] * [165, 133, 88],
-                       blue[..., None] * [68, 85, 108],
-                       rope[..., None] * [152, 128, 91]))
-    return Image.fromarray(np.clip(sheet, 0, 255).astype('uint8'))
+    sheet[128:192] *= rng.normal(1., .042, (64, 192, 1))
+    return Image.fromarray(sheet.astype('uint8'))
 
 
 def _strip(mesh, first, second, material, reverse=True):
@@ -116,25 +125,45 @@ def _pipe(mesh, path, radius, material, guide=_Y):
 
 
 def _valance(mesh, sign, x):
-    """Hang four scalloped drops below each span, clear of the posts."""
-    t = np.linspace(0., 1., 33)
+    """Pull four scallops across the straight rail between each pair of ribs."""
+    t = np.linspace(0., 1., 65)
     bow = np.sin(math.pi * t)
-    wave = abs(np.sin(math.tau * 2 * t))
+    wave = abs(np.sin(2 * math.tau * t))
     edge = np.array([0., .25, .388, .5, .629, .75, 1.])
     z = np.interp(t, edge, [2.3, 2.174, 2.129, 2.122, 2.128, 2.174, 2.3])
     y = np.interp(t, edge, [1.75, 1.951, 2.02, 2.029, 2.02, 1.951, 1.75])
     hem, _ = _fold(np.column_stack((x + 4 * t, -y, sign * z)))
-    depth = .16 + .14 * wave + .11 * bow
     outside = np.array([0., 0., sign])
     # The iron rail is straight while the canvas curves back between ribs.
-    reach = 2.395 - abs(hem[:, 2])
-    lower = hem + depth[:, None] * _Y + (reach + .05 * wave)[:, None] * outside
-    fold = lower - .102 * _Y - .025 * outside
-    _strip(mesh, hem, fold, _BLUE, sign > 0)
-    _strip(mesh, fold, lower, _BLUE, sign > 0)
-    _pipe(mesh, lower, .02, _GOLD)
-    _pipe(mesh, hem, .028, _CORD)
-    _pipe(mesh, fold, .012, _GOLD)
+    bottom = -1.645 - .125 * bow + (.174 - .04 * bow) * wave
+    pleat = np.sin(8 * math.tau * t) * wave
+    lower = np.column_stack((x + 4 * t, bottom, sign * (2.4 + .06 * wave)))
+    welt = hem + .027 * outside - .022 * _Y
+    roll = .68 * welt + .32 * lower
+    roll[:, 2] = sign * (2.398 + .038 * wave + .027 * pleat)
+    turn = lower + (.015 + .017 * pleat)[:, None] * outside
+    turn[:, 1] -= np.minimum(.115, .49 * (bottom - welt[:, 1]))
+    shade = .96 + .04 * pleat - .14 * (1 - wave)**2
+    _ribbon(mesh, [welt, roll, turn, lower], [0., .25, .49, 1.], sign, shade)
+
+
+def _ribbon(mesh, rows, levels, sign, shade):
+    """Round the cloth over the rail without a seam at every bend."""
+    points = np.vstack(rows)
+    width = len(rows[0])
+    cells = np.arange(len(points)).reshape(-1, width)[:-1, :-1]
+    pattern = np.array([[0, width + 1, 1], [0, width, width + 1]])
+    faces = (cells[..., None, None] + pattern).reshape(-1, 3)
+    if sign < 0:
+        faces = faces[:, ::-1]
+    normals = _normals(points, faces)
+    u = np.linspace(.01, .99, width)
+    v = (_BLUE + .02 + .96 * np.array(levels)) / 4
+    uv = np.stack(np.meshgrid(u, v), axis=-1).reshape(-1, 2)
+    shade = np.tile(shade, len(rows))
+    mesh.tris.extend(faces + len(mesh.verts))
+    mesh.verts.extend((p, n, (s, s, s, 1.), tex)
+                      for p, n, s, tex in zip(points, normals, shade, uv))
 
 
 def _sample_path(path, count):
@@ -162,9 +191,7 @@ def _cap(mesh):
     lower, _ = _fold(points + .105 * _Y)
     top += .011 * outward
     lower += .059 * outward
-    _strip(mesh, top, lower, _BLUE)
-    _pipe(mesh, top, .018, _GOLD)
-    _pipe(mesh, lower, .018, _GOLD)
+    _ribbon(mesh, [top, lower], [0., 1.], 1, np.ones(len(top)))
 
 
 def _support(mesh, x, sign):
@@ -175,10 +202,11 @@ def _support(mesh, x, sign):
                                       (.055, .092, _GOLD)]:
             top = anchor - (height + offset) * _Y
             _pipe(mesh, [top, top + .056 * _Y], radius, metal, _X)
-    for side in (-1., 1.):
-        brace = np.array([[0., -1.23, 0.], [.17 * side, -1.44, 0.],
-                          [.39 * side, -1.57, 0.], [.65 * side, -1.7, 0.]])
-        _pipe(mesh, anchor + brace, .036, _IRON, np.array([0., 0., 1.]))
+    # Bend a single brace through the post so the two arms share a joint.
+    brace = np.array([[-.65, -1.7, 0.], [-.39, -1.57, 0.], [-.17, -1.44, 0.],
+                      [0., -1.23, 0.], [.17, -1.44, 0.], [.39, -1.57, 0.],
+                      [.65, -1.7, 0.]])
+    _pipe(mesh, anchor + brace, .036, _IRON, np.array([0., 0., 1.]))
 
 
 def fittings():
@@ -197,7 +225,7 @@ def fittings():
         points = _sample_path(sheet, 6)
         rim, _ = _fold(points)
         lip = rim + [0., .077, .033 * sign]
-        _strip(mesh, rim, lip, _BLUE, sign > 0)
+        _ribbon(mesh, [rim, lip], [0., 1.], sign, np.ones(len(lip)))
         _pipe(mesh, rim, .029, _CORD)
         _pipe(mesh, lip, .019, _GOLD)
     return mesh

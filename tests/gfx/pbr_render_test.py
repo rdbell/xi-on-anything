@@ -11,16 +11,16 @@ import tempfile
 from tools.pbr import pbr_model_export as models
 
 
-def mip_texture():
-    """RGBA8 DDS with blue, red and green at successive mip levels."""
+def mip_texture(solid=None):
+    """RGBA8 DDS with blue, red and green mips or one solid color."""
     header = struct.pack('<4s7I44x', b'DDS ', 124, 0x2100f, 256, 256,
                          1024, 0, 3)
     header += struct.pack('<8I', 32, 0x41, 0, 32, 0xff, 0xff00, 0xff0000,
                           0xff000000)
     header += struct.pack('<I16x', 0x401008)
-    return (header + bytes([0, 0, 255, 255]) * 256**2 +
-            bytes([255, 0, 0, 255]) * 128**2 +
-            bytes([0, 255, 0, 255]) * 64**2)
+    colors = [(0, 0, 255), (255, 0, 0), (0, 255, 0)]
+    return header + b''.join(bytes((solid or rgb) + (255,)) * size**2
+                             for rgb, size in zip(colors, (256, 128, 64)))
 
 
 def write_pack(root):
@@ -29,12 +29,12 @@ def write_pack(root):
     mats.mkdir()
     mip = models.hash_tex(1, 1, 21, struct.pack('<I', 0xff0067ff))
     (mats / f'{mip:016x}_albedo.dds').write_bytes(mip_texture())
-    key = models.hash_tex(2, 2, 21, struct.pack('<I', 0xff0000ff) * 4)
+    tile = models.hash_tex(2, 2, 21, struct.pack('<I', 0xff0000ff) * 4)
     red = models.encode_png_rgba(1, 1, bytes([255, 0, 0, 255]))
     normal = models.encode_png_rgba(1, 1, bytes([204, 204, 195, 255]))
-    (mats / f'{key:016x}_albedo.png').write_bytes(red)
-    (mats / f'{key:016x}_normal.png').write_bytes(normal)
-    (mats / f'{key:016x}.mat').write_text('fixed_albedo=1\n', encoding='ascii')
+    (mats / f'{tile:016x}_albedo.png').write_bytes(red)
+    (mats / f'{tile:016x}_normal.png').write_bytes(normal)
+    (mats / f'{tile:016x}.mat').write_text('fixed_albedo=1\n', encoding='ascii')
     plain = models.hash_tex(1, 1, 21, struct.pack('<I', 0xff0000ff))
     (mats / f'{plain:016x}_albedo.png').write_bytes(red)
     leaf = models.hash_tex(1, 1, 21, struct.pack('<I', 0x200000ff))
@@ -95,6 +95,16 @@ def write_pack(root):
     config = dict(hide_all=True, meshes=[dict(file='missing.glb')])
     (incomplete / 'zone.json').write_text(json.dumps(config), encoding='utf-8')
 
+    for number in (11, 12, 14, 15, 16):
+        local = root / 'zones' / str(number)
+        local.mkdir()
+        slot = 'tree_cutout' if number < 14 else 'solid_albedo'
+        key = f'{plain if number == 16 else tile:016x}'
+        (local / 'zone.json').write_text(json.dumps({slot: key}),
+                                         encoding='ascii')
+        if number not in (12, 15):
+            (local / f'{key}.dds').write_bytes(mip_texture((0, 255, 0)))
+
     for number in ('5', '6'):
         pool = root / 'zones' / number
         pool.mkdir()
@@ -112,6 +122,17 @@ def write_pack(root):
         row = bytes(64) + bytes([0, 2, 0, 255] * 16)
         mask = models.encode_png_rgba(32, 32, row * 32)
         (bank / 'marsh.png').write_bytes(mask)
+
+    for number in ('9', '10', '13'):
+        lamp = root / 'zones' / number
+        models.write_prop_glb(lamp / 'glass.glb',
+                              [dict(prop, base_color=[1, 1, 1, 1])])
+        glass = dict(file='glass.glb', space='ffxi', emissive=[.3, 0, 0])
+        light = dict(pos=[0, 0, -.5], range=4, color=[0, .3, 0])
+        if number != '10':
+            glass['day_fade'] = light['day_fade'] = 1 if number == '9' else .5
+        config = dict(hide_all=True, meshes=[glass], lights=[light])
+        (lamp / 'zone.json').write_text(json.dumps(config), encoding='ascii')
 
 
 def main():
