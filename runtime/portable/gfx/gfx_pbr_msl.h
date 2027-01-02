@@ -472,90 +472,42 @@
 	"}\n"
 
 #define PBR_RT_MSL                                                            \
-	"static float pbr_rt_ign(float2 p) {\n"                               \
-	"  return fract(52.9829189 *\n"                                       \
-	"               fract(dot(p, float2(0.06711056, 0.00583715))));\n"    \
-	"}\n"                                                                 \
-	"static void pbr_rt_basis(float3 d, thread float3& T,\n"              \
-	"                         thread float3& B) {\n"                      \
-	"  float3 up = abs(d.y) < .99 ? float3(0, 1, 0) : float3(1, 0, 0);\n" \
-	"  T = normalize(cross(d, up));\n"                                    \
-	"  B = cross(d, T);\n"                                                \
+	"/* Last frame's ao_leaf. light.x is the canopy, y the sun. */\n"     \
+	"struct Leaves { float2 light; float4 mirror; };\n"                   \
+	"static Leaves leaf_at(constant AU& A, texture2d<float> t,\n"         \
+	"                      texture2d<float> mirror, float4 pc) {\n"       \
+	"  Leaves r = {1., 0.}, o = {0., 0.};\n"                              \
+	"  float2 uv = float2(pc.x, -pc.y) / max(pc.w, 1e-4) * .5 + .5;\n"    \
+	"  if (t.get_width() < 2 || pc.w <= 1e-4 || any(uv <= 0.) ||\n"       \
+	"      any(uv >= 1.))\n"                                              \
+	"    return r;\n"                                                     \
+	"  int2 size = int2(t.get_width(), t.get_height());\n"                \
+	"  float2 p = uv * A.vp.zw * float2(size) - .5, f = fract(p);\n"      \
+	"  float sum = 0.;\n"                                                 \
+	"  for (int k = 0; k < 4; k++) {\n"                                   \
+	"    int2 c = int2(k & 1, k >> 1);\n"                                 \
+	"    uint2 q = uint2(clamp(int2(floor(p)) + c, 0, size - 1));\n"      \
+	"    float2 b = mix(1. - f, f, float2(c));\n"                         \
+	"    float4 h = t.read(q);\n"                                         \
+	"    float w = b.x * b.y *\n"                                         \
+	"              saturate(1. - abs(h.y - pc.w) / (.04 * pc.w));\n"      \
+	"    o.light += h.xw * w;\n"                                          \
+	"    o.mirror += mirror.read(q) * w;\n"                               \
+	"    sum += w;\n"                                                     \
+	"  }\n"                                                               \
+	"  if (sum <= 1e-3) return r;\n"                                      \
+	"  return {o.light / sum, o.mirror / sum};\n"                         \
 	"}\n"                                                                 \
 	"static float pbr_spec_occ(float nv, float ao, float rough) {\n"      \
 	"  return saturate(pow(nv + ao, exp2(-16.0 * rough - 1.0)) -\n"       \
 	"                  1.0 + ao);\n"                                      \
 	"}\n"                                                                 \
-	"static float pbr_rt_shadow(primitive_acceleration_structure as,\n"   \
-	"                           device const uint2* attr, float3 pos,\n"  \
-	"                           float3 ng, float3 L, float reach,\n"      \
-	"                           float cone, float2 px, int taps) {\n"     \
-	"  float3 T, B;\n"                                                    \
-	"  pbr_rt_basis(L, T, B);\n"                                          \
-	"  float side = dot(ng, L) >= 0.0 ? 1.0 : -1.0;\n"                    \
-	"  float3 o = pos + ng * (0.014 * side) + L * 0.014;\n"               \
-	"  float ang = pbr_rt_ign(px) * 6.2831853;\n"                         \
-	"  intersector<triangle_data> is;\n"                                  \
-	"  is.assume_geometry_type(geometry_type::triangle);\n"               \
-	"  is.force_opacity(forced_opacity::opaque);\n"                       \
-	"  float vis = 0.0;\n"                                                \
-	"  float inv_n = 1.0 / float(taps);\n"                                \
-	"  for (int k = 0; k < taps; ++k) {\n"                                \
-	"    float rad = sqrt((float(k) + 0.5) * inv_n) * cone;\n"            \
-	"    float ph = ang + float(k) * 2.3999632;\n"                        \
-	"    float3 d = normalize(L + (T * cos(ph) + B * sin(ph)) * rad);\n"  \
-	"    ray ry(o, d, 0.010, reach);\n"                                   \
-	"    auto h = is.intersect(ry, as);\n"                                \
-	"    if (h.type == intersection_type::none) {\n"                      \
-	"      vis += 1.0;\n"                                                 \
-	"      continue;\n"                                                   \
-	"    }\n"                                                             \
-	"    uint2 at = attr[h.primitive_id];\n"                              \
-	"    uint fl = at.x >> 24;\n"                                         \
-	"    float2 oct = unpack_unorm2x16_to_float(at.y) * 2. - 1.;\n"       \
-	"    float3 hn = gi_unoct(oct);\n"                                    \
-	"    if (dot(hn, d) > 0.0 && (fl & 2u) == 0u) {\n"                    \
-	"      vis += 1.0;\n"                                                 \
-	"      continue;\n"                                                   \
-	"    }\n"                                                             \
-	"    float dw = smoothstep(reach, 0.0, h.distance);\n"                \
-	"    float block = ((fl & 16u) != 0u ? 0.32 : 1.0) * dw;\n"           \
-	"    vis += 1.0 - block;\n"                                           \
-	"  }\n"                                                               \
-	"  return vis * inv_n;\n"                                             \
-	"}\n"                                                                 \
-	"static float4 pbr_rt_reflect(primitive_acceleration_structure as,\n" \
-	"                             device const uint2* attr,\n"            \
-	"                             float3 pos, float3 ng, float3 R,\n"     \
-	"                             float3 Ld, float3 sun_lin,\n"           \
-	"                             float3 amb_lin, float3 fog_lin,\n"      \
-	"                             float day, Sky dome, float rough,\n"    \
-	"                             bool has_sun, bool canopy) {\n"         \
-	"  float3 o = pos + ng * 0.014;\n"                                    \
-	"  float tmax = canopy ? 3.5 : 18.0;\n"                               \
-	"  intersector<triangle_data> is;\n"                                  \
-	"  is.assume_geometry_type(geometry_type::triangle);\n"               \
-	"  is.force_opacity(forced_opacity::opaque);\n"                       \
-	"  ray ry(o, R, 0.010, tmax);\n"                                      \
-	"  auto h = is.intersect(ry, as);\n"                                  \
+	"/* Sky and surfaces a glossy one mirrors. a is the blend. */\n"      \
+	"static float4 pbr_rt_reflect(float4 mirror, float3 R, float3 Ld,\n"  \
+	"                             float3 sun_lin, float3 amb_lin,\n"      \
+	"                             float3 fog_lin, float day, Sky dome,\n" \
+	"                             float rough, bool has_sun) {\n"         \
 	"  float rw = smoothstep(0.72, 0.44, rough);\n"                       \
-	"  if (h.type != intersection_type::none) {\n"                        \
-	"    uint2 at = attr[h.primitive_id];\n"                              \
-	"    uint fl = at.x >> 24;\n"                                         \
-	"    float2 oct = unpack_unorm2x16_to_float(at.y) * 2. - 1.;\n"       \
-	"    float3 hn = gi_unoct(oct);\n"                                    \
-	"    if (dot(hn, R) > 0.0 && (fl & 2u) != 0u) hn = -hn;\n"            \
-	"    if ((dot(hn, R) <= 0.0 || (fl & 2u) != 0u) &&\n"                 \
-	"        (fl & 16u) == 0u) {\n"                                       \
-	"      float3 raw = unpack_unorm4x8_to_float(at.x).rgb;\n"            \
-	"      float3 alb = pbr_linear(raw);\n"                               \
-	"      float nl = max(dot(hn, Ld), 0.0);\n"                           \
-	"      float3 lit = amb_lin * 0.72 +\n"                               \
-	"                   (has_sun ? sun_lin * nl * 0.45 : float3(0.0));\n" \
-	"      float fade = saturate((tmax - h.distance) * 0.45);\n"          \
-	"      return float4(alb * lit, fade * rw);\n"                        \
-	"    }\n"                                                             \
-	"  }\n"                                                               \
 	"  float up = saturate(-R.y);\n"                                      \
 	"  float3 zen = dome.top.w > 0.0\n"                                   \
 	"                   ? mix(dome.horizon.rgb, dome.zenith.rgb,\n"       \
@@ -571,199 +523,194 @@
 	"  float lobe = pow(max(dot(R, Ld), 0.0),\n"                          \
 	"                   mix(26.0, 4.0, rough * rough));\n"                \
 	"  if (has_sun) sky += sun_lin * (lobe * 0.90);\n"                    \
-	"  return float4(sky, rw);\n"                                         \
+	"/* Surfaces seen along R mostly face back along it. */\n"            \
+	"  float3 lit = amb_lin * 0.72;\n"                                    \
+	"  if (has_sun) lit += sun_lin * (max(dot(-R, Ld), 0.0) * 0.45);\n"   \
+	"  return float4(sky * (1.0 - mirror.a) + mirror.rgb * lit, rw);\n"   \
 	"}\n"
 
-#define PBR_WORLD_MSL                                                          \
-	"  if (use_pbr) {\n"                                                   \
-	"    constant WI& wi = I[i.inst];\n"                                   \
-	"    float3 Ld = (k_pbr_rt && fixed)\n"                                \
-	"                    ? wi.sun_dir.xyz\n"                               \
-	"                    : (k_shadow\n"                                    \
-	"                           ? S.dir.xyz\n"                             \
-	"                           : (wi.sun_dir.w > 0.0\n"                   \
-	"                                  ? wi.sun_dir.xyz\n"                 \
-	"                                  : wi.sun2_dir.xyz));\n"             \
-	"    float3 lc =\n"                                                    \
-	"        wi.sun2_dir.w > 0.0 && dot(wi.sun2_dir.xyz, Ld) >\n"          \
-	"                                   dot(wi.sun_dir.xyz, Ld)\n"         \
-	"            ? wi.sun2_col.rgb\n"                                      \
-	"            : wi.sun_col.rgb;\n"                                      \
-	"    float day = pbr_day(wi.ambient.rgb);\n"                           \
-	"    float3 sunlight = pbr_linear(lc) * pbr_sun_tint(day) * 2.15;\n"   \
-	"    float3 lit_sun = 0.0;\n"                                          \
-	"    float sp = k_spec ? SPc.k.x : 1.0;\n"                             \
-	"    float rt_shv = shv;\n"                                            \
-	"    float spec_occ = 1.0;\n"                                          \
-	"    float4 rt_env = float4(0.0);\n"                                   \
-	"    bool has_sun = wi.sun_dir.w > 0.0 || wi.sun2_dir.w > 0.0;\n"      \
-	"    if (k_pbr_rt) {\n"                                                \
-	"      float nv = saturate(dot(r.n, r.v));\n"                          \
-	"      float cam_d = distance(i.wpos, M.camera.xyz);\n"                \
-	"      spec_occ = pbr_spec_occ(nv, r.ao * pbr_ao, r.rough);\n"         \
-	"      if (has_sun && length(Ld) > 0.1 && cam_d < 28.0) {\n"           \
-	"        float3 dir = normalize(Ld);\n"                                \
-	"        int taps = cam_d < 9.0 ? 4 : (cam_d < 18.0 ? 2 : 1);\n"       \
-	"        float s_rt = pbr_rt_shadow(rt_as, rt_attr, i.wpos,\n"         \
-	"                                   normalize(geom), dir,\n"           \
-	"                                   fixed ? 2.4 : 8.0,\n"              \
-	"                                   fixed ? 0.20 : 0.045,\n"           \
-	"                                   i.pos.xy, taps);\n"                \
-	"        float fade = 1.0 - smoothstep(20.0, 28.0, cam_d);\n"          \
-	"        s_rt = mix(1.0, s_rt, fade);\n"                               \
-	"        rt_shv = fixed ? mix(0.24, 1.0, s_rt) *\n"                    \
-	"                             mix(1.0, pbr_ao, 0.35)\n"                \
-	"                       : min(shv, s_rt);\n"                           \
-	"      }\n"                                                            \
-	"      if (!r.water && r.rough < 0.72 && cam_d < 20.0) {\n"            \
-	"        float3 R = reflect(-r.v, r.n);\n"                             \
-	"        float3 rld = length(Ld) > 0.1 ? normalize(Ld)\n"              \
-	"                                      : float3(0, -1, 0);\n"          \
-	"        float3 ramb = pbr_linear(wi.ambient.rgb);\n"                  \
-	"        float3 rfog = pbr_linear(wi.fog_col.rgb);\n"                  \
-	"        rt_env = pbr_rt_reflect(rt_as, rt_attr, i.wpos,\n"            \
-	"                                normalize(geom), R, rld, sunlight,\n" \
-	"                                ramb, rfog, day, dome, r.rough,\n"    \
-	"                                has_sun, fixed);\n"                   \
-	"        rt_env.a *= 1.0 - smoothstep(14.0, 20.0, cam_d);\n"           \
-	"      }\n"                                                            \
-	"    }\n"                                                              \
-	"    if (has_sun) {\n"                                                 \
-	"      lit_sun =\n"                                                    \
-	"          pbr_direct(r, Ld, sunlight, sp * spec_occ) * rt_shv *\n"    \
-	"          r.visibility;\n"                                            \
-	"      if (k_pbr_rt && !r.water && r.rough < 0.75) {\n"                \
-	"        float a2_area = clamp(r.a2 + 0.035, 0.02, 0.45);\n"           \
-	"        float3 H = normalize(r.v + Ld);\n"                            \
-	"        float vh = saturate(dot(r.v, H));\n"                          \
-	"        float3 F = r.f0 + (1.0 - r.f0) * pow(1.0 - vh, 5.0);\n"       \
-	"        lit_sun += sunlight * (r.boost * sp * spec_occ * rt_shv *\n"  \
-	"                               (1.0 - r.rough * 0.50) * 0.85) *\n"    \
-	"                   F * pbr_ggx(r.n, r.v, Ld, a2_area);\n"             \
-	"      }\n"                                                            \
-	"      if (M.flags & 8192u) {\n"                                       \
-	"        float nl = dot(r.n, Ld);\n"                                   \
-	"        float back = saturate(-nl);\n"                                \
-	"        float facing = saturate(-dot(r.v, Ld));\n"                    \
-	"        if (M.flags & 128u) {\n"                                      \
-	"          float sss = back * (0.28 + 0.55 * pow(facing, 2.5)) +\n"    \
-	"                      0.18 * (1.0 - abs(nl));\n"                      \
-	"          float warm = saturate(r.base.r - r.base.g);\n"              \
-	"          float3 tint = mix(float3(1.16, 1.08, 0.68),\n"              \
-	"                            float3(1.24, 0.96, 0.72), warm);\n"       \
-	"          lit_sun += sunlight * r.base * tint *\n"                    \
-	"                     (sss * mix(0.35, 1.0, rt_shv));\n"               \
-	"        } else {\n"                                                   \
-	"          float through = back * (0.22 + 0.30 * facing * facing);\n"  \
-	"          float wrap = 0.24 * (1.0 - abs(nl));\n"                     \
-	"          float scatter = wrap + back * (0.36 + 0.42 * facing);\n"    \
-	"          float3 tint = float3(1.20, 1.10, 0.65);\n"                  \
-	"          lit_sun += sunlight * r.base * rt_shv *\n"                  \
-	"                     (through + tint * (r.leaf * scatter));\n"        \
-	"        }\n"                                                          \
-	"      }\n"                                                            \
-	"    }\n"                                                              \
-	"    float3 lamps = pow(max(pbr_lamp, 0.0), float3(1.6)) * 2.4;\n"     \
-	"    lamps = mix(lamps, lobes.diffuse, lamp_mix);\n"                   \
-	"    /* MODULATE2X lifts doors above their frames in shade. */\n"      \
-	"    float fill = 1.;\n"                                               \
-	"    if (door && M.door_shade && dome.top.w > 0. &&\n"                 \
-	"        wi.sun_dir.w > 0.) {\n"                                       \
-	"      float low = 1. - smoothstep(.2, .65, -Ld.y);\n"                 \
-	"      fill -= .32 * low * smoothstep(.46, .72, day);\n"               \
-	"    }\n"                                                              \
-	"    float calm = 0.;\n"                                               \
-	"    if ((M.flags & (1u << 29)) && wi.sun_dir.w > 0.)\n"               \
-	"      calm = .75 * (1. - smoothstep(.2, .65, -Ld.y)) *\n"             \
-	"             smoothstep(.46, .72, day);\n"                            \
-	"    float3 indirect =\n"                                              \
-	"        pbr_indirect(r, wi.ambient.rgb, wi.fog_col.rgb, g,\n"         \
-	"                     pbr_ao, fill, lamps, float4(0), false,\n"        \
-	"                     dome, calm, rt_env, spec_occ);\n"                \
-	"    if (k_sun_wall && (M.flags & (1u << 28)) && !door &&\n"           \
-	"        !r.water && r.leaf == 0. && dome.top.w > 0. &&\n"             \
-	"        wi.sun_dir.w > 0.)\n"                                         \
-	"      indirect += pbr_sun_wall(r, geom, wi.sun_dir.xyz,\n"            \
-	"                               wi.ambient.rgb,\n"                     \
-	"                               shv * dot(r.n, Ld), pbr_ao,\n"         \
-	"                               dome);\n"                              \
-	"    float share = k_spec ? SPc.k.y : 1.;\n"                           \
-	"    indirect += lobes.specular * (share * r.boost * lamp_mix);\n"     \
-	"    for (int k = 0; k < 4 && lamp_mix < 1.; k++) {\n"                 \
-	"      int li = wi.light[k];\n"                                        \
-	"      if (li < 0) continue;\n"                                        \
-	"      WL l = L[li];\n"                                                \
-	"      float3 v = l.pos.xyz - i.wpos;\n"                               \
-	"      float dist = length(v);\n"                                      \
-	"      if (dist > l.pos.w) continue;\n"                                \
-	"      float3 dir = v / max(dist, 1e-6);\n"                            \
-	"      float at = 1.0 / max(l.att.x + l.att.y * dist +\n"              \
-	"                               l.att.z * dist * dist,\n"              \
-	"                           1e-6);\n"                                  \
-	"      /* The tiled lamp fade skips this highlight. */\n"              \
-	"      if (M.lamp_fade && l.pos.w > 0.)\n"                             \
-	"        at *= 1. - smoothstep(.6 * l.pos.w, l.pos.w, dist);\n"        \
-	"      float3 light = pbr_linear(l.diffuse.rgb) * (at * 2.5);\n"       \
-	"      float3 diffuse =\n"                                             \
-	"          r.base * (1.0 - r.metal) * max(dot(dir, r.n), 0.0);\n"      \
-	"      indirect +=\n"                                                  \
-	"          (pbr_direct(r, dir, light, share) - diffuse * light) *\n"   \
-	"          (1. - lamp_mix);\n"                                         \
-	"    }\n"                                                              \
-	"    float3 vc = i.col.rgb;\n"                                         \
-	"    if (M.flags & 2u) vc = mix(vc, max(vc, 0.28), 0.16);\n"           \
-	"    /* Dark paint scales the light below, not occ. */\n"              \
-	"    bool painted = (M.flags & (1u << 27)) != 0u;\n"                   \
-	"    if (painted) {\n"                                                 \
-	"      float3 deep = pbr_linear(min(2.0 * i.col.rgb, 1.0));\n"         \
-	"      /* Shade and moonlight are too dim for the full paint. */\n"    \
-	"      float3 soft = mix(float3(1.0), deep, 0.45);\n"                  \
-	"      lit_sun *= mix(soft, deep, smoothstep(.46, .72, day));\n"       \
-	"      indirect *= soft;\n"                                            \
-	"      vc = max(vc, 0.5);\n"                                           \
-	"    }\n"                                                              \
-	"    float occ =\n"                                                    \
-	"        (M.flags & 128u)\n"                                           \
-	"            ? 1.0\n"                                                  \
-	"            : mix(1.0,\n"                                             \
-	"                  clamp(dot(vc, float3(0.299, 0.587, 0.114)) *\n"     \
-	"                            1.85,\n"                                  \
-	"                        0.52, 1.10),\n"                               \
-	"                  0.4);\n"                                            \
-	"    float3 result = lit_sun * mix(1.0, occ, 0.35) +\n"                \
-	"                    indirect * occ + M.emission.rgb;\n"               \
-	"    if (r.water) {\n"                                                 \
-	"      float3 R = reflect(-r.v, r.n);\n"                               \
-	"      R.y = min(R.y, -0.02);\n"                                       \
-	"      float3 sky =\n"                                                 \
-	"          pbr_water_sky_lin(normalize(R), Ld, M.time, sunlight,\n"    \
-	"                            pbr_linear(wi.ambient.rgb),\n"            \
-	"                            pbr_linear(wi.fog_col.rgb), day);\n"      \
-	"      float caustic =\n"                                              \
-	"          pbr_water_caustics(i.wpos.xz, M.time) *\n"                  \
-	"          (0.3 + 0.7 * shv) *\n"                                      \
-	"          saturate(dot(sunlight, float3(0.21, 0.72, 0.07)) *\n"       \
-	"                   0.45);\n"                                          \
-	"      float3 body = float3(0.018, 0.095, 0.118) *\n"                  \
-	"                        mix(0.08, 1.0, day * day) *\n"                \
-	"                        (0.55 + 0.45 * shv) +\n"                      \
-	"                    float3(0.32, 0.62, 0.58) * caustic * 1.15;\n"     \
-	"      float fresnel =\n"                                              \
-	"          0.54 + pow(1.0 - saturate(dot(r.n, r.v)), 2.6) * 0.44;\n"   \
-	"      float glint =\n"                                                \
-	"          pow(saturate(dot(r.n, normalize(r.v + Ld))), 220.0) *\n"    \
-	"          6.0 * shv;\n"                                               \
-	"      result = mix(body, sky * 1.12, fresnel) + lamps * 0.35;\n"      \
-	"      if (wi.sun_dir.w > 0.0 || wi.sun2_dir.w > 0.0)\n"               \
-	"        result += sunlight * glint + lit_sun * 0.85;\n"               \
-	"    }\n"                                                              \
-	"    if ((M.flags & (8192u | 128u)) == 8192u)\n"                       \
-	"      result = mix(pbr_linear(o.rgb), result, 0.55);\n"               \
-	"    if (k_dune == DUNE_SAND || k_dune == DUNE_FOOT)\n"                \
-	"      result = dune_shore(result, i.wpos, M, day);\n"                 \
-	"    if (k_dune == DUNE_FOOT)\n"                                       \
-	"      result = mix(pbr_linear(o.rgb), result, foot);\n"               \
-	"    o.rgb = pow(max(result, 0.0), float3(1.0 / 2.2));\n"              \
+#define PBR_WORLD_MSL                                                         \
+	"  if (use_pbr) {\n"                                                  \
+	"    constant WI& wi = I[i.inst];\n"                                  \
+	"    float3 Ld = (k_pbr_rt && fixed)\n"                               \
+	"                    ? wi.sun_dir.xyz\n"                              \
+	"                    : (k_shadow\n"                                   \
+	"                           ? S.dir.xyz\n"                            \
+	"                           : (wi.sun_dir.w > 0.0\n"                  \
+	"                                  ? wi.sun_dir.xyz\n"                \
+	"                                  : wi.sun2_dir.xyz));\n"            \
+	"    float3 lc =\n"                                                   \
+	"        wi.sun2_dir.w > 0.0 && dot(wi.sun2_dir.xyz, Ld) >\n"         \
+	"                                   dot(wi.sun_dir.xyz, Ld)\n"        \
+	"            ? wi.sun2_col.rgb\n"                                     \
+	"            : wi.sun_col.rgb;\n"                                     \
+	"    float day = pbr_day(wi.ambient.rgb);\n"                          \
+	"    float3 sunlight = pbr_linear(lc) * pbr_sun_tint(day) * 2.15;\n"  \
+	"    float3 lit_sun = 0.0;\n"                                         \
+	"    float sp = k_spec ? SPc.k.x : 1.0;\n"                            \
+	"    float rt_shv = shv;\n"                                           \
+	"    float spec_occ = 1.0;\n"                                         \
+	"    float4 rt_env = float4(0.0);\n"                                  \
+	"    bool has_sun = wi.sun_dir.w > 0.0 || wi.sun2_dir.w > 0.0;\n"     \
+	"    if (k_pbr_rt) {\n"                                               \
+	"      float nv = saturate(dot(r.n, r.v));\n"                         \
+	"      float cam_d = distance(i.wpos, M.camera.xyz);\n"               \
+	"      spec_occ = pbr_spec_occ(nv, r.ao * pbr_ao, r.rough);\n"        \
+	"      if (has_sun && length(Ld) > 0.1) {\n"                          \
+	"        float near = fixed ? mix(0.24, 1.0, leafy.light.x) *\n"      \
+	"                                 mix(1.0, pbr_ao, 0.35)\n"           \
+	"                           : min(shv, leafy.light.y);\n"             \
+	"        /* The zone's shadow takes over past the rays. */\n"         \
+	"        rt_shv = mix(near, shv, smoothstep(20.0, 28.0, cam_d));\n"   \
+	"      }\n"                                                           \
+	"      if (!r.water && r.rough < 0.72 && cam_d < 20.0) {\n"           \
+	"        float3 R = reflect(-r.v, r.n);\n"                            \
+	"        float3 rld = length(Ld) > 0.1 ? normalize(Ld)\n"             \
+	"                                      : float3(0, -1, 0);\n"         \
+	"        float3 ramb = pbr_linear(wi.ambient.rgb);\n"                 \
+	"        float3 rfog = pbr_linear(wi.fog_col.rgb);\n"                 \
+	"        rt_env = pbr_rt_reflect(leafy.mirror, R, rld, sunlight,\n"   \
+	"                                ramb, rfog, day, dome, r.rough,\n"   \
+	"                                has_sun);\n"                         \
+	"        rt_env.a *= 1.0 - smoothstep(14.0, 20.0, cam_d);\n"          \
+	"      }\n"                                                           \
+	"    }\n"                                                             \
+	"    if (has_sun) {\n"                                                \
+	"      lit_sun =\n"                                                   \
+	"          pbr_direct(r, Ld, sunlight, sp * spec_occ) * rt_shv *\n"   \
+	"          r.visibility;\n"                                           \
+	"      if (k_pbr_rt && !r.water && r.rough < 0.75) {\n"               \
+	"        float a2_area = clamp(r.a2 + 0.035, 0.02, 0.45);\n"          \
+	"        float3 H = normalize(r.v + Ld);\n"                           \
+	"        float vh = saturate(dot(r.v, H));\n"                         \
+	"        float3 F = r.f0 + (1.0 - r.f0) * pow(1.0 - vh, 5.0);\n"      \
+	"        lit_sun += sunlight * (r.boost * sp * spec_occ * rt_shv *\n" \
+	"                               (1.0 - r.rough * 0.50) * 0.85) *\n"   \
+	"                   F * pbr_ggx(r.n, r.v, Ld, a2_area);\n"            \
+	"      }\n"                                                           \
+	"      if (M.flags & 8192u) {\n"                                      \
+	"        float nl = dot(r.n, Ld);\n"                                  \
+	"        float back = saturate(-nl);\n"                               \
+	"        float facing = saturate(-dot(r.v, Ld));\n"                   \
+	"        if (M.flags & 128u) {\n"                                     \
+	"          float sss = back * (0.28 + 0.55 * pow(facing, 2.5)) +\n"   \
+	"                      0.18 * (1.0 - abs(nl));\n"                     \
+	"          float warm = saturate(r.base.r - r.base.g);\n"             \
+	"          float3 tint = mix(float3(1.16, 1.08, 0.68),\n"             \
+	"                            float3(1.24, 0.96, 0.72), warm);\n"      \
+	"          lit_sun += sunlight * r.base * tint *\n"                   \
+	"                     (sss * mix(0.35, 1.0, rt_shv));\n"              \
+	"        } else {\n"                                                  \
+	"          float through = back * (0.22 + 0.30 * facing * facing);\n" \
+	"          float wrap = 0.24 * (1.0 - abs(nl));\n"                    \
+	"          float scatter = wrap + back * (0.36 + 0.42 * facing);\n"   \
+	"          float3 tint = float3(1.20, 1.10, 0.65);\n"                 \
+	"          lit_sun += sunlight * r.base * rt_shv *\n"                 \
+	"                     (through + tint * (r.leaf * scatter));\n"       \
+	"        }\n"                                                         \
+	"      }\n"                                                           \
+	"    }\n"                                                             \
+	"    float3 lamps = pow(max(pbr_lamp, 0.0), float3(1.6)) * 2.4;\n"    \
+	"    lamps = mix(lamps, lobes.diffuse, lamp_mix);\n"                  \
+	"    /* MODULATE2X lifts doors above their frames in shade. */\n"     \
+	"    float fill = 1.;\n"                                              \
+	"    if (door && M.door_shade && dome.top.w > 0. &&\n"                \
+	"        wi.sun_dir.w > 0.) {\n"                                      \
+	"      float low = 1. - smoothstep(.2, .65, -Ld.y);\n"                \
+	"      fill -= .32 * low * smoothstep(.46, .72, day);\n"              \
+	"    }\n"                                                             \
+	"    float calm = 0.;\n"                                              \
+	"    if ((M.flags & (1u << 29)) && wi.sun_dir.w > 0.)\n"              \
+	"      calm = .75 * (1. - smoothstep(.2, .65, -Ld.y)) *\n"            \
+	"             smoothstep(.46, .72, day);\n"                           \
+	"    float3 indirect =\n"                                             \
+	"        pbr_indirect(r, wi.ambient.rgb, wi.fog_col.rgb, g,\n"        \
+	"                     pbr_ao, fill, lamps, float4(0), false,\n"       \
+	"                     dome, calm, rt_env, spec_occ);\n"               \
+	"    if (k_sun_wall && (M.flags & (1u << 28)) && !door &&\n"          \
+	"        !r.water && r.leaf == 0. && dome.top.w > 0. &&\n"            \
+	"        wi.sun_dir.w > 0.)\n"                                        \
+	"      indirect += pbr_sun_wall(r, geom, wi.sun_dir.xyz,\n"           \
+	"                               wi.ambient.rgb,\n"                    \
+	"                               shv * dot(r.n, Ld), pbr_ao,\n"        \
+	"                               dome);\n"                             \
+	"    float share = k_spec ? SPc.k.y : 1.;\n"                          \
+	"    indirect += lobes.specular * (share * r.boost * lamp_mix);\n"    \
+	"    for (int k = 0; k < 4 && lamp_mix < 1.; k++) {\n"                \
+	"      int li = wi.light[k];\n"                                       \
+	"      if (li < 0) continue;\n"                                       \
+	"      WL l = L[li];\n"                                               \
+	"      float3 v = l.pos.xyz - i.wpos;\n"                              \
+	"      float dist = length(v);\n"                                     \
+	"      if (dist > l.pos.w) continue;\n"                               \
+	"      float3 dir = v / max(dist, 1e-6);\n"                           \
+	"      float at = 1.0 / max(l.att.x + l.att.y * dist +\n"             \
+	"                               l.att.z * dist * dist,\n"             \
+	"                           1e-6);\n"                                 \
+	"      /* The tiled lamp fade skips this highlight. */\n"             \
+	"      if (M.lamp_fade && l.pos.w > 0.)\n"                            \
+	"        at *= 1. - smoothstep(.6 * l.pos.w, l.pos.w, dist);\n"       \
+	"      float3 light = pbr_linear(l.diffuse.rgb) * (at * 2.5);\n"      \
+	"      float3 diffuse =\n"                                            \
+	"          r.base * (1.0 - r.metal) * max(dot(dir, r.n), 0.0);\n"     \
+	"      indirect +=\n"                                                 \
+	"          (pbr_direct(r, dir, light, share) - diffuse * light) *\n"  \
+	"          (1. - lamp_mix);\n"                                        \
+	"    }\n"                                                             \
+	"    float3 vc = i.col.rgb;\n"                                        \
+	"    if (M.flags & 2u) vc = mix(vc, max(vc, 0.28), 0.16);\n"          \
+	"    /* Dark paint scales the light below, not occ. */\n"             \
+	"    bool painted = (M.flags & (1u << 27)) != 0u;\n"                  \
+	"    if (painted) {\n"                                                \
+	"      float3 deep = pbr_linear(min(2.0 * i.col.rgb, 1.0));\n"        \
+	"      /* Shade and moonlight are too dim for the full paint. */\n"   \
+	"      float3 soft = mix(float3(1.0), deep, 0.45);\n"                 \
+	"      lit_sun *= mix(soft, deep, smoothstep(.46, .72, day));\n"      \
+	"      indirect *= soft;\n"                                           \
+	"      vc = max(vc, 0.5);\n"                                          \
+	"    }\n"                                                             \
+	"    float occ =\n"                                                   \
+	"        (M.flags & 128u)\n"                                          \
+	"            ? 1.0\n"                                                 \
+	"            : mix(1.0,\n"                                            \
+	"                  clamp(dot(vc, float3(0.299, 0.587, 0.114)) *\n"    \
+	"                            1.85,\n"                                 \
+	"                        0.52, 1.10),\n"                              \
+	"                  0.4);\n"                                           \
+	"    float3 result = lit_sun * mix(1.0, occ, 0.35) +\n"               \
+	"                    indirect * occ + M.emission.rgb;\n"              \
+	"    if (r.water) {\n"                                                \
+	"      float3 R = reflect(-r.v, r.n);\n"                              \
+	"      R.y = min(R.y, -0.02);\n"                                      \
+	"      float3 sky =\n"                                                \
+	"          pbr_water_sky_lin(normalize(R), Ld, M.time, sunlight,\n"   \
+	"                            pbr_linear(wi.ambient.rgb),\n"           \
+	"                            pbr_linear(wi.fog_col.rgb), day);\n"     \
+	"      float caustic =\n"                                             \
+	"          pbr_water_caustics(i.wpos.xz, M.time) *\n"                 \
+	"          (0.3 + 0.7 * shv) *\n"                                     \
+	"          saturate(dot(sunlight, float3(0.21, 0.72, 0.07)) *\n"      \
+	"                   0.45);\n"                                         \
+	"      float3 body = float3(0.018, 0.095, 0.118) *\n"                 \
+	"                        mix(0.08, 1.0, day * day) *\n"               \
+	"                        (0.55 + 0.45 * shv) +\n"                     \
+	"                    float3(0.32, 0.62, 0.58) * caustic * 1.15;\n"    \
+	"      float fresnel =\n"                                             \
+	"          0.54 + pow(1.0 - saturate(dot(r.n, r.v)), 2.6) * 0.44;\n"  \
+	"      float glint =\n"                                               \
+	"          pow(saturate(dot(r.n, normalize(r.v + Ld))), 220.0) *\n"   \
+	"          6.0 * shv;\n"                                              \
+	"      result = mix(body, sky * 1.12, fresnel) + lamps * 0.35;\n"     \
+	"      if (wi.sun_dir.w > 0.0 || wi.sun2_dir.w > 0.0)\n"              \
+	"        result += sunlight * glint + lit_sun * 0.85;\n"              \
+	"    }\n"                                                             \
+	"    if ((M.flags & (8192u | 128u)) == 8192u)\n"                      \
+	"      result = mix(pbr_linear(o.rgb), result, 0.55);\n"              \
+	"    if (k_dune == DUNE_SAND || k_dune == DUNE_FOOT)\n"               \
+	"      result = dune_shore(result, i.wpos, M, day);\n"                \
+	"    if (k_dune == DUNE_FOOT)\n"                                      \
+	"      result = mix(pbr_linear(o.rgb), result, foot);\n"              \
+	"    o.rgb = pow(max(result, 0.0), float3(1.0 / 2.2));\n"             \
 	"  }\n"
 
 #define PBR_CHAR_MSL                                                           \

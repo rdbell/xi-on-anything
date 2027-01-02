@@ -7258,7 +7258,6 @@ static const char WORLD_MSL[] =
 	"constant bool k_crowns [[function_constant(18)]];\n"
 	"constant bool k_limbs [[function_constant(16)]];\n"
 	"using namespace metal;\n"
-	"using namespace metal::raytracing;\n"
 	"constant bool k_pbr [[function_constant(11)]];\n"
 	"constant bool k_pbr_rt [[function_constant(27)]];\n"
 	"constant bool k_pixel [[function_constant(0)]];\n"
@@ -7687,8 +7686,8 @@ static const char WORLD_MSL[] =
 	"    texture2d<float> grain [[texture(12), function_constant(k_pbr)]],\n"
 	"    texture2d<float> roots [[texture(13), function_constant(k_sand)]],\n"
 	"    texture2d<float> wrack [[texture(14), function_constant(k_sand)]],\n"
-	"    primitive_acceleration_structure rt_as [[buffer(18), function_constant(k_pbr_rt)]],\n"
-	"    device const uint2* rt_attr [[buffer(19), function_constant(k_pbr_rt)]],\n"
+	"    texture2d<float> leaves [[texture(15), function_constant(k_pbr_rt)]],\n"
+	"    texture2d<float> mirror [[texture(16), function_constant(k_pbr_rt)]],\n"
 	"                         constant float4x4* lsmm [[buffer(15), function_constant(k_lamps)]]) {\n"
 	/* Keep fixtures from outlasting their buildings in the distance. */
 	"  if (k_dune == DUNE_FITTINGS || k_dune == DUNE_LEDGE) {\n"
@@ -7909,6 +7908,8 @@ static const char WORLD_MSL[] =
 	"  if (k_gi && G.k.z > 0.5)\n" /* scene_gi_debug: 1 the bounce light on the vertex colour, 2 the ambient's factor, 3 the bounce x 8 */
 	"    return float4(saturate(G.k.z > 2.5 ? 8.0 * g.rgb : G.k.z > 1.5 ? float3(g.a) : 2.0 * i.col.rgb * g.rgb), 1.0);\n"
 	"  float actor = 1.;\n"
+	"  Leaves leafy = {1., 0.};\n"
+	"  if (k_pbr_rt && k_ao) leafy = leaf_at(A, leaves, mirror, i.aop);\n"
 	"  bool fixed = k_understory && I[i.inst].sun_dir.w > 1.5;\n"
 	"  if (fixed && k_shadow && any(sun > 0.)) {\n"
 	"    float3 Y = float3(.2126, .7152, .0722);\n"
@@ -7916,13 +7917,8 @@ static const char WORLD_MSL[] =
 	"                         i.wpos, normalize(geom));\n"
 	"    actor = mix(actor, 1., saturate(S.ctx.w * dot(lmp, Y) /\n"
 	"                                    max(dot(sun, Y), 1e-4)));\n"
-	"    if (k_pbr_rt && !use_pbr && length(I[i.inst].sun_dir.xyz) > 0.1 &&\n"
-	"        distance(i.wpos, M.camera.xyz) < 24.0) {\n"
-	"      float s_rt = pbr_rt_shadow(rt_as, rt_attr, i.wpos, normalize(geom),\n"
-	"                                 normalize(I[i.inst].sun_dir.xyz), 2.4,\n"
-	"                                 0.20, i.pos.xy, 4);\n"
-	"      actor = min(actor, mix(0.24, 1.0, s_rt));\n"
-	"    }\n"
+	"    if (k_pbr_rt && !use_pbr)\n"
+	"      actor = min(actor, mix(0.24, 1.0, leafy.light.x));\n"
 	"    c += sun * actor;\n"
 	"    sun = 0.;\n"
 	"  }\n"
@@ -9726,6 +9722,8 @@ static int world_draw(const GfxWorldFrame *f, int door)
 				if (understory_light(zone, f->inst + i))
 					inst[i].sun_dir[3] = UNDERSTORY_LIGHT;
 		}
+		if (!door)
+			leaf_note(inst, f->ninst);
 		GfxWorldLight none;
 		memset(&none, 0, sizeof none);
 		const GfxWorldLight *lights = f->nlight ? f->light : &none;
@@ -9783,11 +9781,8 @@ static int world_draw(const GfxWorldFrame *f, int door)
 				canopy_backlight_on();
 		int pbr_rt = g_pbr.on && g_pbr.rt && pixel && !door &&
 			     g_gi.as && g_gi.attr;
-		if (pbr_rt) {
-			[g_enc setFragmentAccelerationStructure:g_gi.as
-						  atBufferIndex:18];
-			[g_enc setFragmentBuffer:g_gi.attr offset:0 atIndex:19];
-		}
+		if (pbr_rt)
+			leaf_bind(g_enc);
 		id<MTLRenderPipelineState> cur = nil;
 		id<MTLDepthStencilState> curds = nil;
 		int cull = -1, bias = INT_MIN;
